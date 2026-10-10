@@ -153,6 +153,32 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .map_err(operation)
     }
 
+    async fn list_beliefs_bounded(
+        &self,
+        include_stale: bool,
+        limit: usize,
+    ) -> Result<Vec<Belief>, EpistemicRepositoryError> {
+        let limit = limit.min(10_000) as i64;
+        let sql = if include_stale {
+            "SELECT * FROM belief ORDER BY updated_at DESC, id ASC LIMIT $limit"
+        } else {
+            "SELECT * FROM belief WHERE stale = false ORDER BY updated_at DESC, id ASC LIMIT $limit"
+        };
+        let records: Vec<Object> = self
+            .store
+            .query(sql)
+            .bind(("limit", limit))
+            .await
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?
+            .take(0)
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?;
+        records
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(operation)
+    }
+
     async fn mark_belief_stale(
         &self,
         id: &BeliefId,
@@ -320,6 +346,30 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .map_err(operation)
     }
 
+    async fn list_belief_revisions_bounded(
+        &self,
+        belief_id: &BeliefId,
+        limit: usize,
+    ) -> Result<Vec<BeliefRevision>, EpistemicRepositoryError> {
+        let limit = limit.min(1_000) as i64;
+        let records: Vec<Object> = self
+            .store
+            .query("SELECT * FROM belief_revision WHERE belief_id = $belief_id ORDER BY created_at DESC, id DESC LIMIT $limit")
+            .bind(("belief_id", belief_id.as_str()))
+            .bind(("limit", limit))
+            .await
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?
+            .take(0)
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?;
+        let mut revisions = records
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(operation)?;
+        revisions.reverse();
+        Ok(revisions)
+    }
+
     async fn store_context_pack(
         &self,
         pack: ContextPack,
@@ -405,6 +455,26 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .into_iter()
             .map(decode)
             .collect::<Result<Vec<_>, _>>()
+            .map_err(operation)
+    }
+
+    async fn get_memory_item(
+        &self,
+        id: &str,
+    ) -> Result<Option<MemoryItem>, EpistemicRepositoryError> {
+        let records: Vec<Object> = self
+            .store
+            .query("SELECT * FROM memory_item WHERE id = type::record('memory_item', $id) LIMIT 1")
+            .bind(("id", id.to_owned()))
+            .await
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?
+            .take(0)
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?;
+        records
+            .into_iter()
+            .next()
+            .map(decode)
+            .transpose()
             .map_err(operation)
     }
 

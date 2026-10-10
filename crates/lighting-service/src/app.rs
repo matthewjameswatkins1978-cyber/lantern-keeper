@@ -156,6 +156,10 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::post(epistemic_routes::compile_context),
                 )
                 .route(
+                    "/api/v1/epistemic/context/read-only",
+                    axum::routing::post(epistemic_routes::compile_context_readonly),
+                )
+                .route(
                     "/api/v1/foreman/queue",
                     axum::routing::get(epistemic_routes::foreman_queue),
                 )
@@ -177,6 +181,10 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::get(epistemic_routes::search_beliefs),
                 )
                 .route(
+                    "/api/v1/beliefs/search/read-only",
+                    axum::routing::get(epistemic_routes::search_beliefs_readonly),
+                )
+                .route(
                     "/api/v1/beliefs/stale",
                     axum::routing::get(epistemic_routes::list_stale_beliefs),
                 )
@@ -193,6 +201,10 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::get(epistemic_routes::explain_belief),
                 )
                 .route(
+                    "/api/v1/beliefs/{belief_id}/explain/read-only",
+                    axum::routing::get(epistemic_routes::explain_belief_readonly),
+                )
+                .route(
                     "/api/v1/beliefs/{belief_id}/stale",
                     axum::routing::post(epistemic_routes::mark_belief_stale),
                 )
@@ -203,6 +215,14 @@ pub fn build_router(state: AppState) -> Router {
                 .route(
                     "/api/v1/memory-items/search",
                     axum::routing::post(epistemic_routes::search_soft),
+                )
+                .route(
+                    "/api/v1/memory-items/search/read-only",
+                    axum::routing::post(epistemic_routes::search_soft_readonly),
+                )
+                .route(
+                    "/api/v1/memory-items/read-only/{id}",
+                    axum::routing::get(epistemic_routes::get_memory_item_readonly),
                 )
                 .route(
                     "/api/v1/relations",

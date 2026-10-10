@@ -99,6 +99,19 @@ pub async fn compile_context(
     }
 }
 
+pub async fn compile_context_readonly(
+    State(state): State<AppState>,
+    Json(request): Json<crate::epistemic_dto::ContextCompileRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(service) = state.epistemic_service else {
+        return error_response(EpistemicOperationError::Unavailable);
+    };
+    match service.compile_context_readonly(request).await {
+        Ok(pack) => (StatusCode::OK, Json(serde_json::json!({"context": pack}))),
+        Err(error) => error_response(error),
+    }
+}
+
 pub async fn reconcile_claim(
     Path(id): Path<String>,
     State(state): State<AppState>,
@@ -319,6 +332,67 @@ pub async fn search_soft(
             StatusCode::OK,
             Json(serde_json::json!({"memory_items": memory_items})),
         ),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn search_soft_readonly(
+    State(state): State<AppState>,
+    Json(request): Json<MemoryItemSearchRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(service) = state.epistemic_service else {
+        return error_response(EpistemicOperationError::Unavailable);
+    };
+    match service.search_soft_readonly(request).await {
+        Ok(memory_items) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"memory_items": memory_items})),
+        ),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn get_memory_item_readonly(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(service) = state.epistemic_service else {
+        return error_response(EpistemicOperationError::Unavailable);
+    };
+    match service.get_memory_item_readonly(&id).await {
+        Ok(memory_item) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"memory_item": memory_item})),
+        ),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn search_beliefs_readonly(
+    State(state): State<AppState>,
+    Query(query): Query<BeliefSearchQuery>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(service) = state.epistemic_service else {
+        return error_response(EpistemicOperationError::Unavailable);
+    };
+    match service.search_beliefs_readonly(&query.query).await {
+        Ok(beliefs) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"beliefs": beliefs})),
+        ),
+        Err(error) => error_response(error),
+    }
+}
+
+pub async fn explain_belief_readonly(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(service) = state.epistemic_service else {
+        return error_response(EpistemicOperationError::Unavailable);
+    };
+    match service.explain_belief_readonly(&id).await {
+        Ok(explanation) => (StatusCode::OK, Json(serde_json::json!(explanation))),
         Err(error) => error_response(error),
     }
 }

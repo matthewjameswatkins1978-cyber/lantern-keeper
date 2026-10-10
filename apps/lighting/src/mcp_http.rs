@@ -3,14 +3,18 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use crate::mcp_auth::{
+    AuthorizedPrincipal, McpAuth, add_tool_security_schemes, attach_optional_principal,
+};
 use anyhow::{Context, bail};
 use axum::Router;
+use axum::{Json, middleware, routing::get};
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
         CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
-        ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
-        ServerConfig, Tool, ToolAnnotations,
+        ContentBlock, Implementation, ListToolsResult, MetaObject, PaginatedRequestParams,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -30,13 +34,15 @@ const REMOTE_READ_TOOLS: &[&str] = &[
 #[derive(Clone)]
 struct ReadOnlyLanternServer {
     service_url: Arc<str>,
+    auth: Arc<McpAuth>,
     client: Arc<OnceLock<Result<reqwest::blocking::Client, String>>>,
 }
 
 impl ReadOnlyLanternServer {
-    fn new(service_url: &str) -> Self {
+    fn new(service_url: &str, auth: McpAuth) -> Self {
         Self {
             service_url: Arc::from(service_url),
+            auth: Arc::new(auth),
             client: Arc::default(),
         }
     }
@@ -60,14 +66,37 @@ impl ServerHandler for ReadOnlyLanternServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<rmcp::RoleServer>,
+        context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let started = std::time::Instant::now();
+        let receipt_id = uuid::Uuid::new_v4().to_string();
+        let subject = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<AuthorizedPrincipal>())
+            .map(|principal| principal.subject.clone());
+        if subject.is_none() {
+            tracing::warn!(receipt_id, timestamp = %chrono::Utc::now().to_rfc3339(), principal = "unauthorized", tool = %request.name, outcome = "denied_unauthenticated", duration_ms = started.elapsed().as_millis(), "lantern MCP call receipt");
+            let mut result =
+                CallToolResult::error(vec![ContentBlock::text("OAuth authorization is required")]);
+            result.meta = Some(MetaObject(
+                serde_json::json!({
+                    "mcp/www_authenticate": [self.auth.challenge()]
+                })
+                .as_object()
+                .expect("metadata is an object")
+                .clone(),
+            ));
+            return Ok(result.into());
+        }
         if !REMOTE_READ_TOOLS.contains(&request.name.as_ref()) {
+            tracing::warn!(receipt_id, timestamp = %chrono::Utc::now().to_rfc3339(), principal = %subject.as_deref().unwrap_or_default(), tool = %request.name, outcome = "denied_tool_not_allowed", duration_ms = started.elapsed().as_millis(), "lantern MCP call receipt");
             return Err(McpError::method_not_found::<CallToolRequestMethod>());
         }
 
         let server = self.clone();
         let name = request.name.to_string();
+        let receipt_tool = name.clone();
         let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let result = tokio::task::spawn_blocking(move || {
             let client = server.client.get_or_init(|| {
@@ -87,6 +116,12 @@ impl ServerHandler for ReadOnlyLanternServer {
         .await
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
 
+        let outcome = if result.is_ok() {
+            "success"
+        } else {
+            "tool_error"
+        };
+        tracing::info!(receipt_id, timestamp = %chrono::Utc::now().to_rfc3339(), principal = %subject.as_deref().unwrap_or_default(), tool = %receipt_tool, outcome, duration_ms = started.elapsed().as_millis(), "lantern MCP call receipt");
         Ok(match result {
             Ok(value) => CallToolResult::structured(value).into(),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]).into(),
@@ -119,8 +154,8 @@ fn remote_read_tools() -> Vec<Tool> {
 
 pub async fn run(service_url: &str, host: &str, port: u16) -> anyhow::Result<()> {
     let address = parse_loopback_address(host)?;
-
-    let router = router(service_url);
+    let auth = McpAuth::from_env().await?;
+    let router = router(service_url, auth);
     let listener = TcpListener::bind((address, port))
         .await
         .with_context(|| format!("failed to bind MCP HTTP on {address}:{port}"))?;
@@ -141,17 +176,33 @@ fn parse_loopback_address(host: &str) -> anyhow::Result<IpAddr> {
     Ok(address)
 }
 
-fn router(service_url: &str) -> Router {
+fn router(service_url: &str, auth: McpAuth) -> Router {
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true);
-    let server = ReadOnlyLanternServer::new(service_url);
+    let server = ReadOnlyLanternServer::new(service_url, auth.clone());
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
         config,
     );
-    Router::new().nest_service("/mcp", service)
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get({
+                let auth = auth.clone();
+                move || async move { Json(auth.protected_resource_metadata()) }
+            }),
+        )
+        .nest_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            add_tool_security_schemes,
+        ))
+        .layer(middleware::from_fn_with_state(
+            auth,
+            attach_optional_principal,
+        ))
 }
 
 #[cfg(test)]
@@ -200,21 +251,61 @@ mod tests {
         async fn version() -> axum::Json<Value> {
             axum::Json(json!({"version": "test-service"}))
         }
-        async fn search() -> axum::Json<Value> {
-            axum::Json(json!({"memory_items": [{"id": "fixture-id", "content": "test marker"}]}))
+        async fn search(axum::Json(arguments): axum::Json<Value>) -> axum::Json<Value> {
+            let phrase = arguments.get("phrase").and_then(Value::as_str);
+            let content = if phrase == Some("large") {
+                "x".repeat(300 * 1024)
+            } else {
+                "test marker".to_owned()
+            };
+            if phrase == Some("other") {
+                return axum::Json(json!({"memory_items": []}));
+            }
+            axum::Json(
+                json!({"memory_items": [{"id": "fixture-id", "content": content, "holder_actor_id": "matthew"}]}),
+            )
         }
         async fn context() -> axum::Json<Value> {
-            axum::Json(json!({"items": []}))
+            axum::Json(json!({"context": {"selected_ids": []}}))
+        }
+        async fn memory_item() -> axum::Json<Value> {
+            axum::Json(
+                json!({"memory_item": {"id": "fixture-id", "holder_actor_id": "matthew", "content": "test marker"}}),
+            )
+        }
+        async fn beliefs() -> axum::Json<Value> {
+            axum::Json(json!({"beliefs": [
+                {"id": "belief-fixture", "holder_key": "matthew", "current_value": "synthetic"},
+                {"id": "lucy-belief", "holder_key": "lucy", "current_value": "private synthetic"}
+            ]}))
+        }
+        async fn explain(
+            axum::extract::Path(id): axum::extract::Path<String>,
+        ) -> axum::Json<Value> {
+            let holder = if id == "lucy-belief" {
+                "lucy"
+            } else {
+                "matthew"
+            };
+            axum::Json(json!({"belief": {"id": id, "holder_key": holder}, "supporting_claims": []}))
         }
 
-        async fn rpc(router: &Router, body: Value) -> (axum::http::StatusCode, Value) {
+        async fn rpc(
+            router: &Router,
+            body: Value,
+            token: Option<&str>,
+        ) -> (axum::http::StatusCode, Value) {
+            let mut request = Request::post("/mcp")
+                .header("host", "127.0.0.1:4318")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
             let response = router
                 .clone()
                 .oneshot(
-                    Request::post("/mcp")
-                        .header("host", "127.0.0.1:4318")
-                        .header("content-type", "application/json")
-                        .header("accept", "application/json, text/event-stream")
+                    request
                         .body(axum::body::Body::from(body.to_string()))
                         .unwrap(),
                 )
@@ -229,12 +320,19 @@ mod tests {
             .route("/health/ready", get(ready))
             .route("/api/v1/version", get(version))
             .route("/api/v1/memory-items/search", post(search))
-            .route("/api/v1/epistemic/context", post(context));
+            .route("/api/v1/memory-items/search/read-only", post(search))
+            .route("/api/v1/memory-items/read-only/{id}", get(memory_item))
+            .route("/api/v1/epistemic/context/read-only", post(context))
+            .route("/api/v1/beliefs/search", get(beliefs))
+            .route("/api/v1/beliefs/search/read-only", get(beliefs))
+            .route("/api/v1/beliefs/{id}/explain", get(explain))
+            .route("/api/v1/beliefs/{id}/explain/read-only", get(explain));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let lantern_task =
             tokio::spawn(async move { axum::serve(listener, lantern).await.unwrap() });
-        let remote = router(&format!("http://{address}"));
+        let (auth, token) = crate::mcp_auth::synthetic_auth_and_token();
+        let remote = router(&format!("http://{address}"), auth);
 
         let (status, initialized) = rpc(
             &remote,
@@ -243,6 +341,7 @@ mod tests {
                 "params": {"protocolVersion": "2025-03-26", "capabilities": {},
                     "clientInfo": {"name": "lantern-test", "version": "1"}}
             }),
+            Some(&token),
         )
         .await;
         assert!(status.is_success());
@@ -254,6 +353,7 @@ mod tests {
         let (_, listed) = rpc(
             &remote,
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            Some(&token),
         )
         .await;
         let tools = listed["result"]["tools"].as_array().unwrap();
@@ -266,12 +366,28 @@ mod tests {
             tool["annotations"]["readOnlyHint"] == true
                 && tool["annotations"]["destructiveHint"] == false
                 && tool["annotations"]["openWorldHint"] == false
+                && tool["securitySchemes"][0]["type"] == "oauth2"
+                && tool["securitySchemes"][0]["scopes"][0] == "lantern:read"
         }));
+
+        let (_, unauthenticated) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "lantern_status", "arguments": {}}}),
+            None,
+        ).await;
+        assert_eq!(unauthenticated["result"]["isError"], true);
+        assert!(
+            unauthenticated["result"]["_meta"]["mcp/www_authenticate"][0]
+                .as_str()
+                .unwrap()
+                .contains("error=\"insufficient_scope\"")
+        );
 
         let (_, status_call) = rpc(
             &remote,
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {"name": "lantern_status", "arguments": {}}}),
+            Some(&token),
         )
         .await;
         assert_eq!(
@@ -279,10 +395,21 @@ mod tests {
             true
         );
 
+        let (_, context_call) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lantern_context", "arguments": {"query": "synthetic context"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(
+            context_call["result"]["structuredContent"]["context"]["selected_ids"],
+            json!([])
+        );
+
         let (_, search_call) = rpc(
             &remote,
             json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": "lantern_search", "arguments": {"phrase": "marker"}}}),
+            Some(&token),
         )
         .await;
         assert_eq!(
@@ -290,10 +417,74 @@ mod tests {
             "fixture-id"
         );
 
+        let (_, why_by_memory) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "lantern_why", "arguments": {"memory_id": "fixture-id"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(
+            why_by_memory["result"]["structuredContent"]["memory_item"]["holder_actor_id"],
+            "matthew"
+        );
+
+        let (_, why_by_belief) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lantern_why", "arguments": {"belief_id": "belief-fixture"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(
+            why_by_belief["result"]["structuredContent"]["belief"]["holder_key"],
+            "matthew"
+        );
+
+        let (_, why_by_query) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "lantern_why", "arguments": {"query": "synthetic"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(
+            why_by_query["result"]["structuredContent"]["belief"]["holder_key"],
+            "matthew"
+        );
+
+        let (_, private_belief) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "lantern_why", "arguments": {"belief_id": "lucy-belief"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(private_belief["result"]["isError"], true);
+
+        let (_, scoped_search) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "lantern_search", "arguments": {"phrase": "other"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(
+            scoped_search["result"]["structuredContent"]["memory_items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let (_, oversized) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "lantern_search", "arguments": {"phrase": "large"}}}),
+            Some(&token),
+        ).await;
+        assert_eq!(oversized["result"]["isError"], true);
+        assert!(
+            oversized["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("256 KiB")
+        );
+
         let (_, denied) = rpc(
             &remote,
             json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {"name": "lantern_remember", "arguments": {}}}),
+            Some(&token),
         )
         .await;
         assert_eq!(denied["error"]["code"], -32601);
@@ -302,6 +493,7 @@ mod tests {
             &remote,
             json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": {"name": "lantern_status", "arguments": {"unexpected": true}}}),
+            Some(&token),
         )
         .await;
         assert_eq!(invalid_args["result"]["isError"], true);
@@ -311,6 +503,14 @@ mod tests {
                 .unwrap()
                 .contains("unknown tool argument")
         );
+
+        let (_, archive_attempt) = rpc(
+            &remote,
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "lantern_search", "arguments": {"include_archived": true}}}),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(archive_attempt["result"]["isError"], true);
 
         lantern_task.abort();
     }

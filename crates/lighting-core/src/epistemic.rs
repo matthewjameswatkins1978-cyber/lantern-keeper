@@ -634,6 +634,15 @@ pub trait EpistemicRepository: Send + Sync {
         &self,
         include_stale: bool,
     ) -> Result<Vec<Belief>, EpistemicRepositoryError>;
+    async fn list_beliefs_bounded(
+        &self,
+        include_stale: bool,
+        limit: usize,
+    ) -> Result<Vec<Belief>, EpistemicRepositoryError> {
+        let mut beliefs = self.list_beliefs(include_stale).await?;
+        beliefs.truncate(limit);
+        Ok(beliefs)
+    }
     async fn mark_belief_stale(
         &self,
         id: &BeliefId,
@@ -652,6 +661,15 @@ pub trait EpistemicRepository: Send + Sync {
         &self,
         belief_id: &BeliefId,
     ) -> Result<Vec<BeliefRevision>, EpistemicRepositoryError>;
+    async fn list_belief_revisions_bounded(
+        &self,
+        belief_id: &BeliefId,
+        limit: usize,
+    ) -> Result<Vec<BeliefRevision>, EpistemicRepositoryError> {
+        let mut revisions = self.list_belief_revisions(belief_id).await?;
+        revisions.truncate(limit);
+        Ok(revisions)
+    }
     async fn store_context_pack(
         &self,
         pack: ContextPack,
@@ -668,6 +686,20 @@ pub trait EpistemicRepository: Send + Sync {
         &self,
         query: &MemoryItemSearch,
     ) -> Result<Vec<MemoryItem>, EpistemicRepositoryError>;
+    async fn get_memory_item(
+        &self,
+        id: &str,
+    ) -> Result<Option<MemoryItem>, EpistemicRepositoryError> {
+        Ok(self
+            .search_memory_items(&MemoryItemSearch {
+                phrase: None,
+                include_archived: true,
+                limit: 0,
+            })
+            .await?
+            .into_iter()
+            .find(|item| item.id.as_str() == id))
+    }
     async fn append_trace(&self, trace: Trace) -> Result<Trace, EpistemicRepositoryError>;
     async fn enqueue_proposal(
         &self,

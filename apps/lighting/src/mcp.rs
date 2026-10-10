@@ -121,7 +121,6 @@ pub(crate) fn call_tool(
                 arguments,
                 &[
                     "query",
-                    "actor",
                     "project_hints",
                     "scope",
                     "intent",
@@ -130,9 +129,50 @@ pub(crate) fn call_tool(
                 ],
             )?;
             let query = required_string(arguments, "query")?;
+            if query.chars().count() > 256 {
+                return Err("lantern_context query exceeds 256 characters".to_owned());
+            }
+            if arguments
+                .get("actor")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.len() > 128)
+            {
+                return Err("lantern_context actor exceeds 128 bytes".to_owned());
+            }
+            if arguments
+                .get("intent")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.chars().count() > 256)
+            {
+                return Err("lantern_context intent exceeds 256 characters".to_owned());
+            }
+            if let Some(hints) = arguments.get("project_hints").and_then(Value::as_array) {
+                if hints.len() > 8
+                    || hints
+                        .iter()
+                        .any(|v| v.as_str().is_none_or(|s| s.chars().count() > 128))
+                {
+                    return Err(
+                        "lantern_context accepts at most 8 project hints of 128 characters each"
+                            .to_owned(),
+                    );
+                }
+            }
+            if let Some(scope) = arguments.get("scope").and_then(Value::as_object) {
+                if scope.len() > 16
+                    || scope
+                        .iter()
+                        .any(|(k, v)| k.len() > 64 || v.as_str().is_none_or(|s| s.len() > 64))
+                {
+                    return Err(
+                        "lantern_context scope accepts at most 16 string entries of 64 bytes each"
+                            .to_owned(),
+                    );
+                }
+            }
             let body = json!({
                 "query": query,
-                "actor": arguments.get("actor"),
+                "actor": "matthew",
                 "project_hints": arguments
                     .get("project_hints")
                     .cloned()
@@ -145,7 +185,12 @@ pub(crate) fn call_tool(
                     .cloned()
                     .unwrap_or_else(|| json!(2048)),
             });
-            post_json(client, service_url, "/api/v1/epistemic/context", body)
+            post_json(
+                client,
+                service_url,
+                "/api/v1/epistemic/context/read-only",
+                body,
+            )
         }
         "lantern_remember" => {
             reject_unknown(
@@ -217,41 +262,57 @@ pub(crate) fn call_tool(
             }
         }
         "lantern_search" => {
-            reject_unknown(arguments, &["phrase", "include_archived", "limit"])?;
+            reject_unknown(arguments, &["phrase", "limit"])?;
+            let phrase = arguments.get("phrase").cloned().unwrap_or(Value::Null);
+            if phrase
+                .as_str()
+                .is_some_and(|phrase| phrase.chars().count() > 256)
+            {
+                return Err("lantern_search phrase exceeds 256 characters".to_owned());
+            }
+            let body = json!({
+                "phrase": phrase,
+                "include_archived": false,
+                "limit": arguments.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50)
+            });
             post_json(
                 client,
                 service_url,
-                "/api/v1/memory-items/search",
-                Value::Object(arguments.clone()),
+                "/api/v1/memory-items/search/read-only",
+                body,
             )
         }
         "lantern_why" => {
             reject_unknown(arguments, &["belief_id", "memory_id", "query"])?;
             match parse_why_target(arguments)? {
                 WhyTarget::Belief(belief_id) => {
+                    if belief_id.len() > 128 {
+                        return Err("belief_id exceeds 128 bytes".to_owned());
+                    }
                     reject_path_segment(&belief_id)?;
-                    get_json(
+                    let explanation = get_json(
                         client,
                         service_url,
-                        &format!("/api/v1/beliefs/{belief_id}/explain"),
-                    )
+                        &format!("/api/v1/beliefs/{belief_id}/explain/read-only"),
+                    )?;
+                    if explanation
+                        .pointer("/belief/holder_key")
+                        .and_then(Value::as_str)
+                        != Some("matthew")
+                    {
+                        return Err("belief not found".to_owned());
+                    }
+                    Ok(explanation)
                 }
                 WhyTarget::Memory(memory_id) => {
+                    if memory_id.len() > 128 {
+                        return Err("memory_id exceeds 128 bytes".to_owned());
+                    }
                     reject_path_segment(&memory_id)?;
-                    let body = post_json(
-                        client,
-                        service_url,
-                        "/api/v1/memory-items/search",
-                        json!({"include_archived": true, "limit": 0}),
-                    )?;
+                    let path = format!("/api/v1/memory-items/read-only/{memory_id}");
+                    let body = get_json(client, service_url, &path)?;
                     let memory_item = body
-                        .get("memory_items")
-                        .and_then(Value::as_array)
-                        .and_then(|items| {
-                            items.iter().find(|item| {
-                                item.get("id").and_then(Value::as_str) == Some(memory_id.as_str())
-                            })
-                        })
+                        .get("memory_item")
                         .cloned()
                         .ok_or_else(|| format!("memory item not found: {memory_id}"))?;
                     Ok(json!({
@@ -266,17 +327,26 @@ pub(crate) fn call_tool(
                     }))
                 }
                 WhyTarget::Query(query) => {
+                    if query.chars().count() > 256 {
+                        return Err("lantern_why query exceeds 256 characters".to_owned());
+                    }
                     let matches = get_json_query(
                         client,
                         service_url,
-                        "/api/v1/beliefs/search",
-                        &[("query", query.as_str()), ("include_stale", "false")],
+                        "/api/v1/beliefs/search/read-only",
+                        &[("query", query.as_str())],
                     )?;
                     let beliefs = matches
                         .get("beliefs")
                         .and_then(Value::as_array)
                         .cloned()
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|belief| {
+                            belief.get("holder_key").and_then(Value::as_str) == Some("matthew")
+                        })
+                        .take(50)
+                        .collect::<Vec<_>>();
                     if beliefs.len() != 1 {
                         return Ok(json!({
                             "ambiguous": beliefs.len() > 1,
@@ -295,7 +365,7 @@ pub(crate) fn call_tool(
                     get_json(
                         client,
                         service_url,
-                        &format!("/api/v1/beliefs/{belief_id}/explain"),
+                        &format!("/api/v1/beliefs/{belief_id}/explain/read-only"),
                     )
                 }
             }
@@ -477,9 +547,16 @@ fn post_json(
 
 fn decode_response(response: reqwest::blocking::Response) -> Result<Value, String> {
     let status = response.status();
-    let text = response
-        .text()
+    use std::io::Read;
+    const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+    let mut text = String::new();
+    response
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_string(&mut text)
         .map_err(|error| format!("response read failed: {error}"))?;
+    if text.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("Lantern response exceeded the 256 KiB tool output limit".to_owned());
+    }
     let body = serde_json::from_str(&text).unwrap_or_else(|_| json!({"message": text}));
     if status.is_success() {
         Ok(body)
@@ -524,10 +601,10 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             "Compile bounded current and historical context",
             json!({
                     "type": "object", "properties": {
-                    "query": {"type": "string"}, "actor": {"type": "string"},
-                    "project_hints": {"type": "array", "items": {"type": "string"}},
-                    "scope": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "intent": {"type": "string"}, "item_budget": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "query": {"type": "string", "maxLength": 256},
+                    "project_hints": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 128}},
+                    "scope": {"type": "object", "maxProperties": 16, "additionalProperties": {"type": "string", "maxLength": 64}},
+                    "intent": {"type": "string", "maxLength": 256}, "item_budget": {"type": "integer", "minimum": 1, "maximum": 100},
                     "token_budget": {"type": "integer", "minimum": 128, "maximum": 16000}
                 }, "required": ["query"], "additionalProperties": false
             }),
@@ -555,7 +632,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             "Search soft memories",
             json!({
                 "type": "object", "properties": {
-                    "phrase": {"type": ["string", "null"]}, "include_archived": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                    "phrase": {"type": ["string", "null"], "maxLength": 256}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}
                 }, "additionalProperties": false
             }),
         ),
@@ -564,9 +641,9 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             "Explain a belief or memory from recorded provenance; natural queries must resolve uniquely",
             json!({
                 "type": "object", "properties": {
-                    "belief_id": {"type": "string"},
-                    "memory_id": {"type": "string"},
-                    "query": {"type": "string"}
+                    "belief_id": {"type": "string", "maxLength": 128},
+                    "memory_id": {"type": "string", "maxLength": 128},
+                    "query": {"type": "string", "maxLength": 256}
                 },
                 "oneOf": [
                     {"required": ["belief_id"]},

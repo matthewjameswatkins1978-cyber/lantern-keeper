@@ -736,6 +736,60 @@ impl EpistemicService {
         })
     }
 
+    pub async fn explain_belief_readonly(
+        &self,
+        id: &str,
+    ) -> Result<BeliefExplanation, EpistemicOperationError> {
+        let belief = self.get_belief(id).await?;
+        if belief.holder_key != "matthew" {
+            return Err(EpistemicOperationError::NotFound);
+        }
+        let revisions = self
+            .repo
+            .list_belief_revisions_bounded(&belief.id, 50)
+            .await
+            .map_err(map_repository_error)?;
+        let mut claims = Vec::new();
+        for raw_id in belief
+            .lineage
+            .supporting_claim_ids
+            .iter()
+            .chain(&belief.lineage.contradictory_claim_ids)
+            .take(50)
+        {
+            let Ok(claim_id) = ClaimId::new(raw_id.clone()) else {
+                continue;
+            };
+            if let Some(claim) = self
+                .repo
+                .get_claim(&claim_id)
+                .await
+                .map_err(map_repository_error)?
+                && claim.holder_actor_id.as_deref() == Some("matthew")
+            {
+                claims.push(claim);
+            }
+        }
+        let supporting = belief
+            .lineage
+            .supporting_claim_ids
+            .iter()
+            .filter_map(|id| claims.iter().find(|claim| claim.id.as_str() == id).cloned())
+            .collect();
+        let contradictory = belief
+            .lineage
+            .contradictory_claim_ids
+            .iter()
+            .filter_map(|id| claims.iter().find(|claim| claim.id.as_str() == id).cloned())
+            .collect();
+        Ok(BeliefExplanation {
+            belief,
+            revisions,
+            supporting_claims: supporting,
+            contradictory_claims: contradictory,
+        })
+    }
+
     pub async fn search_beliefs(
         &self,
         query: &str,
@@ -759,6 +813,31 @@ impl EpistemicService {
                 .then_with(|| right.updated_at.cmp(&left.updated_at))
                 .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
         });
+        Ok(results.into_iter().map(|(_, belief)| belief).collect())
+    }
+
+    pub async fn search_beliefs_readonly(
+        &self,
+        query: &str,
+    ) -> Result<Vec<Belief>, EpistemicOperationError> {
+        let query = required_text(query.to_owned(), "belief search query")?;
+        let tokens = context_tokens(&query);
+        let mut results = self
+            .repo
+            .list_beliefs_bounded(false, 500)
+            .await
+            .map_err(map_repository_error)?
+            .into_iter()
+            .filter(|belief| belief.holder_key == "matthew" && belief.state == BeliefState::Active)
+            .map(|belief| (belief_relevance(&belief, &tokens, &BTreeMap::new()), belief))
+            .filter(|(score, _)| *score > 0)
+            .collect::<Vec<_>>();
+        results.sort_by(|(ls, l), (rs, r)| {
+            rs.cmp(ls)
+                .then_with(|| r.updated_at.cmp(&l.updated_at))
+                .then_with(|| l.id.to_string().cmp(&r.id.to_string()))
+        });
+        results.truncate(50);
         Ok(results.into_iter().map(|(_, belief)| belief).collect())
     }
 
@@ -953,9 +1032,103 @@ impl EpistemicService {
         Ok(matches.into_iter().map(|(_, memory)| memory).collect())
     }
 
+    pub async fn search_soft_readonly(
+        &self,
+        request: MemoryItemSearchRequest,
+    ) -> Result<Vec<MemoryItem>, EpistemicOperationError> {
+        let phrase = request
+            .phrase
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut memories = self
+            .repo
+            .search_memory_items(&MemoryItemSearch {
+                phrase: None,
+                include_archived: false,
+                limit: 500,
+            })
+            .await
+            .map_err(map_repository_error)?;
+        memories.retain(|memory| {
+            memory.holder_actor_id.as_deref() == Some("matthew") && !memory.archived
+        });
+        if let Some(phrase) = phrase {
+            let tokens = context_tokens(phrase);
+            if tokens.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut matches = memories
+                .into_iter()
+                .filter_map(|memory| {
+                    let content = memory.content.to_ascii_lowercase();
+                    let score = tokens
+                        .iter()
+                        .filter(|token| content.contains(token.as_str()))
+                        .count() as i32;
+                    (score > 0).then_some((score, memory))
+                })
+                .collect::<Vec<_>>();
+            matches.sort_by(|(ls, l), (rs, r)| {
+                rs.cmp(ls)
+                    .then_with(|| {
+                        r.salience
+                            .partial_cmp(&l.salience)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| r.created_at.cmp(&l.created_at))
+                    .then_with(|| l.id.to_string().cmp(&r.id.to_string()))
+            });
+            matches.truncate(request.limit.clamp(1, 50));
+            Ok(matches.into_iter().map(|(_, memory)| memory).collect())
+        } else {
+            memories.truncate(request.limit.clamp(1, 50));
+            Ok(memories)
+        }
+    }
+
+    pub async fn get_memory_item_readonly(
+        &self,
+        id: &str,
+    ) -> Result<MemoryItem, EpistemicOperationError> {
+        if id.trim().is_empty() || id.len() > 128 {
+            return Err(EpistemicOperationError::Invalid(
+                "memory ID is invalid".to_owned(),
+            ));
+        }
+        let memory = self
+            .repo
+            .get_memory_item(id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or(EpistemicOperationError::NotFound)?;
+        if memory.archived || memory.holder_actor_id.as_deref() != Some("matthew") {
+            return Err(EpistemicOperationError::NotFound);
+        }
+        Ok(memory)
+    }
+
     pub async fn compile_context(
         &self,
         request: ContextCompileRequest,
+    ) -> Result<ContextPack, EpistemicOperationError> {
+        self.compile_context_with_persistence(request, true, None)
+            .await
+    }
+
+    pub async fn compile_context_readonly(
+        &self,
+        request: ContextCompileRequest,
+    ) -> Result<ContextPack, EpistemicOperationError> {
+        self.compile_context_with_persistence(request, false, Some("matthew"))
+            .await
+    }
+
+    async fn compile_context_with_persistence(
+        &self,
+        request: ContextCompileRequest,
+        persist: bool,
+        principal_holder: Option<&str>,
     ) -> Result<ContextPack, EpistemicOperationError> {
         let query = required_text(request.query, "context query")?;
         let item_budget = request.item_budget.clamp(1, 100);
@@ -965,16 +1138,25 @@ impl EpistemicService {
             .repo
             .list_beliefs(true)
             .await
-            .map_err(map_repository_error)?;
+            .map_err(map_repository_error)?
+            .into_iter()
+            .filter(|belief| principal_holder.is_none_or(|holder| belief.holder_key == holder))
+            .collect::<Vec<_>>();
         let all_memories = self
             .repo
             .search_memory_items(&MemoryItemSearch {
                 phrase: None,
                 include_archived: false,
-                limit: 0,
+                limit: if principal_holder.is_some() { 500 } else { 0 },
             })
             .await
-            .map_err(map_repository_error)?;
+            .map_err(map_repository_error)?
+            .into_iter()
+            .filter(|memory| {
+                principal_holder
+                    .is_none_or(|holder| memory.holder_actor_id.as_deref() == Some(holder))
+            })
+            .collect::<Vec<_>>();
         let mut searchable_query = query.clone();
         for hint in &request.project_hints {
             searchable_query.push(' ');
@@ -1209,35 +1391,37 @@ impl EpistemicService {
             episode_refs,
             retrieval_trace,
         };
-        self.repo
-            .store_context_pack(pack.clone())
-            .await
-            .map_err(map_repository_error)?;
-        let trace = Trace {
-            id: TraceId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
-                EpistemicOperationError::Invalid("trace ID could not be created".to_owned())
-            })?,
-            event_type: "context_compiled".to_owned(),
-            actor_id: "lucy".to_owned(),
-            subject_id: Some(pack.id.to_string()),
-            input_ids: pack.selected_ids.clone(),
-            output_ids: vec![pack.id.to_string()],
-            details: BTreeMap::from([
-                ("compiler_version".to_owned(), "deterministic-v1".to_owned()),
-                ("item_budget".to_owned(), item_budget.to_string()),
-                ("token_budget".to_owned(), token_budget.to_string()),
-                (
-                    "estimated_token_usage".to_owned(),
-                    estimated_token_usage.to_string(),
-                ),
-                ("query".to_owned(), query),
-            ]),
-            created_at,
-        };
-        self.repo
-            .append_trace(trace)
-            .await
-            .map_err(map_repository_error)?;
+        if persist {
+            self.repo
+                .store_context_pack(pack.clone())
+                .await
+                .map_err(map_repository_error)?;
+            let trace = Trace {
+                id: TraceId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
+                    EpistemicOperationError::Invalid("trace ID could not be created".to_owned())
+                })?,
+                event_type: "context_compiled".to_owned(),
+                actor_id: "lucy".to_owned(),
+                subject_id: Some(pack.id.to_string()),
+                input_ids: pack.selected_ids.clone(),
+                output_ids: vec![pack.id.to_string()],
+                details: BTreeMap::from([
+                    ("compiler_version".to_owned(), "deterministic-v1".to_owned()),
+                    ("item_budget".to_owned(), item_budget.to_string()),
+                    ("token_budget".to_owned(), token_budget.to_string()),
+                    (
+                        "estimated_token_usage".to_owned(),
+                        estimated_token_usage.to_string(),
+                    ),
+                    ("query".to_owned(), query),
+                ]),
+                created_at,
+            };
+            self.repo
+                .append_trace(trace)
+                .await
+                .map_err(map_repository_error)?;
+        }
         Ok(pack)
     }
 

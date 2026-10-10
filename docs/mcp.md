@@ -36,6 +36,18 @@ cargo run -p lighting -- mcp-http
 
 It listens at `http://127.0.0.1:4318/mcp`. The bind host must be a loopback IP address. Configure the service URL with `LIGHTING_SERVICE_URL`; configure the adapter bind with `LIGHTING_MCP_HTTP_HOST` and `LIGHTING_MCP_HTTP_PORT` (defaults `127.0.0.1` and `4318`). Startup logs report the local bind address. The main REST service remains on its own loopback endpoint at port `4317`, and its routes are not mounted on the MCP listener.
 
+The remote adapter fails closed unless Auth0 resource-server configuration is supplied. Set these environment variables for the adapter process:
+
+- `AUTH0_ISSUER`: the exact issuer from the Auth0 tenant's OpenID discovery document, including its trailing slash when present.
+- `LIGHTING_MCP_OAUTH_AUDIENCE`: the Lantern MCP resource identifier configured in Auth0; it must exactly equal `LIGHTING_MCP_OAUTH_RESOURCE`.
+- `LIGHTING_MCP_OAUTH_JWKS_URL`: the exact JWKS URI published by that issuer's OpenID discovery document.
+- `LIGHTING_MCP_OAUTH_SUBJECT`: Matthew's immutable Auth0 `sub` claim. The adapter authorizes only this subject.
+- `LIGHTING_MCP_OAUTH_RESOURCE`: the public HTTPS origin for the MCP server (no path). The MCP transport endpoint itself is `<origin>/mcp`.
+
+At startup, Lantern fetches the issuer's OpenID discovery document and JWKS over HTTPS and verifies that the advertised issuer and JWKS URI match the configured values. Configure Auth0 to accept the MCP `resource` identifier and issue tokens for that exact resource (Auth0's Resource Parameter Compatibility Profile). Each tool call requires an RS256 access token with the exact issuer and audience, a live `exp` claim, and `lantern:read` in `scope`; the verified `sub` must equal the configured subject. The adapter publishes OAuth protected-resource metadata and marks every remote tool as OAuth-protected. Unauthenticated initialize and tool discovery remain available; unauthenticated tool calls return the OAuth challenge. Invalid bearer tokens receive HTTP 401.
+
+Access-disable procedure: stop the MCP adapter to disable remote access immediately, or remove the allowed subject from its environment and restart it (startup then fails closed). Auth0 JWT revocation does not invalidate already-issued self-contained access tokens at Lantern; keep their lifetime short and stop the adapter for immediate cutoff. The loaded JWKS is refreshed on process restart.
+
 The remote catalogue contains exactly:
 
 - `lantern_status`
@@ -132,8 +144,16 @@ A real Codex Desktop client has completed the full connected MCP lifecycle, incl
 
 That proves the bridge itself with a real MCP client. Other clients can use the same stdio contract where their product exposes a compatible local MCP/process integration surface.
 
-## Security boundary
+## Remote read-only MCP
 
-The MCP bridge is designed for local use. Do not expose the local write service as unauthenticated remote infrastructure.
+The `lighting mcp-http` adapter binds only to a loopback address and exposes exactly `lantern_status`, `lantern_search`, `lantern_context`, and `lantern_why`. Keep the Lantern write service private; route remote MCP traffic through this adapter only.
+
+Before startup, configure `AUTH0_ISSUER`, `LIGHTING_MCP_OAUTH_AUDIENCE`, `LIGHTING_MCP_OAUTH_JWKS_URL`, `LIGHTING_MCP_OAUTH_SUBJECT`, and `LIGHTING_MCP_OAUTH_RESOURCE`. The resource and audience are the same public HTTPS origin; the MCP transport endpoint is that origin plus `/mcp`. Startup checks the issuer's HTTPS OpenID configuration and JWKS URI. Each tool call must carry an RS256 access token with the configured issuer, audience and exact subject plus the `lantern:read` scope. The protected-resource metadata endpoint is `/.well-known/oauth-protected-resource`; missing or invalid credentials do not reach a tool handler.
+
+The adapter emits structured receipts with timestamp, principal subject, tool, outcome and duration. Receipts exclude tokens, queries and returned memory. Use access-token expiry and the identity provider's subject disablement to revoke access; there is no immediate per-token denylist.
+
+Remote retrieval is fixed to the configured Matthew subject. Context generation is capped at 500 candidate beliefs and memories, soft-memory search at 500 candidates and 50 results, belief search at 500 candidates and 50 results, and belief explanation at 50 revisions and 50 lineage claims. The adapter rejects responses larger than 256 KiB. Context packs and traces are not persisted by the remote context route. These are bounded retrieval limits; a search can omit matching records outside its bounded candidate window.
+
+The OAuth adapter still requires deployment-specific identity-provider and HTTPS endpoint configuration before any private data can be exposed. Do not expose the local write service as unauthenticated remote infrastructure.
 
 MCP memory access also does not create authority to execute arbitrary external effects. Lantern's authority/grant path remains a separate boundary.

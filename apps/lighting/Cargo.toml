@@ -15,6 +15,7 @@ lighting-cli = { path = "../../crates/lighting-cli" }
 lighting-core = { path = "../../crates/lighting-core" }
 lighting-service = { path = "../../crates/lighting-service" }
 lighting-store-surreal = { path = "../../crates/lighting-store-surreal" }
+jsonwebtoken = "=10.4.0"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 serde.workspace = true

@@ -22,6 +22,7 @@ use tracing_subscriber::EnvFilter;
 
 mod bridge_github;
 mod mcp;
+mod mcp_auth;
 mod mcp_http;
 mod trust_console;
 
