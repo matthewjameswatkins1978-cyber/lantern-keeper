@@ -329,6 +329,29 @@ fn recall_matrix_baseline_vs_candidate() {
         assert_eq!(candidates, 0, "no-match is not truncation");
     }
 
+    // 6b. Fetch-gate limit: patterns are LIKE %token%, so a longer query form
+    //     never reaches scoring against a note that only holds the shorter
+    //     form. Exact baseline parity (the old scorer had the same gate), but
+    //     recorded rather than claimed as recall.
+    let query = "herons";
+    let (candidate, truncated, candidates) = candidate_items(&conn, SCOPE_A, query);
+    report(
+        "fetch-gate-limit",
+        query,
+        &baseline_ids(&conn, SCOPE_A, query),
+        &candidate,
+    );
+    assert!(
+        candidate.iter().any(|(id, _)| id == "note-plural-herons"),
+        "the longer form recalls the longer-form note"
+    );
+    assert!(
+        !candidate.iter().any(|(id, _)| id == "note-heron"),
+        "the shorter-form note is behind the fetch gate, not mis-scored"
+    );
+    assert!(!truncated);
+    assert_eq!(candidates, 1);
+
     // 7. Budget: a hard item cap is reported, not hidden.
     let query = "copper heron shelf";
     let statement = search_memory_notes(SCOPE_A, &pattern(query), 128);

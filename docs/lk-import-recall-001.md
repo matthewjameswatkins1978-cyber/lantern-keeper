@@ -87,9 +87,13 @@ Known lexical limits, deliberately not papered over: true paraphrase with no
 shared content word still returns no match, a misspelling of the only
 distinctive token returns no match, and the four-character stem floor means a
 three-letter stem does not match its longer form (`cat` does not recall
-`category`). These are reported as no-match rather than guessed at. Semantic
-recall is out of scope for this candidate; the measured baseline is recorded so
-a later comparison has a number to beat.
+`category`). The shared-prefix rule only widens *scoring*: candidate fetch is
+still `LIKE %token%`, so a longer query form cannot reach a note that holds only
+the shorter one (`herons` does not recall a note containing only `heron`). That
+gate is unchanged from the baseline — no regression — but widening the fetch
+would have to revisit it. These cases are reported as no-match rather than
+guessed at. Semantic recall is out of scope for this candidate; the measured
+baseline is recorded so a later comparison has a number to beat.
 
 Exact-id reads are a separate path: `lantern_get_source` resolves a note by id
 without reporting `archived`, so an archived note stays byte-retrievable when
