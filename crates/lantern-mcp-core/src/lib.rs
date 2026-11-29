@@ -817,15 +817,20 @@ pub fn escape_like(text: &str) -> String {
 /// Token-overlap relevance score for the hosted recall lanes.
 ///
 /// Tokenisation is the shared canonical one (`lighting_core::lexical`), so a
-/// hosted lexical match means the same thing as a native one: whole tokens,
-/// lowercase, stopwords dropped. The hosted subset still lacks native
+/// hosted lexical match means the same thing as a native one: lowercase whole
+/// tokens, stopwords dropped, and inflections matched by the shared bounded
+/// prefix rule (`tokens_match`). The hosted subset still lacks native
 /// scope/state weighting and lineage hydration, so callers are told the
 /// ranking is a bounded subset rather than native parity.
 pub fn context_score(payload: &str, query: &str) -> u32 {
     let haystack = lighting_core::lexical::context_tokens(payload);
     lighting_core::lexical::context_tokens(query)
         .iter()
-        .filter(|token| haystack.iter().any(|candidate| candidate == *token))
+        .filter(|token| {
+            haystack
+                .iter()
+                .any(|candidate| lighting_core::lexical::tokens_match(token, candidate))
+        })
         .count() as u32
 }
 
@@ -1350,6 +1355,22 @@ mod tests {
         assert_eq!(hit.candidate.source_id.as_deref(), Some(HERON_SOURCE));
         assert_eq!(hit.score, 3, "copper, heron and shelf all overlap");
         assert!(!with_note.no_match());
+    }
+
+    #[test]
+    fn inflected_tokens_still_match_after_the_tokenizer_change() {
+        // Baseline (substring) matched "otters" for "otter"; exact whole-token
+        // equality would have been a recall regression, so the shared-prefix
+        // rule keeps it while still refusing stopword noise.
+        assert_eq!(
+            context_score("matthew.heron_preference = herons", "heron"),
+            1
+        );
+        assert_eq!(context_score("the migration checkpoints", "migrations"), 1);
+        assert_eq!(
+            context_score("where is the metal bird kept", "metal bird"),
+            2
+        );
     }
 
     #[test]

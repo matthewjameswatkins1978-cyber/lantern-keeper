@@ -48,6 +48,11 @@ const NOTES_SCOPE_A: &[Fixture] = &[
         created_at: "2026-11-25T08:00:00.000000000Z",
     },
     Fixture {
+        id: "note-plural-herons",
+        content: "Two herons were counted at the reed bed.",
+        created_at: "2026-11-24T08:00:00.000000000Z",
+    },
+    Fixture {
         id: "note-archived-heron",
         content: "The copper heron was temporarily on shelf nine.",
         created_at: "2026-11-28T08:00:00.000000000Z",
@@ -292,6 +297,22 @@ fn recall_matrix_baseline_vs_candidate() {
         candidate.first().map(|(id, _)| id.as_str()),
         Some("note-heron"),
         "one intact token is enough to recall, ranked first"
+    );
+
+    // 5b. Inflected cue: the baseline substring scorer matched "otters" for
+    //     "otter"; exact whole-token equality would have been a recall
+    //     regression, so the shared prefix rule must keep reaching the note.
+    let query = "heron";
+    let (candidate, _, _) = candidate_items(&conn, SCOPE_A, query);
+    report(
+        "inflected-cue",
+        query,
+        &baseline_ids(&conn, SCOPE_A, query),
+        &candidate,
+    );
+    assert!(
+        candidate.iter().any(|(id, _)| id == "note-plural-herons"),
+        "an inflected form still recalls the note"
     );
 
     // 6. No-answer cases stay honest: no false confidence, and stopwords

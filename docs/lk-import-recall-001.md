@@ -48,9 +48,20 @@ record — false confidence about what had been recalled.
 - **One lexical authority.** Tokenisation moved from `lighting-service` into
   `lighting-core::lexical` and is used by the native context compiler and the
   hosted scorer alike: split on non-alphanumeric ASCII, drop one-character
-  tokens and the closed stopword list, lowercase, compare whole tokens. The
+  tokens and the closed stopword list, lowercase. Tokens match on exact
+  equality or a shared prefix where the shorter token is at least four
+  characters, so an inflection still recalls (`otter`/`otters`,
+  `migration`/`migrations`) while `her` no longer "matches" `heron`. The
   hosted ranking still lacks native scope/state weighting and lineage
   hydration, and says so in every response (`ranking` field).
+- **Widened search matching.** Baseline search matched the whole query as one
+  substring pattern. Search now uses the same canonical token set as context
+  (up to eight bound `LIKE` patterns, OR-ed), which is what makes multi-word
+  factual queries work at all; it is a second deliberate behaviour change.
+- **Cap disclosure.** Each lane still clamps at 128 rows (`MAX_CANDIDATES`),
+  ordered newest-first, so matches older than the cap are never scored.
+  `lanes_capped` is true whenever either lane returned its full cap, and
+  `candidate_count` is explicitly post-cap.
 
 Nothing here writes. Both lanes are `SELECT`s, all patterns and limits stay
 bound parameters, and authorisation still happens before candidate selection.
@@ -64,32 +75,44 @@ real read statements through the real ranking/budget functions. Run
 
 | case | query | baseline (beliefs only) | candidate (beliefs + notes) |
 | --- | --- | --- | --- |
-| exact cue | `copper heron shelf` | `belief-heron` | `note-heron:note`, `belief-heron:belief`, `note-distractor:note` |
+| exact cue | `copper heron shelf` | `belief-heron` | `note-heron:note`, `belief-heron:belief`, then weaker overlapping notes |
 | partial multi-cue | `chisels north drawer` | — | `note-stonecutter:note` |
 | current vs stale | `copper heron` | `belief-heron` | note first; archived note and superseded belief absent |
 | misspelt cue | `coper heron` | `belief-heron` | `note-heron:note` first, then the shared-token distractor |
+| inflected cue | `heron` | `belief-heron` | `note-heron:note` and `note-plural-herons:note` both recalled |
 | stopword-only question | `where is the metal bird kept` | — | — (honest no-match) |
 | no-answer | `zebra giraffe` | — | — (honest no-match) |
 
 Known lexical limits, deliberately not papered over: true paraphrase with no
-shared content word, and a misspelling of the only distinctive token, still
-return no match. They are reported as no-match rather than guessed at. Semantic
+shared content word still returns no match, a misspelling of the only
+distinctive token returns no match, and the four-character stem floor means a
+three-letter stem does not match its longer form (`cat` does not recall
+`category`). These are reported as no-match rather than guessed at. Semantic
 recall is out of scope for this candidate; the measured baseline is recorded so
 a later comparison has a number to beat.
+
+Exact-id reads are a separate path: `lantern_get_source` resolves a note by id
+without reporting `archived`, so an archived note stays byte-retrievable when
+its id is already known. That is deliberately unchanged here — it is an
+exact-handle read, not a recall path — but it means "archived" is not the same
+as "unreachable", and a later change should label the state rather than imply
+absence.
 
 ## Verification (this candidate)
 
 - `cargo test -p lantern-mcp-core -p lighting-store-d1` — unit + fixture
-  suites green (24 mcp-core tests including 6 new recall-lane tests; new
-  `recall_lanes` 4/4 and `recall_matrix` 1/1).
-- `cargo test -p lighting-core -p lighting-service --lib` — 77 + 83 green
+  suites green (25 mcp-core tests including 7 new recall-lane tests; new
+  `recall_lanes` 4/4 and `recall_matrix` 1/1 across seven query cases).
+- `cargo test -p lighting-core -p lighting-service --lib` — 78 + 83 green
   (1 ignored, pre-existing).
 - `cargo clippy -p lighting-core -p lighting-store-d1 -p lantern-mcp-core
   -p lighting-service --all-targets -- -D warnings` — clean.
 - `cargo check` in `apps/lighting-worker` (own workspace) — clean.
-- `cargo fmt --check` is **not** clean at this base commit; the two
-  pre-existing formatting drifts are left untouched and no new drift was
-  introduced (formatter output compared file by file).
+- `cargo fmt --check` is **not** clean at this base commit. Two pre-existing
+  drifts are left untouched (mcp-core `load_credentials`, and six worker
+  regions outside this change); the rewritten worker import block happened to
+  fix a seventh, so this branch carries strictly one fewer drift and no new
+  one (formatter output compared file by file).
 
 ## Rollback
 

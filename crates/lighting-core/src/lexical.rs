@@ -20,6 +20,31 @@ pub fn context_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Shortest token length allowed to match on a shared prefix.
+///
+/// Below this an inflectional guess becomes noise ("her" matching "heron"), so
+/// only exact equality counts.
+const STEM_MIN_LEN: usize = 4;
+
+/// Do two tokens mean the same thing for retrieval?
+///
+/// Exact equality, or a shared prefix where the shorter token is at least
+/// [`STEM_MIN_LEN`] long. That covers the inflections a whole-token comparison
+/// would drop — `otter`/`otters`, `migration`/`migrations`,
+/// `report`/`reporting` — while keeping the rule deterministic, bounded and
+/// model-free. It is a small stem approximation, not linguistics.
+pub fn tokens_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    shorter.len() >= STEM_MIN_LEN && longer.starts_with(shorter)
+}
+
 /// Stopwords carry no retrieval signal on their own. Keeping the list closed
 /// and explicit avoids a model-driven or locale-dependent rule.
 fn is_lexical_stopword(token: &str) -> bool {
@@ -89,5 +114,19 @@ mod tests {
             context_tokens("copper heron shelf"),
             vec!["copper".to_owned(), "heron".to_owned(), "shelf".to_owned()]
         );
+    }
+
+    #[test]
+    fn inflections_match_but_short_prefixes_do_not() {
+        assert!(tokens_match("otter", "otters"));
+        assert!(tokens_match("otters", "otter"));
+        assert!(tokens_match("migration", "migrations"));
+        assert!(tokens_match("report", "reporting"));
+        assert!(tokens_match("heron", "heron"));
+        // Below the stem floor a shared prefix is not evidence.
+        assert!(!tokens_match("her", "heron"));
+        assert!(!tokens_match("cat", "category"));
+        // Different words with no shared prefix never match.
+        assert!(!tokens_match("heron", "stonecutter"));
     }
 }

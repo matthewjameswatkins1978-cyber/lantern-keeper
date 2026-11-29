@@ -218,6 +218,7 @@ async fn call_tool(
             .await?;
             let ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
             let candidate_count = ranked.len();
+            let capped = lanes_capped(&belief_rows, &note_rows);
             let results: Vec<Value> = ranked
                 .into_iter()
                 .take(args.limit)
@@ -228,6 +229,7 @@ async fn call_tool(
                 "count": results.len(),
                 "candidate_count": candidate_count,
                 "truncated": candidate_count > results.len(),
+                "lanes_capped": capped,
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
@@ -255,6 +257,7 @@ async fn call_tool(
             let candidates = recall_candidates(&belief_rows, &note_rows);
             let pack =
                 assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
+            let capped = lanes_capped(&belief_rows, &note_rows);
             let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
             Ok(json!({
                 "items": items,
@@ -263,6 +266,7 @@ async fn call_tool(
                 "truncated": pack.truncated,
                 "candidate_count": pack.candidate_count,
                 "no_match": pack.no_match(),
+                "lanes_capped": capped,
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
@@ -377,6 +381,13 @@ fn text_field(row: &Value, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// True when either lane returned its full cap, so matches ordered beyond the
+/// cap were never scored. `candidate_count` is post-cap; this flag says so
+/// instead of letting a bounded read look like a complete one.
+fn lanes_capped(belief_rows: &[Value], note_rows: &[Value]) -> bool {
+    belief_rows.len() >= store::MAX_CANDIDATES || note_rows.len() >= store::MAX_CANDIDATES
 }
 
 /// One typed candidate list assembled from a belief lane and a note lane.
