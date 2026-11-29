@@ -17,11 +17,12 @@
 
 use lantern_mcp_core::{
     ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
-    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, authenticate,
+    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, assemble_context_fallback,
+    authenticate,
     canonical_from_millis, classify_d1_error, deterministic_id, escape_like, from_batch_refusal,
     load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
     parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
-    rank_recall, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
+    fuzzy_probe_patterns, rank_recall, rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
     source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
@@ -220,9 +221,34 @@ async fn call_tool(
                 &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
             )
             .await?;
-            let ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
+            let mut ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
+            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            let mut fuzzy_fallback = false;
+            // Typo tolerance only after the exact pass found nothing, through
+            // the same scoped statement and row clamp.
+            if ranked.is_empty() {
+                let probe = fuzzy_probe_patterns(&args.query);
+                if !probe.is_empty() {
+                    let probe_beliefs = d1_rows(
+                        env,
+                        &store::search_beliefs(&scope_hash, &probe, store::MAX_CANDIDATES),
+                    )
+                    .await?;
+                    let probe_notes = d1_rows(
+                        env,
+                        &store::search_memory_notes(&scope_hash, &probe, store::MAX_CANDIDATES),
+                    )
+                    .await?;
+                    let probe_ranked =
+                        rank_recall_fuzzy(recall_candidates(&probe_beliefs, &probe_notes), &args.query);
+                    if !probe_ranked.is_empty() {
+                        ranked = probe_ranked;
+                        capped = lanes_capped(&probe_beliefs, &probe_notes);
+                        fuzzy_fallback = true;
+                    }
+                }
+            }
             let candidate_count = ranked.len();
-            let capped = lanes_capped(&belief_rows, &note_rows);
             let results: Vec<Value> = ranked
                 .into_iter()
                 .take(args.limit)
@@ -234,6 +260,7 @@ async fn call_tool(
                 "candidate_count": candidate_count,
                 "truncated": candidate_count > results.len(),
                 "lanes_capped": capped,
+                "fuzzy_fallback": fuzzy_fallback,
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
@@ -275,9 +302,56 @@ async fn call_tool(
                 ),
             )
             .await?;
-            let candidates = recall_candidates(&belief_rows, &note_rows);
-            let pack = assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
-            let capped = lanes_capped(&belief_rows, &note_rows);
+            let mut candidates = recall_candidates(&belief_rows, &note_rows);
+            let mut pack = assemble_context(
+                candidates.clone(),
+                &args.query,
+                args.item_budget,
+                args.token_budget,
+            );
+            let mut fuzzy_fallback = false;
+            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            // Exact pass first. Typo tolerance is attempted ONLY when that pass
+            // produced no items, and it re-reads the same scope, the same
+            // archived/stale filters and the same row clamp through a wider
+            // prefix probe — it never widens authorisation.
+            if pack.no_match() {
+                let probe = fuzzy_probe_patterns(&args.query);
+                if !probe.is_empty() {
+                    let probe_beliefs = d1_rows(
+                        env,
+                        &store::search_beliefs_between(
+                            &scope_hash,
+                            &probe,
+                            store::MAX_CANDIDATES,
+                            window.as_ref(),
+                        ),
+                    )
+                    .await?;
+                    let probe_notes = d1_rows(
+                        env,
+                        &store::search_memory_notes_between(
+                            &scope_hash,
+                            &probe,
+                            store::MAX_CANDIDATES,
+                            window.as_ref(),
+                        ),
+                    )
+                    .await?;
+                    candidates = recall_candidates(&probe_beliefs, &probe_notes);
+                    capped = lanes_capped(&probe_beliefs, &probe_notes);
+                    let (fallback_pack, used) = assemble_context_fallback(
+                        candidates.clone(),
+                        &args.query,
+                        args.item_budget,
+                        args.token_budget,
+                    );
+                    if used && !fallback_pack.no_match() {
+                        pack = fallback_pack;
+                        fuzzy_fallback = true;
+                    }
+                }
+            }
             let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
             Ok(json!({
                 "items": items,
@@ -287,6 +361,7 @@ async fn call_tool(
                 "candidate_count": pack.candidate_count,
                 "no_match": pack.no_match(),
                 "lanes_capped": capped,
+                "fuzzy_fallback": fuzzy_fallback,
                 "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
                 "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
@@ -493,6 +568,7 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
     // and `content_chars` make the difference explicit instead of leaving a
     // caller to guess whether the payload is complete.
     let preview = recall_preview(&candidate.content);
+    let match_kind = if scored.fuzzy { "fuzzy" } else { "exact" };
     match candidate.kind {
         RecallKind::Belief => json!({
             "kind": "belief",
@@ -504,7 +580,8 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
             "payload_truncated": preview.truncated,
             "content_chars": preview.total_chars,
             "score": scored.score,
-            "reasons": reasons
+            "reasons": reasons,
+            "match_kind": match_kind
         }),
         RecallKind::Note => json!({
             "kind": "note",
@@ -516,7 +593,8 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
             "payload_truncated": preview.truncated,
             "content_chars": preview.total_chars,
             "score": scored.score,
-            "reasons": reasons
+            "reasons": reasons,
+            "match_kind": match_kind
         }),
     }
 }

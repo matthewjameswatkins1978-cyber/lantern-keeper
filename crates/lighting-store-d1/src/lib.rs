@@ -480,7 +480,7 @@ fn push_window(
     }
 }
 
-/// Bounded scoped note list, newest firstst, with the `source_id` handle that
+/// Bounded scoped note list, newest first, with the `source_id` handle that
 /// [`source_bytes`] resolves to exact content. Zero-write. A row written
 /// before schema 0002 reports a NULL handle honestly; none is invented.
 pub fn memory_note_list(scope_hash: &str, limit: usize) -> SqlStatement {

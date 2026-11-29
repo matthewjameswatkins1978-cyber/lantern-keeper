@@ -58,7 +58,7 @@ is for *hydration*, and both report their own truncation honestly.
 - an out-of-range window returns nothing rather than falling back to unfiltered.
 
 `crates/lantern-mcp-core` — 5 new unit tests: canonical-timestamp shape and range
-rejection (including `23rd`, a 20-char form, month 13, day 32, hour 24), window
+rejection (including `23rd`, a 19-character form, month 13, day 32, hour 24), window
 parsing/refusal, byte-cap resume (`first.text + second.text == content`), UTF-8
 boundary snapping (`é`/`🏮` never split; a 1-byte cap yields an empty span with
 `span_end = 0`), and `get_source` argument rules.
@@ -70,6 +70,10 @@ crates, worker workspace `check --tests` clean.
 ## Deliberately excluded, with reasons
 
 - **No validity windows.** No schema support; refusing beats pretending.
+- **Timestamp validation is shape-level, not calendrical.** A day of 31 passes in
+  any month. That is deliberate: the filter only ever narrows a scoped read, so a
+  loose-but-monotonic bound cannot widen results or leak data; a strict calendar
+  check would add failure modes without a safety gain.
 - **No heading/section retrieval.** `source_outline` is native-only today; a
   section tool on the hosted surface is a product decision, not a fixture. This
   is the next EW5 increment, not a silent gap.

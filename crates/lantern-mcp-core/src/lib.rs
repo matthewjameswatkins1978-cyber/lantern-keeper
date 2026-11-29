@@ -1072,6 +1072,9 @@ impl RecallCandidate {
 pub struct ScoredRecall {
     pub score: u32,
     pub candidate: RecallCandidate,
+    /// True when this item was selected by the bounded typo pass rather than
+    /// by exact token overlap. Additive disclosure for the caller.
+    pub fuzzy: bool,
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -1088,8 +1091,161 @@ pub fn rank_recall(
         .map(|candidate| ScoredRecall {
             score: context_score(&candidate.content, query),
             candidate,
+            fuzzy: false,
         })
         .filter(|scored| scored.score > 0)
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
+            .then_with(|| {
+                left.candidate
+                    .kind
+                    .as_str()
+                    .cmp(right.candidate.kind.as_str())
+            })
+            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+    });
+    scored
+}
+
+// ---------------------------------------------------------------------------
+// Bounded typo tolerance (EW4)
+// ---------------------------------------------------------------------------
+
+/// Shortest token allowed into the fuzzy pass. Below this the edit budget
+/// matches too much: `her` vs `heron` is a different word, not a typo.
+pub const FUZZY_MIN_TOKEN_LEN: usize = 5;
+
+/// Length at which the budget widens from one edit to two. Two edits on a short
+/// token is guesswork; on a long token it is a plausible transposition.
+pub const FUZZY_WIDENED_TOKEN_LEN: usize = 8;
+
+/// Prefix length used to widen the fetch probe. A misspelt token is never
+/// matched by `LIKE %misspelt%`, so the fallback probes a short prefix inside
+/// the same scope, statement and row clamp. No new index, no wider authority.
+pub const FUZZY_PROBE_PREFIX: usize = 4;
+
+/// True when the bounded edit distance between two tokens is within budget.
+///
+/// Optimal string alignment (insert/delete/substitute/adjacent transpose), so a
+/// transposition like `pochaed` -> `pochade` costs one edit rather than two.
+/// This is a typo tolerance, not a spell corrector: it never suggests a word,
+/// it only decides whether the stored token is close enough to the typed one.
+pub fn fuzzy_token_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return false;
+    }
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if shorter.chars().count() < FUZZY_MIN_TOKEN_LEN {
+        return false;
+    }
+    let budget = if longer.chars().count() >= FUZZY_WIDENED_TOKEN_LEN {
+        2
+    } else {
+        1
+    };
+    within_edit_budget(shorter, longer, budget)
+}
+
+/// True when the optimal string alignment distance is at most `max`.
+pub fn within_edit_budget(left: &str, right: &str, max: usize) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > max {
+        return false;
+    }
+    let mut previous_previous: Vec<usize> = vec![0; right.len() + 1];
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current: Vec<usize> = vec![0; right.len() + 1];
+    for (row, left_char) in left.iter().enumerate() {
+        current[0] = row + 1;
+        let mut row_minimum = current[0];
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != right_char);
+            let deletion = previous[column + 1] + 1;
+            let insertion = current[column] + 1;
+            let mut best = substitution.min(deletion).min(insertion);
+            if row > 0
+                && column > 0
+                && left_char == &right[column - 1]
+                && left[row - 1] == *right_char
+            {
+                best = best.min(previous_previous[column - 1] + 1);
+            }
+            current[column + 1] = best;
+            row_minimum = row_minimum.min(best);
+        }
+        if row_minimum > max {
+            return false;
+        }
+        std::mem::swap(&mut previous_previous, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()] <= max
+}
+
+/// Prefix probe patterns for a fallback fetch: one per long-enough query token,
+/// deduplicated and bounded, so the widened probe stays small.
+pub fn fuzzy_probe_patterns(query: &str) -> Vec<String> {
+    let mut patterns: Vec<String> = Vec::new();
+    for token in lighting_core::lexical::context_tokens(query) {
+        if token.chars().count() < FUZZY_MIN_TOKEN_LEN {
+            continue;
+        }
+        let prefix: String = token.chars().take(FUZZY_PROBE_PREFIX).collect();
+        let pattern = format!("%{}%", escape_like(&prefix));
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+        if patterns.len() >= 4 {
+            break;
+        }
+    }
+    patterns
+}
+
+/// Rank candidates with the fuzzy budget, used only when exact matching found
+/// nothing. Exact token matches dominate (two points) over tolerated typos (one
+/// point), so a fuzzy pass can never outrank an exact hit that exists.
+pub fn rank_recall_fuzzy(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let query_tokens = lighting_core::lexical::context_tokens(query);
+    let mut scored: Vec<ScoredRecall> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let candidate_tokens = lighting_core::lexical::context_tokens(&candidate.content);
+            let mut score = 0u32;
+            let mut fuzzy_hit = false;
+            for token in &query_tokens {
+                if candidate_tokens.iter().any(|existing| existing == token)
+                    || candidate_tokens
+                        .iter()
+                        .any(|existing| lighting_core::lexical::tokens_match(token, existing))
+                {
+                    score += 2;
+                } else if candidate_tokens
+                    .iter()
+                    .any(|existing| fuzzy_token_match(token, existing))
+                {
+                    score += 1;
+                    fuzzy_hit = true;
+                }
+            }
+            (score > 0).then_some(ScoredRecall {
+                score,
+                candidate,
+                fuzzy: fuzzy_hit,
+            })
+        })
         .collect();
     scored.sort_by(|left, right| {
         right
@@ -1137,6 +1293,59 @@ pub fn assemble_context(
     token_budget: usize,
 ) -> RecallPack {
     let ranked = rank_recall(candidates, query);
+    let candidate_count = ranked.len();
+    let mut items = Vec::new();
+    let mut estimated_tokens = 0usize;
+    let mut truncated = false;
+    for scored in ranked {
+        if items.len() >= item_budget {
+            truncated = true;
+            break;
+        }
+        let item_tokens = scored.candidate.content.len() / 4 + 24;
+        if estimated_tokens + item_tokens > token_budget {
+            truncated = true;
+            break;
+        }
+        estimated_tokens += item_tokens;
+        items.push(scored);
+    }
+    RecallPack {
+        items,
+        estimated_tokens,
+        truncated,
+        candidate_count,
+    }
+}
+
+/// Assemble a context pack, falling back to bounded typo tolerance only when
+/// the exact pass produced no items.
+///
+/// "No items" is judged on the caller's own ranked result, so it already
+/// carries that caller's scope, `archived`/`stale` filters and row clamp — the
+/// fallback inherits the same authorisation, it never widens it. The returned
+/// flag tells the caller which pass answered, so a typo hit can never be
+/// mistaken for an exact one.
+pub fn assemble_context_fallback(
+    candidates: Vec<RecallCandidate>,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> (RecallPack, bool) {
+    let exact = assemble_context(candidates.clone(), query, item_budget, token_budget);
+    if !exact.no_match() {
+        return (exact, false);
+    }
+    let fuzzy = pack_ranked(
+        rank_recall_fuzzy(candidates, query),
+        item_budget,
+        token_budget,
+    );
+    (fuzzy, true)
+}
+
+/// Apply the shared item/token budget to an already ranked list.
+fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usize) -> RecallPack {
     let candidate_count = ranked.len();
     let mut items = Vec::new();
     let mut estimated_tokens = 0usize;
