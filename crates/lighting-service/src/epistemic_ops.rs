@@ -1,16 +1,19 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::Utc;
+use lighting_core::lexical::context_tokens;
 use lighting_core::{
     Belief, BeliefId, BeliefLineage, BeliefRevision, BeliefRevisionId, BeliefState, Claim, ClaimId,
-    ContextPack, ContextPackId, ContextTrace, DimensionDefinition, Episode, EpisodeTitle,
-    EpistemicError, EpistemicRepository, EpistemicRepositoryError, MemoryItem, MemoryItemSearch,
+    ContextPack, ContextPackId, ContextSection, ContextTrace, CorrectionIdempotencyRecord,
+    CorrectionWriteBatch, DimensionDefinition, Episode, EpisodeTitle, EpistemicError,
+    EpistemicRepository, EpistemicRepositoryError, MemoryItem, MemoryItemSearch,
     MemoryPathRepository, NewBelief, NewClaim, NewGraphRelation, NewMemoryItem, NewSource,
     PredicateDefinition, PredicateStatus, Proposal, ProposalId, ReconciliationAction,
-    ReconciliationDecision, SourceContent, SourceKind, SourceRepository, SourceTitle, Stance,
-    StoreSourceResult, Trace, TraceId, TrustClass, normalize_registry_key, propagate_stale_beliefs,
-    reconcile_claim,
+    ReconciliationDecision, Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
+    Stance, StoreSourceResult, Trace, TraceId, TrustClass, normalize_registry_key,
+    propagate_stale_beliefs, reconcile_claim,
 };
+use sha2::{Digest, Sha256};
 
 use crate::epistemic_dto::{
     BeliefRequest, ClaimRequest, ContextCompileRequest, CorrectionRequest,
@@ -27,18 +30,22 @@ pub enum EpistemicOperationError {
     Invalid(String),
     #[error("epistemic record was not found")]
     NotFound,
+    #[error("correction target revision does not match the expected current revision: {0}")]
+    RevisionConflict(String),
+    #[error("idempotency key was already used with a different correction payload: {0}")]
+    IdempotencyConflict(String),
     #[error("epistemic repository operation failed")]
     Repository(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ReconciliationResult {
     pub claim: Claim,
     pub decision: ReconciliationDecision,
     pub belief: Option<Belief>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct CorrectionResult {
     pub source_id: String,
     pub episode_id: String,
@@ -55,6 +62,23 @@ pub struct LiveClaimResult {
     pub claim: Claim,
     pub reconciliation: ReconciliationResult,
 }
+
+/// Hard cap on candidates fetched by `compile_context_scoped`.
+///
+/// LK-HOST-001 v1.1: <=128 total candidates across authorised lanes; the
+/// hosted scoped path has a single typed-belief lane today.
+const SCOPED_CANDIDATE_LIMIT: usize = 128;
+/// Hard cap on unique lineage claim IDs hydrated per scoped context call.
+/// Bounded point lookups; typed nonaccepted beyond. D1 batched hydration is
+/// an M2 concern.
+const MAX_LINEAGE_HYDRATION_IDS: usize = 512;
+/// Response-size ceiling for hosted context packs (256 KiB, aligned with
+/// `docs/mcp.md`).
+const HOSTED_CONTEXT_PACK_MAX_BYTES: usize = 256 * 1024;
+/// Principal bound into correction idempotency keys (delta-2). Matches the
+/// existing correction originator; M3 replaces this with the authenticated
+/// principal.
+pub const CORRECTION_IDEMPOTENCY_PRINCIPAL: &str = "matthew";
 
 struct TextEvidence {
     source_id: String,
@@ -82,6 +106,14 @@ impl From<EpistemicOperationError> for ApiError {
                 code: "epistemic_record_not_found".to_owned(),
                 message: "The requested epistemic record does not exist".to_owned(),
             },
+            EpistemicOperationError::RevisionConflict(message) => ApiError {
+                code: "revision_conflict".to_owned(),
+                message,
+            },
+            EpistemicOperationError::IdempotencyConflict(message) => ApiError {
+                code: "idempotency_conflict".to_owned(),
+                message,
+            },
             EpistemicOperationError::Repository(_) => ApiError::internal_error(),
         }
     }
@@ -92,6 +124,31 @@ pub struct EpistemicService {
     repo: Arc<dyn EpistemicRepository>,
     source_repo: Option<Arc<dyn SourceRepository>>,
     memory_path_repo: Option<Arc<dyn MemoryPathRepository>>,
+}
+
+/// The computed half of a reconciliation (Q18 gap 5): everything a write
+/// needs, with no write performed — so the correction path can fold the plan
+/// into its single transaction while the public path applies it directly.
+struct ReconciliationPlan {
+    claim: Claim,
+    decision: ReconciliationDecision,
+    previous: Option<Belief>,
+    current: Option<Belief>,
+    revisions: Vec<BeliefRevision>,
+    trace: Trace,
+    stale_updates: Vec<Belief>,
+    expected_token: Option<chrono::DateTime<Utc>>,
+    result_belief: Option<Belief>,
+}
+
+/// Correction evidence resolved by lookup BEFORE the single transaction
+/// (Q18 gap 5): the objects to insert plus their dedupe outcomes.
+struct BuiltEvidence {
+    source: Source,
+    source_exists: bool,
+    source_previous_id: Option<String>,
+    episode: Episode,
+    episode_exists: bool,
 }
 
 impl EpistemicService {
@@ -269,6 +326,46 @@ impl EpistemicService {
         &self,
         request: CorrectionRequest,
     ) -> Result<CorrectionResult, EpistemicOperationError> {
+        // Keyed idempotency envelope (LK-HOST-001 delta-2). With no key this
+        // block is skipped entirely and the legacy path runs unchanged.
+        let idempotency = match request.idempotency_key.as_deref() {
+            None => None,
+            Some(raw) => {
+                let caller_key = raw.trim();
+                if caller_key.is_empty() {
+                    return Err(EpistemicOperationError::Invalid(
+                        "idempotency key cannot be blank".to_owned(),
+                    ));
+                }
+                if caller_key.contains('|') {
+                    return Err(EpistemicOperationError::Invalid(
+                        "idempotency key must not contain '|'".to_owned(),
+                    ));
+                }
+                let composite = format!(
+                    "{CORRECTION_IDEMPOTENCY_PRINCIPAL}|{}|{caller_key}",
+                    lighting_core::scope_hash(&request.scope)
+                );
+                let payload_hash = correction_payload_hash(&request)?;
+                if let Some(record) = self
+                    .repo
+                    .get_correction_idempotency(&composite)
+                    .await
+                    .map_err(map_repository_error)?
+                {
+                    if record.payload_hash != payload_hash {
+                        return Err(EpistemicOperationError::IdempotencyConflict(
+                            "idempotency key was already used with a different correction payload"
+                                .to_owned(),
+                        ));
+                    }
+                    let original: CorrectionResult = serde_json::from_str(&record.result_json)
+                        .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?;
+                    return Ok(original);
+                }
+                Some((composite, payload_hash))
+            }
+        };
         let target_id = match (
             request
                 .target_belief_id
@@ -322,6 +419,13 @@ impl EpistemicService {
                 "correction target must be an active belief".to_owned(),
             ));
         }
+        // Q18 gap 2: stale material is suppressed from ordinary operations,
+        // and a correction is an ordinary operation.
+        if target.stale {
+            return Err(EpistemicOperationError::Invalid(
+                "correction target must not be a stale projection".to_owned(),
+            ));
+        }
         let context_pack_id = request
             .context_pack_id
             .as_deref()
@@ -344,6 +448,25 @@ impl EpistemicService {
                 ));
             }
         }
+        // Expected-revision precondition (delta-2): verified after target
+        // resolution and strictly before the first write, so a mismatch
+        // persists nothing.
+        if let Some(expected) = request.expected_revision.as_deref() {
+            let actual = serde_json::to_value(target.updated_at)
+                .map_err(|error| {
+                    EpistemicOperationError::Invalid(format!(
+                        "target revision could not be serialised: {error}"
+                    ))
+                })?
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default();
+            if actual != expected {
+                return Err(EpistemicOperationError::RevisionConflict(format!(
+                    "expected revision {expected}, stored revision is {actual}"
+                )));
+            }
+        }
         let correction_text = request.correction_text;
         if correction_text.trim().is_empty() {
             return Err(EpistemicOperationError::Invalid(
@@ -351,14 +474,16 @@ impl EpistemicService {
             ));
         }
         let replacement_value = required_text(request.replacement_value, "replacement value")?;
+        // Q18 gap 5: resolve the evidence by lookup FIRST (no writes) — the
+        // whole correction write set then commits in one transaction.
         let evidence = self
-            .record_text_evidence("Matthew correction", &correction_text)
+            .build_text_evidence("Matthew correction", &correction_text)
             .await?;
         let now = Utc::now();
-        let claim = Claim::new(NewClaim {
-            episode_id: Some(evidence.episode_id.clone()),
-            source_id: Some(evidence.source_id.clone()),
-            evidence_span: Some(evidence.evidence_span),
+        let mut claim = Claim::new(NewClaim {
+            episode_id: Some(evidence.episode.id().to_string()),
+            source_id: Some(evidence.source.id().as_str().to_owned()),
+            evidence_span: Some((0, evidence.source.content().as_bytes().len())),
             subject_key: target.subject_key.clone(),
             predicate_key: Some(target.predicate_key.clone()),
             predicate_candidate: None,
@@ -385,32 +510,99 @@ impl EpistemicService {
             created_at: now,
         })
         .map_err(map_domain_error)?;
-        let claim = self
+        // Claim dedupe before reconciliation: a replay resolves the recorded
+        // claim identity, so the lineage decides NoChange instead of
+        // mutating again.
+        let claim_exists = match self
             .repo
-            .store_claim(claim)
+            .get_claim_by_dedupe_key(&claim.dedupe_key)
+            .await
+            .map_err(map_repository_error)?
+        {
+            Some(existing) => {
+                claim = existing;
+                true
+            }
+            None => false,
+        };
+        let all_beliefs = self
+            .repo
+            .list_beliefs(true)
             .await
             .map_err(map_repository_error)?;
-        let reconciliation = self
-            .reconcile_claim(
-                claim.id.as_str(),
-                ReconcileClaimRequest {
-                    independent_evidence: true,
-                },
-            )
+        let plan = self
+            .plan_reconciliation(claim, all_beliefs, Some(target), true)
             .await?;
-        Ok(CorrectionResult {
-            source_id: evidence.source_id,
-            episode_id: evidence.episode_id,
+        let reconciliation = ReconciliationResult {
+            claim: plan.claim.clone(),
+            decision: plan.decision.clone(),
+            belief: plan.current.clone().or(plan.result_belief.clone()),
+        };
+        let result = CorrectionResult {
+            source_id: evidence.source.id().as_str().to_owned(),
+            episode_id: evidence.episode.id().to_string(),
             context_pack_id: context_pack_id.map(|id| id.to_string()),
-            claim,
+            claim: plan.claim.clone(),
             reconciliation,
-        })
+        };
+        let receipt = match idempotency {
+            Some((key, payload_hash)) => {
+                let result_json = serde_json::to_string(&result).map_err(|error| {
+                    EpistemicOperationError::Invalid(format!(
+                        "correction result could not be serialised: {error}"
+                    ))
+                })?;
+                Some(CorrectionIdempotencyRecord {
+                    key,
+                    payload_hash,
+                    result_json,
+                    created_at: Utc::now(),
+                })
+            }
+            None => None,
+        };
+        let outcome = self
+            .repo
+            .apply_correction_batch(CorrectionWriteBatch {
+                source: Some(evidence.source),
+                source_exists: evidence.source_exists,
+                source_previous_id: evidence.source_previous_id,
+                episode: Some(evidence.episode),
+                episode_exists: evidence.episode_exists,
+                claim: Some(plan.claim),
+                claim_exists,
+                previous: plan.previous,
+                current: plan.current,
+                revisions: plan.revisions,
+                trace: plan.trace,
+                stale_beliefs: plan.stale_updates,
+                expected_token: plan.expected_token,
+                receipt,
+                write_trace: true,
+            })
+            .await
+            .map_err(map_repository_error)?;
+        debug_assert_eq!(outcome.claim_id, result.claim.id.as_str());
+        Ok(result)
     }
-
     pub async fn reconcile_claim(
         &self,
         id: &str,
         request: ReconcileClaimRequest,
+    ) -> Result<ReconciliationResult, EpistemicOperationError> {
+        self.reconcile_claim_pinned(id, request, None).await
+    }
+
+    /// Q18 gap 1: reconciliation against an explicitly declared target. The
+    /// public path (`reconcile_claim`) re-discovers the newest active
+    /// projection for the claim's key, which lets a correction drift onto a
+    /// sibling that shares the key; `record_correction` pins the belief the
+    /// caller actually declared instead.
+    pub async fn reconcile_claim_pinned(
+        &self,
+        id: &str,
+        request: ReconcileClaimRequest,
+        pinned_target: Option<Belief>,
     ) -> Result<ReconciliationResult, EpistemicOperationError> {
         let id = lighting_core::ClaimId::new(id.to_owned())
             .map_err(|_| EpistemicOperationError::Invalid("claim ID cannot be blank".to_owned()))?;
@@ -425,18 +617,65 @@ impl EpistemicService {
             .list_beliefs(true)
             .await
             .map_err(map_repository_error)?;
-        let existing = all_beliefs
-            .iter()
-            .filter(|belief| {
-                claim.predicate_key.as_ref() == Some(&belief.predicate_key)
-                    && claim.subject_key == belief.subject_key
-                    && claim.holder_actor_id.as_deref() == Some(belief.holder_key.as_str())
-                    && claim.scope_hash == belief.scope_hash
-                    && belief.state == BeliefState::Active
-            })
-            .max_by_key(|belief| belief.updated_at)
-            .cloned();
-        let decision = reconcile_claim(&claim, existing.as_ref(), request.independent_evidence);
+        let existing = match pinned_target {
+            Some(target) => Some(target),
+            None => all_beliefs
+                .iter()
+                .filter(|belief| {
+                    claim.predicate_key.as_ref() == Some(&belief.predicate_key)
+                        && claim.subject_key == belief.subject_key
+                        && claim.holder_actor_id.as_deref() == Some(belief.holder_key.as_str())
+                        && claim.scope_hash == belief.scope_hash
+                        && belief.state == BeliefState::Active
+                })
+                .max_by_key(|belief| belief.updated_at)
+                .cloned(),
+        };
+        let plan = self
+            .plan_reconciliation(claim, all_beliefs, existing, request.independent_evidence)
+            .await?;
+        let ReconciliationPlan {
+            claim,
+            decision,
+            previous,
+            current,
+            revisions,
+            trace,
+            stale_updates,
+            expected_token,
+            result_belief,
+        } = plan;
+        let belief = self
+            .repo
+            .apply_belief_transition_guarded(
+                previous,
+                current,
+                revisions,
+                trace,
+                stale_updates,
+                expected_token,
+            )
+            .await
+            .map_err(map_repository_error)?;
+        Ok(ReconciliationResult {
+            claim,
+            decision,
+            belief: belief.or(result_belief),
+        })
+    }
+
+    /// Q18 gap 5: the compute half of reconciliation — decision, projection
+    /// mutation plan, revisions, trace and the CAS token — with NO write, so
+    /// the correction path can fold the plan into its single transaction
+    /// while the public path applies it directly (unchanged behaviour).
+    async fn plan_reconciliation(
+        &self,
+        claim: Claim,
+        all_beliefs: Vec<Belief>,
+        existing: Option<Belief>,
+        independent_evidence: bool,
+    ) -> Result<ReconciliationPlan, EpistemicOperationError> {
+        let decision = reconcile_claim(&claim, existing.as_ref(), independent_evidence);
         let now = Utc::now();
         let trace_id = new_trace_id()?;
         let mut stale_updates = Vec::new();
@@ -575,7 +814,7 @@ impl EpistemicService {
         details.insert("reason".to_owned(), decision.reason.clone());
         details.insert(
             "independent_evidence".to_owned(),
-            request.independent_evidence.to_string(),
+            independent_evidence.to_string(),
         );
         details.insert(
             "stale_dependency_count".to_owned(),
@@ -604,18 +843,22 @@ impl EpistemicService {
             details,
             created_at: now,
         };
-        let belief = self
-            .repo
-            .apply_belief_transition(previous, current, revisions, trace, stale_updates)
-            .await
-            .map_err(map_repository_error)?;
-        Ok(ReconciliationResult {
+        // Q18 gap 3: the token this reconciliation READ is bound at the write,
+        // so a concurrent commit between this read and the batch refuses the
+        // whole transition instead of being overwritten.
+        let expected_token = existing.as_ref().map(|belief| belief.updated_at);
+        Ok(ReconciliationPlan {
             claim,
             decision,
-            belief: belief.or(result_belief),
+            previous,
+            current,
+            revisions,
+            trace,
+            stale_updates,
+            expected_token,
+            result_belief,
         })
     }
-
     pub async fn create_belief(
         &self,
         request: BeliefRequest,
@@ -975,240 +1218,31 @@ impl EpistemicService {
             })
             .await
             .map_err(map_repository_error)?;
-        let mut searchable_query = query.clone();
-        for hint in &request.project_hints {
-            searchable_query.push(' ');
-            searchable_query.push_str(hint);
-        }
-        let query_tokens = context_tokens(&searchable_query);
-        let mut belief_candidates: Vec<(i32, Vec<String>, Belief)> = all_beliefs
-            .into_iter()
-            .map(|belief| {
-                let state_bonus = if belief.state == BeliefState::Active {
-                    2
-                } else {
-                    0
-                };
-                let (relevance, mut reasons) =
-                    belief_relevance_details(&belief, &query_tokens, &scope);
-                if state_bonus > 0 {
-                    reasons.push("active-current-projection".to_owned());
-                } else {
-                    reasons.push("historical-or-inactive-projection".to_owned());
-                }
-                (relevance + state_bonus, reasons, belief)
-            })
-            .filter(|(score, _, belief)| {
-                belief.stale
-                    || (belief.state == BeliefState::Active && *score > 2)
-                    || (belief.state != BeliefState::Active && *score > 0)
-            })
-            .collect();
-        belief_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
-            right_score
-                .cmp(left_score)
-                .then_with(|| right.updated_at.cmp(&left.updated_at))
-                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
-        });
-        let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = all_memories
-            .into_iter()
-            .map(|memory| {
-                let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
-                (score, reasons, memory)
-            })
-            .filter(|(score, _, _)| *score > 0)
-            .collect();
-        memory_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
-            right_score
-                .cmp(left_score)
-                .then_with(|| right.created_at.cmp(&left.created_at))
-                .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
-        });
-
-        let candidate_belief_ids = belief_candidates
-            .iter()
-            .map(|(_, _, belief)| belief.id.to_string())
-            .collect::<Vec<_>>();
-        let candidate_memory_ids = memory_candidates
-            .iter()
-            .map(|(_, _, memory)| memory.id.to_string())
-            .collect::<Vec<_>>();
-        let mut candidate_scores = std::collections::BTreeMap::new();
-        let mut candidate_reasons = std::collections::BTreeMap::new();
-        for (score, reasons, belief) in &belief_candidates {
-            candidate_scores.insert(belief.id.to_string(), *score);
-            candidate_reasons.insert(belief.id.to_string(), reasons.clone());
-        }
-        for (score, reasons, memory) in &memory_candidates {
-            candidate_scores.insert(memory.id.to_string(), *score);
-            candidate_reasons.insert(memory.id.to_string(), reasons.clone());
-        }
-        let omitted_stale_ids = belief_candidates
-            .iter()
-            .filter(|(_, _, belief)| belief.stale)
-            .map(|(_, _, belief)| belief.id.to_string())
-            .collect::<Vec<_>>();
-
-        let mut selected_beliefs = Vec::new();
-        let mut selected_memories = Vec::new();
-        let mut estimated_token_usage =
-            estimate_tokens(&format!("# Lantern Context\n\nQuery: {query}\n"));
-        let history_requested = history_requested(&query_tokens);
-        for (_, _, belief) in belief_candidates {
-            if selected_beliefs.len() + selected_memories.len() >= item_budget {
-                break;
-            }
-            let item_tokens = estimate_belief_tokens(&belief);
-            let eligible = belief.state == BeliefState::Active
-                || history_requested
-                || historical_value_requested(&belief, &query_tokens);
-            if eligible
-                && !belief.stale
-                && estimated_token_usage.saturating_add(item_tokens) <= token_budget
-            {
-                selected_beliefs.push(belief);
-                estimated_token_usage = estimated_token_usage.saturating_add(item_tokens);
-            }
-        }
-        for (_, _, memory) in memory_candidates {
-            if selected_beliefs.len() + selected_memories.len() >= item_budget {
-                break;
-            }
-            let item_tokens = estimate_memory_tokens(&memory);
-            if estimated_token_usage.saturating_add(item_tokens) <= token_budget {
-                selected_memories.push(memory);
-                estimated_token_usage = estimated_token_usage.saturating_add(item_tokens);
-            }
-        }
-
-        let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
-            EpistemicOperationError::Invalid("context ID could not be created".to_owned())
-        })?;
-        let selected_ids = selected_beliefs
-            .iter()
-            .map(|belief| belief.id.to_string())
-            .chain(selected_memories.iter().map(|memory| memory.id.to_string()))
-            .collect::<Vec<_>>();
-        let retrieval_trace = ContextTrace {
-            compiler_version: "deterministic-v1".to_owned(),
-            candidate_belief_ids,
-            candidate_memory_ids,
-            selected_ids: selected_ids.clone(),
-            excluded_stale_ids: omitted_stale_ids.clone(),
-            lanes: {
-                let mut lanes = vec!["typed-belief".to_owned(), "lexical-soft-memory".to_owned()];
-                if !request.project_hints.is_empty() {
-                    lanes.push("project-hint".to_owned());
-                }
-                if history_requested {
-                    lanes.push("temporal-history".to_owned());
-                }
-                lanes
-            },
-            candidate_scores,
-            candidate_reasons,
-            item_budget,
-            token_budget,
-            estimated_token_usage,
-        };
-        let current_beliefs = selected_beliefs
-            .iter()
-            .filter(|belief| belief.state == BeliefState::Active && belief.holder_key == "matthew")
-            .cloned()
-            .collect::<Vec<_>>();
-        let historical_beliefs = selected_beliefs
-            .iter()
-            .filter(|belief| belief.state != BeliefState::Active)
-            .cloned()
-            .collect::<Vec<_>>();
-        let lucy_beliefs = selected_beliefs
-            .iter()
-            .filter(|belief| belief.state == BeliefState::Active && belief.holder_key == "lucy")
-            .cloned()
-            .collect::<Vec<_>>();
-        let shared_beliefs = selected_beliefs
-            .iter()
-            .filter(|belief| {
-                belief.state == BeliefState::Active && belief.holder_key.starts_with("shared:")
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let legacy_beliefs = selected_beliefs
-            .iter()
-            .filter(|belief| {
-                belief.state == BeliefState::Active && belief.holder_key.starts_with("legacy:")
-            })
-            .cloned()
-            .collect::<Vec<_>>();
         let claims = self
             .repo
             .list_claims(false)
             .await
             .map_err(map_repository_error)?;
-        let mut source_refs = Vec::new();
-        let mut episode_refs = Vec::new();
-        for memory in &selected_memories {
-            if let Some(source_id) = &memory.source_id {
-                push_unique(&mut source_refs, source_id.clone());
-            }
-            if let Some(episode_id) = &memory.episode_id {
-                push_unique(&mut episode_refs, episode_id.clone());
-            }
-        }
-        for belief in &selected_beliefs {
-            for claim_id in belief
-                .lineage
-                .supporting_claim_ids
-                .iter()
-                .chain(belief.lineage.contradictory_claim_ids.iter())
-            {
-                if let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) {
-                    if let Some(source_id) = &claim.source_id {
-                        push_unique(&mut source_refs, source_id.clone());
-                    }
-                    if let Some(episode_id) = &claim.episode_id {
-                        push_unique(&mut episode_refs, episode_id.clone());
-                    }
-                }
-            }
-        }
-        let mut generated_context = render_context(
-            &query,
-            &current_beliefs,
-            &lucy_beliefs,
-            &shared_beliefs,
-            &legacy_beliefs,
-            &selected_memories,
-            &omitted_stale_ids,
-        );
-        insert_historical_beliefs(&mut generated_context, &historical_beliefs);
-        if let Some(intent) = request
-            .intent
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            generated_context.insert_str(0, &format!("Intent: {}\n\n", intent.trim()));
-        }
+        let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
+            EpistemicOperationError::Invalid("context ID could not be created".to_owned())
+        })?;
         let created_at = Utc::now();
-        let pack = ContextPack {
-            id: pack_id,
-            query: query.clone(),
-            selected_ids,
-            omitted_stale_ids: omitted_stale_ids.clone(),
-            generated_context,
-            created_at,
+        let selection = compile_select(CompileSelectInput {
+            query,
+            intent: request.intent,
             actor: request.actor,
             scope,
-            current_beliefs,
-            historical_beliefs,
-            lucy_beliefs,
-            shared_beliefs,
-            legacy_beliefs,
-            soft_memories: selected_memories,
-            source_refs,
-            episode_refs,
-            retrieval_trace,
-        };
+            project_hints: request.project_hints,
+            item_budget,
+            token_budget,
+            pack_id,
+            created_at,
+            beliefs: all_beliefs,
+            memories: all_memories,
+            claims,
+        });
+        let mut pack = selection.pack;
+        self.attach_sections(&mut pack).await?;
         self.repo
             .store_context_pack(pack.clone())
             .await
@@ -1222,16 +1256,7 @@ impl EpistemicService {
             subject_id: Some(pack.id.to_string()),
             input_ids: pack.selected_ids.clone(),
             output_ids: vec![pack.id.to_string()],
-            details: BTreeMap::from([
-                ("compiler_version".to_owned(), "deterministic-v1".to_owned()),
-                ("item_budget".to_owned(), item_budget.to_string()),
-                ("token_budget".to_owned(), token_budget.to_string()),
-                (
-                    "estimated_token_usage".to_owned(),
-                    estimated_token_usage.to_string(),
-                ),
-                ("query".to_owned(), query),
-            ]),
+            details: selection.trace_details,
             created_at,
         };
         self.repo
@@ -1239,6 +1264,155 @@ impl EpistemicService {
             .await
             .map_err(map_repository_error)?;
         Ok(pack)
+    }
+
+    /// Attaches SECTION-1 section hits to a freshly selected pack: bounded
+    /// point lookups for the pack's evidence sources only, skipped when no
+    /// source repository is wired (advisory, additive — never fails
+    /// selection and never touches item/token budgets).
+    async fn attach_sections(&self, pack: &mut ContextPack) -> Result<(), EpistemicOperationError> {
+        let Some(source_repo) = self.source_repo.as_ref() else {
+            return Ok(());
+        };
+        if pack.source_refs.is_empty() {
+            return Ok(());
+        }
+        let mut sources = Vec::new();
+        for reference in &pack.source_refs {
+            let Some(id) = lighting_core::SourceId::parse(reference) else {
+                continue;
+            };
+            if let Some(source) = source_repo
+                .get(&id)
+                .await
+                .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?
+            {
+                sources.push(source);
+            }
+        }
+        let query_tokens = context_tokens(&pack.query);
+        pack.sections = score_sections(&query_tokens, &sources);
+        if !pack.sections.is_empty()
+            && !pack
+                .retrieval_trace
+                .lanes
+                .contains(&"section-overlap".to_owned())
+        {
+            pack.retrieval_trace
+                .lanes
+                .push("section-overlap".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Compiles a bounded, zero-persistence context pack for the hosted
+    /// profile (LK-HOST-001 M0 delta item 1, representative scoped call).
+    ///
+    /// Explicit, versioned differences from [`Self::compile_context`]:
+    /// * candidates come from an indexed exact-scope-equality query capped at
+    ///   `SCOPED_CANDIDATE_LIMIT` — never a fetch-all;
+    /// * the soft-memory lane contributes no candidates: `MemoryItem` carries
+    ///   no scope, so this path fails closed until M2 adds scoped soft memory;
+    /// * lineage evidence for candidates is hydrated through bounded point
+    ///   lookups, capped at `MAX_LINEAGE_HYDRATION_IDS` (typed nonaccepted beyond);
+    /// * hosted budget caps apply: 32 items / 8,000 estimated tokens (v1.1 §5);
+    /// * the pack is rejected above `HOSTED_CONTEXT_PACK_MAX_BYTES`;
+    /// * **nothing is persisted** — no Context Pack row and no Trace (v1.1
+    ///   zero-write read contract). Native `compile_context` keeps its
+    ///   fetch-all and persistence behaviour unchanged.
+    ///
+    /// Exact scope equality fails closed: a broader authorised scope does not
+    /// observe narrower-scoped records (M2 owns richer containment semantics).
+    /// `request.scope` must be the authenticated principal's authorised
+    /// scope; principal wiring is an M3 concern.
+    pub async fn compile_context_scoped(
+        &self,
+        request: ContextCompileRequest,
+    ) -> Result<ContextPack, EpistemicOperationError> {
+        let query = required_text(request.query, "context query")?;
+        let item_budget = request.item_budget.clamp(1, 32);
+        let token_budget = request.token_budget.clamp(128, 8_000);
+        let scope = lighting_core::normalize_scope(&request.scope).map_err(map_domain_error)?;
+        let beliefs = self
+            .repo
+            .list_beliefs_scoped(&scope, true, SCOPED_CANDIDATE_LIMIT)
+            .await
+            .map_err(map_repository_error)?;
+        let claims = self.hydrate_lineage_claims(&beliefs).await?;
+        let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
+            EpistemicOperationError::Invalid("context ID could not be created".to_owned())
+        })?;
+        let mut pack = compile_select(CompileSelectInput {
+            query,
+            intent: request.intent,
+            actor: request.actor,
+            scope,
+            project_hints: request.project_hints,
+            item_budget,
+            token_budget,
+            pack_id,
+            created_at: Utc::now(),
+            beliefs,
+            memories: Vec::new(),
+            claims,
+        })
+        .pack;
+        self.attach_sections(&mut pack).await?;
+        let encoded = serde_json::to_string(&pack).map_err(|error| {
+            EpistemicOperationError::Invalid(format!(
+                "context pack could not be serialized: {error}"
+            ))
+        })?;
+        if encoded.len() > HOSTED_CONTEXT_PACK_MAX_BYTES {
+            return Err(EpistemicOperationError::Invalid(format!(
+                "context pack exceeds the hosted serialization cap of {HOSTED_CONTEXT_PACK_MAX_BYTES} bytes"
+            )));
+        }
+        Ok(pack)
+    }
+
+    /// Point-lookup hydration of the unique lineage claim IDs referenced by
+    /// `beliefs`, bounded by `MAX_LINEAGE_HYDRATION_IDS` and failing closed
+    /// beyond it. Missing claim records are tolerated, mirroring the native
+    /// fetch-all path, which silently skips lineage it cannot find.
+    async fn hydrate_lineage_claims(
+        &self,
+        beliefs: &[Belief],
+    ) -> Result<Vec<Claim>, EpistemicOperationError> {
+        let mut ids: Vec<ClaimId> = Vec::new();
+        for belief in beliefs {
+            for claim_id in belief
+                .lineage
+                .supporting_claim_ids
+                .iter()
+                .chain(belief.lineage.contradictory_claim_ids.iter())
+            {
+                let Ok(id) = ClaimId::new(claim_id.clone()) else {
+                    continue;
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.len() > MAX_LINEAGE_HYDRATION_IDS {
+            return Err(EpistemicOperationError::Invalid(format!(
+                "lineage hydration budget exceeded: {} unique claim ids (cap {MAX_LINEAGE_HYDRATION_IDS})",
+                ids.len()
+            )));
+        }
+        let mut claims = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if let Some(claim) = self
+                .repo
+                .get_claim(id)
+                .await
+                .map_err(map_repository_error)?
+            {
+                claims.push(claim);
+            }
+        }
+        Ok(claims)
     }
 
     pub async fn store_relation(
@@ -1485,6 +1659,87 @@ impl EpistemicService {
         })
     }
 
+    /// Q18 gap 5: resolve correction evidence WITHOUT writing — the native
+    /// source dedupe ladder (global fingerprint, then same-title revision
+    /// link) and the episode range lookup run as reads; the single
+    /// correction transaction performs the inserts.
+    async fn build_text_evidence(
+        &self,
+        title: &str,
+        evidence_text: &str,
+    ) -> Result<BuiltEvidence, EpistemicOperationError> {
+        if evidence_text.trim().is_empty() {
+            return Err(EpistemicOperationError::Invalid(
+                "evidence text cannot be blank".to_owned(),
+            ));
+        }
+        let source_repo = self.source_repo.as_ref().ok_or_else(|| {
+            EpistemicOperationError::Invalid("text evidence storage is not configured".to_owned())
+        })?;
+        let memory_path_repo = self.memory_path_repo.as_ref().ok_or_else(|| {
+            EpistemicOperationError::Invalid("text evidence storage is not configured".to_owned())
+        })?;
+        let source_title = SourceTitle::new(title)
+            .map_err(|error| EpistemicOperationError::Invalid(error.to_string()))?;
+        let attempted = lighting_core::Source::create(NewSource {
+            kind: SourceKind::PlainText,
+            title: source_title.clone(),
+            content: SourceContent::new(evidence_text.to_owned())
+                .map_err(|error| EpistemicOperationError::Invalid(error.to_string()))?,
+        });
+        let fingerprint = attempted.fingerprint().as_str().to_owned();
+        let (source, source_exists, source_previous_id) = if let Some(existing_id) = source_repo
+            .get_by_fingerprint(&fingerprint)
+            .await
+            .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?
+        {
+            let existing = source_repo
+                .get(&existing_id)
+                .await
+                .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?
+                .ok_or_else(|| {
+                    EpistemicOperationError::Invalid(
+                        "deduplicated correction Source could not be reloaded".to_owned(),
+                    )
+                })?;
+            (existing, true, None)
+        } else {
+            let same_title = source_repo
+                .list_all_by_kind_and_title(SourceKind::PlainText, &source_title)
+                .await
+                .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?;
+            let previous_id = same_title
+                .last()
+                .map(|existing| existing.id().as_str().to_owned());
+            (attempted, false, previous_id)
+        };
+        let end_byte = source.content().as_bytes().len();
+        let (episode, episode_exists) = if let Some(existing) = memory_path_repo
+            .find_episode_by_source_range(source.id(), 0, end_byte)
+            .await
+            .map_err(|error| EpistemicOperationError::Repository(Box::new(error)))?
+        {
+            (existing, true)
+        } else {
+            let range =
+                lighting_core::SourceRange::new(source.id().clone(), 0, end_byte, source.content())
+                    .map_err(|error| EpistemicOperationError::Invalid(error.to_string()))?;
+            let episode = Episode::new(
+                EpisodeTitle::new(title)
+                    .map_err(|error| EpistemicOperationError::Invalid(error.to_string()))?,
+                range,
+            );
+            (episode, false)
+        };
+        Ok(BuiltEvidence {
+            source,
+            source_exists,
+            source_previous_id,
+            episode,
+            episode_exists,
+        })
+    }
+
     async fn append_registry_trace(
         &self,
         actor_id: &str,
@@ -1509,6 +1764,291 @@ impl EpistemicService {
             .await
             .map_err(map_repository_error)?;
         Ok(())
+    }
+}
+
+/// Pure selection phase of context compilation: candidates in, pack out.
+///
+/// This is the portable seam half of [`EpistemicService::compile_context`]
+/// (LK-HOST-001 v1.1 zero-write read contract). It performs no repository
+/// access, no clock reads and no random ID generation: `pack_id` and
+/// `created_at` are supplied by the caller, and persistence of the pack and
+/// its Trace stays with the native caller.
+struct CompileSelectInput {
+    query: String,
+    intent: Option<String>,
+    actor: Option<String>,
+    scope: lighting_core::Scope,
+    project_hints: Vec<String>,
+    item_budget: usize,
+    token_budget: usize,
+    pack_id: ContextPackId,
+    created_at: chrono::DateTime<Utc>,
+    beliefs: Vec<Belief>,
+    memories: Vec<MemoryItem>,
+    claims: Vec<Claim>,
+}
+
+struct CompileSelectOutput {
+    pack: ContextPack,
+    /// Exact `Trace.details` payload for the native caller to persist.
+    trace_details: BTreeMap<String, String>,
+}
+
+fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
+    let CompileSelectInput {
+        query,
+        intent,
+        actor,
+        scope,
+        project_hints,
+        item_budget,
+        token_budget,
+        pack_id,
+        created_at,
+        beliefs: all_beliefs,
+        memories: all_memories,
+        claims,
+    } = input;
+    let mut searchable_query = query.clone();
+    for hint in &project_hints {
+        searchable_query.push(' ');
+        searchable_query.push_str(hint);
+    }
+    let query_tokens = context_tokens(&searchable_query);
+    // State×intent (SECTION-1): history intent in the query is what makes
+    // history-state records first-class candidates for this selection — a
+    // superseded record gets a +3 intent bonus instead of the active +2.
+    let history_intent = history_requested(&query_tokens);
+    let mut belief_candidates: Vec<(i32, Vec<String>, Belief)> = all_beliefs
+        .into_iter()
+        .map(|belief| {
+            let state_bonus = match belief.state {
+                BeliefState::Active => 2,
+                _ if history_intent => 3,
+                _ => 0,
+            };
+            let (relevance, mut reasons) = belief_relevance_details(&belief, &query_tokens, &scope);
+            match belief.state {
+                BeliefState::Active => reasons.push("active-current-projection".to_owned()),
+                _ if history_intent => {
+                    reasons.push("history-intent-history-state-boost".to_owned());
+                }
+                _ => reasons.push("historical-or-inactive-projection".to_owned()),
+            }
+            (relevance + state_bonus, reasons, belief)
+        })
+        .filter(|(score, _, belief)| {
+            belief.stale
+                || (belief.state == BeliefState::Active && *score > 2)
+                || (belief.state != BeliefState::Active && *score > 0)
+        })
+        .collect();
+    belief_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+    });
+    let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = all_memories
+        .into_iter()
+        .map(|memory| {
+            let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
+            (score, reasons, memory)
+        })
+        .filter(|(score, _, _)| *score > 0)
+        .collect();
+    memory_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
+    });
+
+    let candidate_belief_ids = belief_candidates
+        .iter()
+        .map(|(_, _, belief)| belief.id.to_string())
+        .collect::<Vec<_>>();
+    let candidate_memory_ids = memory_candidates
+        .iter()
+        .map(|(_, _, memory)| memory.id.to_string())
+        .collect::<Vec<_>>();
+    let mut candidate_scores = std::collections::BTreeMap::new();
+    let mut candidate_reasons = std::collections::BTreeMap::new();
+    for (score, reasons, belief) in &belief_candidates {
+        candidate_scores.insert(belief.id.to_string(), *score);
+        candidate_reasons.insert(belief.id.to_string(), reasons.clone());
+    }
+    for (score, reasons, memory) in &memory_candidates {
+        candidate_scores.insert(memory.id.to_string(), *score);
+        candidate_reasons.insert(memory.id.to_string(), reasons.clone());
+    }
+    let omitted_stale_ids = belief_candidates
+        .iter()
+        .filter(|(_, _, belief)| belief.stale)
+        .map(|(_, _, belief)| belief.id.to_string())
+        .collect::<Vec<_>>();
+
+    let mut selected_beliefs = Vec::new();
+    let mut selected_memories = Vec::new();
+    let mut estimated_token_usage =
+        estimate_tokens(&format!("# Lantern Context\n\nQuery: {query}\n"));
+    for (_, _, belief) in belief_candidates {
+        if selected_beliefs.len() + selected_memories.len() >= item_budget {
+            break;
+        }
+        let item_tokens = estimate_belief_tokens(&belief);
+        let eligible = belief.state == BeliefState::Active
+            || history_intent
+            || historical_value_requested(&belief, &query_tokens);
+        if eligible
+            && !belief.stale
+            && estimated_token_usage.saturating_add(item_tokens) <= token_budget
+        {
+            selected_beliefs.push(belief);
+            estimated_token_usage = estimated_token_usage.saturating_add(item_tokens);
+        }
+    }
+    for (_, _, memory) in memory_candidates {
+        if selected_beliefs.len() + selected_memories.len() >= item_budget {
+            break;
+        }
+        let item_tokens = estimate_memory_tokens(&memory);
+        if estimated_token_usage.saturating_add(item_tokens) <= token_budget {
+            selected_memories.push(memory);
+            estimated_token_usage = estimated_token_usage.saturating_add(item_tokens);
+        }
+    }
+
+    let selected_ids = selected_beliefs
+        .iter()
+        .map(|belief| belief.id.to_string())
+        .chain(selected_memories.iter().map(|memory| memory.id.to_string()))
+        .collect::<Vec<_>>();
+    let retrieval_trace = ContextTrace {
+        compiler_version: "deterministic-v1".to_owned(),
+        candidate_belief_ids,
+        candidate_memory_ids,
+        selected_ids: selected_ids.clone(),
+        excluded_stale_ids: omitted_stale_ids.clone(),
+        lanes: {
+            let mut lanes = vec!["typed-belief".to_owned(), "lexical-soft-memory".to_owned()];
+            if !project_hints.is_empty() {
+                lanes.push("project-hint".to_owned());
+            }
+            if history_intent {
+                lanes.push("temporal-history".to_owned());
+            }
+            lanes
+        },
+        candidate_scores,
+        candidate_reasons,
+        item_budget,
+        token_budget,
+        estimated_token_usage,
+    };
+    let current_beliefs = selected_beliefs
+        .iter()
+        .filter(|belief| belief.state == BeliefState::Active && belief.holder_key == "matthew")
+        .cloned()
+        .collect::<Vec<_>>();
+    let historical_beliefs = selected_beliefs
+        .iter()
+        .filter(|belief| belief.state != BeliefState::Active)
+        .cloned()
+        .collect::<Vec<_>>();
+    let lucy_beliefs = selected_beliefs
+        .iter()
+        .filter(|belief| belief.state == BeliefState::Active && belief.holder_key == "lucy")
+        .cloned()
+        .collect::<Vec<_>>();
+    let shared_beliefs = selected_beliefs
+        .iter()
+        .filter(|belief| {
+            belief.state == BeliefState::Active && belief.holder_key.starts_with("shared:")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let legacy_beliefs = selected_beliefs
+        .iter()
+        .filter(|belief| {
+            belief.state == BeliefState::Active && belief.holder_key.starts_with("legacy:")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut source_refs = Vec::new();
+    let mut episode_refs = Vec::new();
+    for memory in &selected_memories {
+        if let Some(source_id) = &memory.source_id {
+            push_unique(&mut source_refs, source_id.clone());
+        }
+        if let Some(episode_id) = &memory.episode_id {
+            push_unique(&mut episode_refs, episode_id.clone());
+        }
+    }
+    for belief in &selected_beliefs {
+        for claim_id in belief
+            .lineage
+            .supporting_claim_ids
+            .iter()
+            .chain(belief.lineage.contradictory_claim_ids.iter())
+        {
+            if let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) {
+                if let Some(source_id) = &claim.source_id {
+                    push_unique(&mut source_refs, source_id.clone());
+                }
+                if let Some(episode_id) = &claim.episode_id {
+                    push_unique(&mut episode_refs, episode_id.clone());
+                }
+            }
+        }
+    }
+    let mut generated_context = render_context(
+        &query,
+        &current_beliefs,
+        &lucy_beliefs,
+        &shared_beliefs,
+        &legacy_beliefs,
+        &selected_memories,
+        &omitted_stale_ids,
+    );
+    insert_historical_beliefs(&mut generated_context, &historical_beliefs);
+    if let Some(intent) = intent.as_deref().filter(|value| !value.trim().is_empty()) {
+        generated_context.insert_str(0, &format!("Intent: {}\n\n", intent.trim()));
+    }
+    let pack = ContextPack {
+        id: pack_id,
+        query: query.clone(),
+        selected_ids,
+        omitted_stale_ids: omitted_stale_ids.clone(),
+        generated_context,
+        created_at,
+        actor,
+        scope,
+        current_beliefs,
+        historical_beliefs,
+        lucy_beliefs,
+        shared_beliefs,
+        legacy_beliefs,
+        soft_memories: selected_memories,
+        source_refs,
+        episode_refs,
+        sections: Vec::new(),
+        retrieval_trace,
+    };
+    let trace_details = BTreeMap::from([
+        ("compiler_version".to_owned(), "deterministic-v1".to_owned()),
+        ("item_budget".to_owned(), item_budget.to_string()),
+        ("token_budget".to_owned(), token_budget.to_string()),
+        (
+            "estimated_token_usage".to_owned(),
+            estimated_token_usage.to_string(),
+        ),
+        ("query".to_owned(), query),
+    ]);
+    CompileSelectOutput {
+        pack,
+        trace_details,
     }
 }
 
@@ -1550,55 +2090,81 @@ fn belief_from_claim(
     Ok(belief)
 }
 
-fn context_tokens(query: &str) -> Vec<String> {
-    query
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| token.len() >= 2)
-        .map(str::to_ascii_lowercase)
-        .filter(|token| !is_lexical_stopword(token))
-        .collect()
+/// Canonical payload hash for a keyed correction envelope (delta-2): binds
+/// the request's target selection, text, value, scope, pack and expected
+/// revision so a reused key with a changed envelope conflicts instead of
+/// replaying. `serde_json` object maps are sorted, so the encoding is
+/// deterministic.
+fn correction_payload_hash(request: &CorrectionRequest) -> Result<String, EpistemicOperationError> {
+    let canonical = serde_json::to_vec(&serde_json::json!({
+        "target_belief_id": request.target_belief_id,
+        "target_query": request.target_query,
+        "correction_text": request.correction_text,
+        "replacement_value": request.replacement_value,
+        "scope": request.scope,
+        "context_pack_id": request.context_pack_id,
+        "expected_revision": request.expected_revision,
+    }))
+    .map_err(|error| {
+        EpistemicOperationError::Invalid(format!(
+            "correction payload could not be canonicalised: {error}"
+        ))
+    })?;
+    let digest = Sha256::digest(canonical);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn is_lexical_stopword(token: &str) -> bool {
-    matches!(
-        token,
-        "a" | "an"
-            | "and"
-            | "are"
-            | "as"
-            | "at"
-            | "be"
-            | "but"
-            | "by"
-            | "do"
-            | "does"
-            | "for"
-            | "from"
-            | "how"
-            | "i"
-            | "if"
-            | "in"
-            | "is"
-            | "it"
-            | "me"
-            | "my"
-            | "of"
-            | "on"
-            | "or"
-            | "that"
-            | "the"
-            | "this"
-            | "to"
-            | "was"
-            | "what"
-            | "when"
-            | "where"
-            | "which"
-            | "who"
-            | "why"
-            | "with"
-            | "you"
-    )
+/// Maximum section hits attached to one pack (SECTION-1; additive,
+/// budget-exempt — this is a presentation bound, not a retrieval budget).
+const MAX_SECTION_HITS: usize = 10;
+
+/// SECTION-1 section-aware scorer: parses each source's outline with
+/// [`lighting_core::parse_outline`] and ranks its sections by query-token
+/// overlap. Pure and deterministic: score desc, then source id, then start
+/// byte; sections with no overlap are dropped; the result is capped at
+/// [`MAX_SECTION_HITS`].
+fn score_sections(query_tokens: &[String], sources: &[Source]) -> Vec<ContextSection> {
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for source in sources {
+        let content = source.content().as_str();
+        let outline = lighting_core::parse_outline(content);
+        for heading in outline.headings {
+            let section_text = &content[heading.start_byte..heading.end_byte];
+            let section_tokens = context_tokens(section_text);
+            let score = query_tokens
+                .iter()
+                .filter(|token| section_tokens.iter().any(|candidate| candidate == *token))
+                .count() as i32;
+            if score > 0 {
+                hits.push(ContextSection {
+                    source_id: source.id().as_str().to_owned(),
+                    level: heading.level,
+                    title: heading.title,
+                    start_byte: heading.start_byte,
+                    end_byte: heading.end_byte,
+                    score,
+                });
+            }
+        }
+    }
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            // Specificity: a parent section's byte range contains its
+            // children's, so on equal overlap the narrower section ranks
+            // first.
+            .then_with(|| {
+                (left.end_byte - left.start_byte).cmp(&(right.end_byte - right.start_byte))
+            })
+            .then_with(|| left.source_id.cmp(&right.source_id))
+            .then_with(|| left.start_byte.cmp(&right.start_byte))
+    });
+    hits.truncate(MAX_SECTION_HITS);
+    hits
 }
 
 fn history_requested(query_tokens: &[String]) -> bool {
@@ -1904,5 +2470,190 @@ mod tests {
         let tokens = context_tokens("How do Matthew and Lucy work together?");
 
         assert_eq!(belief_relevance(&belief, &tokens, &BTreeMap::new()), 0);
+    }
+
+    fn ranking_belief(state: BeliefState, value: &str, at: chrono::DateTime<Utc>) -> Belief {
+        let mut belief = Belief::new(NewBelief {
+            holder_key: "matthew".to_owned(),
+            subject_key: "bench.editor".to_owned(),
+            predicate_key: "preferred".to_owned(),
+            current_value: value.to_owned(),
+            scope: BTreeMap::from([("project".to_owned(), "bench".to_owned())]),
+            confidence: 0.9,
+            trust_class: TrustClass::Direct,
+            known_from: at,
+            valid_from: Some(at),
+            created_at: at,
+        })
+        .expect("test belief is valid");
+        belief.updated_at = at;
+        belief.state = state;
+        belief
+    }
+
+    fn compile_ranking(query: &str, beliefs: Vec<Belief>) -> CompileSelectOutput {
+        compile_select(CompileSelectInput {
+            query: query.to_owned(),
+            intent: None,
+            actor: Some("test".to_owned()),
+            scope: BTreeMap::new(),
+            project_hints: Vec::new(),
+            item_budget: 10,
+            token_budget: 2048,
+            pack_id: ContextPackId::new("pack-section-test".to_owned()).expect("pack id"),
+            created_at: Utc::now(),
+            beliefs,
+            memories: Vec::new(),
+            claims: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn history_intent_boosts_history_state_records_into_selection() {
+        let now = Utc::now();
+        let earlier = now - chrono::Duration::seconds(5);
+        let active = ranking_belief(BeliefState::Active, "current pick alpha pair1", now);
+        let superseded = ranking_belief(BeliefState::Superseded, "legacy-entry-old1", earlier);
+        let decoy = ranking_belief(BeliefState::Active, "unrelated value", earlier);
+        let active_id = active.id.to_string();
+        let superseded_id = superseded.id.to_string();
+        let decoy_id = decoy.id.to_string();
+
+        let output = compile_ranking(
+            "history editor preferred pair1",
+            vec![active, superseded, decoy],
+        );
+
+        assert!(
+            output.pack.selected_ids.contains(&active_id),
+            "active projection must stay selected under history intent"
+        );
+        assert!(
+            output.pack.selected_ids.contains(&superseded_id),
+            "history intent must surface the superseded record"
+        );
+        let reasons = output
+            .pack
+            .retrieval_trace
+            .candidate_reasons
+            .get(&superseded_id)
+            .expect("superseded candidate reasons recorded");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "history-intent-history-state-boost"),
+            "boost reason must be recorded: {reasons:?}"
+        );
+        let scores = &output.pack.retrieval_trace.candidate_scores;
+        assert!(
+            scores[&superseded_id] > scores[&decoy_id],
+            "boosted superseded record must outrank the scope-only active decoy ({} vs {})",
+            scores[&superseded_id],
+            scores[&decoy_id]
+        );
+        assert!(
+            output
+                .pack
+                .retrieval_trace
+                .lanes
+                .contains(&"temporal-history".to_owned()),
+            "history lane must be recorded"
+        );
+    }
+
+    #[test]
+    fn without_history_intent_history_state_records_stay_unselected() {
+        let now = Utc::now();
+        let earlier = now - chrono::Duration::seconds(5);
+        let active = ranking_belief(BeliefState::Active, "current pick alpha pair1", now);
+        let superseded = ranking_belief(BeliefState::Superseded, "legacy-entry-old1", earlier);
+        let active_id = active.id.to_string();
+        let superseded_id = superseded.id.to_string();
+
+        let output = compile_ranking("editor preferred pair1", vec![active, superseded]);
+
+        assert!(
+            output.pack.selected_ids.contains(&active_id),
+            "active projection must be selected for the ordinary query"
+        );
+        assert!(
+            !output.pack.selected_ids.contains(&superseded_id),
+            "superseded record must NOT surface without history intent"
+        );
+        let reasons = output
+            .pack
+            .retrieval_trace
+            .candidate_reasons
+            .get(&superseded_id)
+            .expect("superseded candidate reasons recorded");
+        assert!(
+            !reasons
+                .iter()
+                .any(|reason| reason == "history-intent-history-state-boost"),
+            "no boost without history intent: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn section_scorer_ranks_overlapping_sections_with_byte_ranges() {
+        let source = Source::create(NewSource {
+            kind: SourceKind::Markdown,
+            title: SourceTitle::new("bench guide").expect("title"),
+            content: SourceContent::new(
+                "# Setup\n\nInstall the fixture pack.\n\n## Configuration\n\nEdit the runtime flags.\n\n## Teardown\n\nStop the helper services.\n"
+                    .to_owned(),
+            )
+            .expect("content"),
+        });
+        let tokens = context_tokens("configuration runtime flags");
+        let hits = score_sections(&tokens, std::slice::from_ref(&source));
+
+        assert!(!hits.is_empty(), "Configuration section must be a hit");
+        assert_eq!(hits[0].title, "Configuration");
+        assert!(hits[0].score >= 2);
+        let content = source.content().as_str();
+        let section = &content[hits[0].start_byte..hits[0].end_byte];
+        assert!(
+            section.starts_with("## Configuration"),
+            "byte range must slice the real section"
+        );
+        // The parent Setup section's byte range contains its children's, so it
+        // also overlaps the query; the narrower Configuration section must
+        // still rank first (specificity tie-break).
+        let titles: Vec<&str> = hits.iter().map(|hit| hit.title.as_str()).collect();
+        let config_at = titles
+            .iter()
+            .position(|title| *title == "Configuration")
+            .expect("Configuration must be a hit");
+        let setup_at = titles
+            .iter()
+            .position(|title| *title == "Setup")
+            .expect("Setup spans the query tokens as the parent section");
+        assert!(
+            config_at < setup_at,
+            "specific section must outrank its parent: {titles:?}"
+        );
+        assert!(
+            score_sections(&[], std::slice::from_ref(&source)).is_empty(),
+            "empty query must yield no sections"
+        );
+    }
+
+    #[test]
+    fn section_scorer_is_capped_and_deterministic() {
+        let mut content = String::new();
+        for index in 0..15 {
+            content.push_str(&format!("# Shared topic {index}\n\ntopic body\n"));
+        }
+        let source = Source::create(NewSource {
+            kind: SourceKind::Markdown,
+            title: SourceTitle::new("long note").expect("title"),
+            content: SourceContent::new(content).expect("content"),
+        });
+        let tokens = context_tokens("topic");
+        let first = score_sections(&tokens, std::slice::from_ref(&source));
+        let second = score_sections(&tokens, std::slice::from_ref(&source));
+        assert_eq!(first.len(), MAX_SECTION_HITS, "cap must hold");
+        assert_eq!(first, second, "scoring must be deterministic");
     }
 }
