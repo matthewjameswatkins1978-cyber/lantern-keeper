@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import pathlib
@@ -81,7 +82,10 @@ def restore_sql(sql_path: pathlib.Path, db_path: pathlib.Path) -> None:
     """
     if db_path.exists():
         db_path.unlink()
-    script = sql_path.read_bytes().decode("utf-8-sig")
+    raw = sql_path.read_bytes()
+    if b"\x00" in raw:
+        raise SystemExit(f"NUL byte in {sql_path.name}; refusing to restore (fail closed)")
+    script = raw.decode("utf-8-sig")
     db = sqlite3.connect(db_path)
     try:
         db.executescript(script)
@@ -131,7 +135,10 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
                expected=receipt["production_export_sha256"], observed=post_hash)
     else:
         c.ok("fresh production export matches receipt hash",
-             sha256=post_hash, bookmark=receipt["production_bookmark"])
+             sha256=post_hash, pre_scoped_import_sha256=sha256(pre_sql.read_bytes()),
+             bookmark=receipt["production_bookmark"],
+             note="post pin from the receipt; pre pin cross-checked against the "
+                  "receipt-pinned rehearsal baseline in rehearsal-mapping")
     checks.append(c)
 
     # restore pre/post snapshots into isolated scratch --------------------------------------
@@ -158,10 +165,14 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     pre_counts = table_counts(pre)
     preserved = receipt["reconciliation"]["preserved_rows"]
     mismatch = {k: {"receipt": v, "pre": pre_counts.get(k)} for k, v in preserved.items() if pre_counts.get(k) != v}
-    if mismatch:
-        c.fail("pre-import snapshot row counts differ from receipt preserved_rows", mismatch=mismatch)
+    missing_in_receipt = sorted(set(pre_counts) - set(preserved))
+    if mismatch or missing_in_receipt:
+        c.fail("pre-import snapshot differs from receipt preserved_rows "
+               "or the receipt omits pre-import tables",
+               mismatch=mismatch, tables_missing_from_receipt=missing_in_receipt)
     else:
-        c.ok("pre-import snapshot matches receipt preserved_rows exactly", counts=preserved)
+        c.ok("pre-import snapshot matches receipt preserved_rows for every table",
+             counts=preserved)
     checks.append(c)
 
     # C4 delta pre -> post ---------------------------------------------------
@@ -219,11 +230,31 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     exc = receipt["history_exception"]["entries"]
     unread = sum(1 for e in exc if e["entry"].get("unreadable"))
     hist_total = sum(archives[p]["observed"]["recovered_history"] for p in SCOPE_OF_PROJECT)
+    unreadable_pairs = set()
+    for project in SCOPE_OF_PROJECT:
+        for v in archives[project]["versions"]:
+            if v.get("unreadable"):
+                unreadable_pairs.add((f"{project}-with-history.zip",
+                                      str(v.get("version_id"))))
+    unverifiable = [
+        {"archive": e.get("archive"),
+         "version_id": e.get("entry", {}).get("version_id")}
+        for e in exc
+        if (e.get("archive"), str(e.get("entry", {}).get("version_id")))
+        not in unreadable_pairs
+    ]
     if len(exc) != 24:
         c.fail("history exception is not the owner-accepted 24 entries", count=len(exc))
+    elif unverifiable:
+        c.fail("exception version_ids are not the archives' unreadable records",
+               unverifiable=unverifiable[:50],
+               archive_unreadable_records=len(unreadable_pairs))
     else:
-        c.ok("24 unavailable revisions recorded and owner-accepted",
-             unavailable=len(exc), unreadable=unread, recovered_in_archives=hist_total,
+        c.ok("24 unavailable revisions verified against the archives' unreadable "
+             "records and owner-accepted",
+             unavailable=len(exc), unreadable=unread,
+             recovered_in_archives=hist_total,
+             archive_unreadable_records=len(unreadable_pairs),
              approval=receipt["history_exception"].get("approval"))
     checks.append(c)
 
@@ -253,8 +284,19 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
         by_hash: dict[str, list] = {}
         for r in rows:
             by_hash.setdefault(sha256(r[3].encode("utf-8")), []).append(r)
-        added, reused, unmatched, ambiguous = [], [], [], []
-        for path, content in arch["current"].items():
+        # Multiset coverage: identical payloads may exist as distinct sources
+        # (C13), so path->row pairing alone can hide a missing production row.
+        archive_counter = collections.Counter(
+            sha256(content) for content in arch["current"].values())
+        prod_counter = collections.Counter(
+            sha256(r[3].encode("utf-8")) for r in rows)
+        shortfall = {h: archive_counter[h] - prod_counter.get(h, 0)
+                     for h in archive_counter
+                     if archive_counter[h] > prod_counter.get(h, 0)}
+        added_by_id: dict[str, dict] = {}
+        reused_by_id: dict[str, dict] = {}
+        unmatched, ambiguous = [], []
+        for path, content in sorted(arch["current"].items()):
             h = sha256(content)
             hits = by_hash.get(h, [])
             if not hits:
@@ -264,9 +306,12 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
                 ambiguous.append(path)
             r = hits[0]
             if h in pre_content_hashes and any(sid == r[0] for sid in pre_content_hashes[h]):
-                reused.append({"path": path, "source_id": r[0]})
+                reused_by_id.setdefault(r[0], {"path": path, "source_id": r[0]})
             else:
-                added.append({"path": path, "source_id": r[0], "created_at": r[4]})
+                added_by_id.setdefault(
+                    r[0], {"path": path, "source_id": r[0], "created_at": r[4]})
+        added = list(added_by_id.values())
+        reused = list(reused_by_id.values())
         expect_added = receipt["added"].get(scope)
         per_scope[scope] = {
             "current_notes": len(arch["current"]),
@@ -275,9 +320,11 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
             "added": len(added),
             "reused": len(reused),
             "expected_added": expect_added,
+            "multiset_shortfall": shortfall,
         }
-        if unmatched or ambiguous or len(added) != expect_added:
+        if unmatched or ambiguous or shortfall or len(added) != expect_added:
             problems.append({"scope": scope, "unmatched": unmatched, "ambiguous": ambiguous,
+                             "multiset_shortfall": shortfall,
                              "added": len(added), "expected_added": expect_added})
         identity[scope] = {"added": added, "reused": reused}
     if problems:
@@ -354,6 +401,40 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     c.data.setdefault("scope_inventory", scope_inventory)
     checks.append(c)
 
+    # C10b scope stability for pre-existing rows --------------------------------
+    c = Check("scope-stability")
+    def tables_with_scope(db):
+        names = [r[0] for r in db.execute(
+            "select name from sqlite_schema where type='table' "
+            "and name not like 'sqlite_%'")]
+        return [n for n in names
+                if any(col[1] == "scope_hash"
+                       for col in db.execute(f'pragma table_info("{n}")'))]
+    scope_tables = tables_with_scope(post)
+    rescoped = []
+    for table in scope_tables:
+        info = list(pre.execute(f'pragma table_info("{table}")'))
+        pk = next((col[1] for col in info if col[5] == 1), None)
+        if pk is None and any(col[1] == "id" for col in info):
+            pk = "id"  # exports/fixtures without a declared PRIMARY KEY
+        if pk is None:
+            continue
+        pre_map = {r[0]: r[1] for r in pre.execute(
+            f'select "{pk}", scope_hash from "{table}"')}
+        post_map = {r[0]: r[1] for r in post.execute(
+            f'select "{pk}", scope_hash from "{table}"')}
+        for rid, h in pre_map.items():
+            if rid in post_map and post_map[rid] != h:
+                rescoped.append({"table": table, "key": rid,
+                                 "pre": h, "post": post_map[rid]})
+    if rescoped:
+        c.fail("scope_hash changed for pre-existing rows across the import",
+               rescoped=rescoped[:50], total=len(rescoped))
+    else:
+        c.ok("no pre-existing row changed scope_hash across the import "
+             "(every scope-bearing table, per primary key)",
+             tables_with_scope=scope_tables)
+    checks.append(c)
     # C11 preservation of pre-import rows (native/newer notes protected) -----
     c = Check("pre-import-preservation")
     lost, changed, changed_ts = [], [], []
@@ -377,28 +458,41 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     # C12 delete markers not resurrected --------------------------------------
     c = Check("delete-marker-resurrection")
     active_titles_by_scope: dict[str, list] = {}
+    archived_titles_by_scope: dict[str, list] = {}
     for r in prod_rows:
-        if r[6] in (0, "0", None):  # active (int or TEXT affinity)
-            active_titles_by_scope.setdefault(r[5], []).append(r[2])
-    resurrected, absent_old_paths = [], []
+        target = (archived_titles_by_scope if r[6] not in (0, "0", None)
+                  else active_titles_by_scope)
+        target.setdefault(r[5], []).append(r[2])
+    resurrected, archived_present, absent_old_paths = [], [], []
     for project, scope in SCOPE_OF_PROJECT.items():
         sh_scope = scope_hash(scope)
-        titles = active_titles_by_scope.get(sh_scope, [])
+        active = active_titles_by_scope.get(sh_scope, [])
+        archived = archived_titles_by_scope.get(sh_scope, [])
         for v in archives[project]["versions"]:
             if v.get("is_delete_marker") and v.get("is_latest"):
                 path = v["path"]
                 exact = {path, f"basic-memory/{path}"}
-                hits = [t for t in titles if t in exact]
+                hits = [t for t in active if t in exact]
+                tomb = [t for t in archived if t in exact]
                 if hits:
                     resurrected.append({"scope": scope, "path": path, "titles": hits})
+                elif tomb:
+                    archived_present.append({"scope": scope, "path": path, "titles": tomb})
                 else:
                     absent_old_paths.append({"scope": scope, "path": path,
                                              "last_modified": v.get("last_modified")})
     total_markers = sum(archives[p]["observed"]["delete_markers"] for p in SCOPE_OF_PROJECT)
     if resurrected:
-        c.fail("currently-deleted paths exist as active production notes", resurrected=resurrected)
+        c.fail("currently-deleted paths exist as active production notes",
+               resurrected=resurrected)
+    elif archived_present:
+        c.warn("currently-deleted paths exist as ARCHIVED rows (tombstoned for search, "
+               "but hosted lantern_get_source does not filter archived, so exact-id "
+               "retrieval still returns them)",
+               archived_present=archived_present,
+               current_deletions=len(absent_old_paths))
     else:
-        c.ok("no currently-deleted path exists as an active production note; older "
+        c.ok("no currently-deleted path exists in production (active or archived); older "
              "delete-marker versions of later-moved notes are history, not deletions",
              delete_marker_versions=total_markers,
              current_deletions=len(absent_old_paths),
@@ -452,16 +546,47 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     # C15 relationship accounting (unsupported semantic projections) ------------
     c = Check("relationship-accounting")
     acct = receipt.get("accounting", {})
-    rel_total = sum(v["relations"] for v in acct.values())
-    obs_total = sum(v["observations"] for v in acct.values())
-    structured_relations = post.execute(
-        "select count(*) from epistemic_claim where payload like '%relation_type%'"
-    ).fetchone()[0]
-    c.ok("relationships retained as text; structured rows unchanged by this import",
-         classified_relations=rel_total, classified_observations=obs_total,
-         structured_relation_rows=structured_relations,
-         note="classified relation text in non-Lantern projects has no structured projection "
-              "(by contract: no new structured claims promoted)")
+    problems = []
+    file_rel = file_obs = 0
+    reports_checked = 0
+    for name, v in sorted(acct.items()):
+        rel_path = v.get("report")
+        if not rel_path:
+            continue  # minimal fixtures omit per-report files
+        reports_checked += 1
+        try:
+            rep = json.loads((private_dir / rel_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append({"report": name, "issue": f"unreadable: {exc}"})
+            continue
+        got_rel = rep.get("accounted_relations")
+        got_obs = rep.get("accounted_observations")
+        if got_rel != v.get("relations") or got_obs != v.get("observations"):
+            problems.append({"report": name,
+                             "receipt": {"relations": v.get("relations"),
+                                         "observations": v.get("observations")},
+                             "report": {"accounted_relations": got_rel,
+                                        "accounted_observations": got_obs}})
+        file_rel += got_rel or 0
+        file_obs += got_obs or 0
+    rel_filter = "payload like '%relation_type%'"
+    structured_pre = pre.execute(
+        f"select count(*) from epistemic_claim where {rel_filter}").fetchone()[0]
+    structured_post = post.execute(
+        f"select count(*) from epistemic_claim where {rel_filter}").fetchone()[0]
+    if structured_post != structured_pre:
+        problems.append({"structured_relation_rows": {"pre": structured_pre,
+                                                      "post": structured_post}})
+    if problems:
+        c.fail("relationship accounting does not reconcile", problems=problems)
+    else:
+        c.ok("classified totals equal the hash-pinned accounting reports and structured "
+             "relation rows are unchanged by the import",
+             reports_checked=reports_checked,
+             classified_relations=file_rel, classified_observations=file_obs,
+             structured_relation_rows=structured_post,
+             note="classified relation text outside the structured Lantern import has no "
+                  "structured projection (contract: no new structured claims promoted)")
     checks.append(c)
 
     # C18 rehearsal mapping identities ----------------------------------------
@@ -679,7 +804,19 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
         "inputs": {
             "private_dir": str(private_dir),
             "production_export_sha256": receipt["production_export_sha256"],
+            "pre_scoped_import_sha256": sha256(pre_sql.read_bytes()),
             "receipt_status": receipt.get("status"),
+            "root_of_trust": (
+                "final-acceptance-receipt.json (pinned by the Switchboard production "
+                "import receipt lk-final-migration-acceptance-20261129). Receipt-relative "
+                "by design: snapshot-integrity, preserved-row-counts, archive-manifests, "
+                "history-exception, relationship-accounting(report half), "
+                "rehearsal-mapping and evidence-hashes are wrong together if the receipt "
+                "is wrong. Independent oracles: archive multiset coverage "
+                "(byte-reconciliation), pre/post row and scope equality "
+                "(scope-stability, pre-import-preservation), recomputed derived ids "
+                "(rehearsal-mapping), archive-internal hash chains (C6/C7)."
+            ),
         },
         "checks": [ch.to_json() for ch in checks],
         "correction_candidates": candidates,

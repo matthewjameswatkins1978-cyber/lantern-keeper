@@ -130,6 +130,20 @@ def build_fixture(root: pathlib.Path, mode: str = "clean") -> pathlib.Path:
         {"path": "moved-note.md", "version_id": "v0", "is_latest": False, "is_delete_marker": True,
          "archive_path": None, "last_modified": "2026-11-19T10:00:00Z"},
     ]
+    # The 24 owner-accepted unavailable revisions: unreadable records in the
+    # archive, mirrored by the receipt's history_exception entries (C7).
+    hist_records = [{"path": f"hist/p{i}.md", "version_id": f"p{i}",
+                     "is_latest": False, "is_delete_marker": False,
+                     "archive_path": None, "unreadable": True,
+                     "last_modified": "2026-10-01T00:00:00Z"} for i in range(24)]
+    versions.extend(hist_records)
+    if mode == "duplicate_shortfall":
+        # Two archive notes with identical bytes; production holds ONE row.
+        current["new-note-copy.md"] = current["new-note.md"]
+        versions.append({"path": "new-note-copy.md", "version_id": "v2c",
+                         "is_latest": True, "is_delete_marker": False,
+                         "archive_path": "current/new-note-copy.md",
+                         "last_modified": "2026-11-29T08:56:00Z"})
     if mode == "resurrection":
         # production still holds the currently-deleted path as an active note
         # (kept identical in pre and post so only resurrection is at fault).
@@ -195,12 +209,18 @@ def build_fixture(root: pathlib.Path, mode: str = "clean") -> pathlib.Path:
         rows_post["epistemic_claim"].append(
             ["claim-new", lantern_scope, "s", "p", None, "resolved", "v", 1, "a", None, "d2",
              None, None, "{}", "2026-11-29T08:56:00Z", "2026-11-29T08:56:00Z"])
+    if mode == "rescoped_row":
+        # A pre-existing row keeps its id but silently changes scope.
+        for item in rows_post["memory_item"]:
+            if item[0] == "mi-native-1":
+                item[1] = audit_import.scope_hash("bogus")
 
     write_sql(priv / "pre-scoped-import.sql", rows_pre)
     write_sql(priv / "post-scoped-import.sql", rows_post)
 
     entries = [{"archive": "Lantern-with-history.zip",
-                "entry": {"path": f"p{i}.md", "version_id": str(i), "unreadable": True},
+                "entry": {"path": f"hist/p{i}.md", "version_id": f"p{i}",
+                          "unreadable": True},
                 "matched_archive_or_source": None} for i in range(24)]
     preserved = {t: len(rows_pre.get(t, [])) for t in TABLES}
     receipt = {
@@ -262,6 +282,17 @@ class AuditTests(unittest.TestCase):
         _, failed = self.run_audit("new_claim")
         self.assertIn("no-new-structured-claims", failed)
         self.assertIn("import-delta", failed)
+
+
+    def test_detects_duplicate_payload_shortfall(self):
+        report, failed = self.run_audit("duplicate_shortfall")
+        self.assertEqual(failed, {"byte-reconciliation"},
+                         msg=json.dumps(report["checks"], indent=1)[:2000])
+
+    def test_detects_rescoped_pre_existing_row(self):
+        report, failed = self.run_audit("rescoped_row")
+        self.assertEqual(failed, {"scope-stability"},
+                         msg=json.dumps(report["checks"], indent=1)[:2000])
 
 
 if __name__ == "__main__":
