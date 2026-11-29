@@ -11,6 +11,10 @@ use crate::memory_dto::{
 };
 use crate::source_dto::ApiError;
 
+/// Upper bound for ranked phrase-search candidates. Phrase-less enumeration
+/// (git-mirror export, bridge live fetch) is deliberately NOT bounded.
+const MAX_RECALL_CANDIDATES: usize = 512;
+
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryOperationError {
     #[error("memory repository is not available")]
@@ -97,17 +101,27 @@ impl MemoryService {
         let phrase = phrase
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        // Ranked phrase searches are bounded candidates (top-k, disclosed via
+        // `truncated`); phrase-less enumeration stays COMPLETE because the
+        // git-mirror export (scripts/lantern_git_export.py) and the bridge's
+        // fetch_live_memory both depend on receiving every row.
+        let bound = phrase.as_ref().map(|_| MAX_RECALL_CANDIDATES + 1);
         let query = MemorySearchQuery {
             project_id,
             phrase: phrase.clone(),
             include_inactive,
             as_of,
+            limit: bound,
         };
-        let memories = self
+        let mut memories = self
             .repo
             .search(&query)
             .await
             .map_err(map_repository_error)?;
+        let truncated = memories.len() > MAX_RECALL_CANDIDATES;
+        if truncated {
+            memories.truncate(MAX_RECALL_CANDIDATES);
+        }
         let ids: Vec<String> = memories
             .iter()
             .map(|memory| memory.id.to_string())
@@ -115,6 +129,7 @@ impl MemoryService {
         let abstained = memories.is_empty();
         Ok(RecallResponse {
             memories,
+            truncated,
             abstained,
             reason: abstained.then(|| "Lantern has no reliable matching active Memory.".to_owned()),
             trace: RetrievalTrace {
@@ -173,6 +188,7 @@ impl MemoryService {
         Ok(ContextResponse {
             context,
             memories: recall.memories,
+            truncated: recall.truncated,
             abstained: recall.abstained,
             reason: recall.reason,
             trace: recall.trace,

@@ -156,6 +156,11 @@ impl MemoryRepository for SurrealMemoryRepository {
             sql.push_str(" AND content CONTAINS $phrase");
         }
         sql.push_str(" ORDER BY importance DESC, confidence DESC, known_at DESC, id ASC");
+        if let Some(limit) = query.limit {
+            // Applied after ORDER BY: a ranked top-k, never a pre-ranking cut.
+            // usize formatting carries no user-controlled text.
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
 
         let mut request = self.store.query(sql);
         if let Some(project_id) = &query.project_id {
