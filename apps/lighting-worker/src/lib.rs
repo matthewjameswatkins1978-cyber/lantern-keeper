@@ -22,7 +22,7 @@ use lantern_mcp_core::{
     load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
     parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
     rank_recall, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
-    tool_catalog,
+    source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -244,23 +244,39 @@ async fn call_tool(
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
             let patterns = query_patterns(&args.query);
+            let window = recorded_window(&args.window);
             // Both lanes are already filtered by the same LIKE patterns and
             // scoped by the exact scope hash. Imported Markdown notes are
             // ordinary notes, not claims: the belief lane alone returned zero
             // context for a known note that lantern_list_notes could list.
+            //
+            // The optional recorded-time window narrows candidates by the
+            // timestamp each row records (`updated_at` for a belief,
+            // `created_at` for a note). It is not a validity filter: a
+            // superseded belief stays suppressed, and archived notes stay
+            // invisible, because those predicates apply first.
             let belief_rows = d1_rows(
                 env,
-                &store::search_beliefs(&scope_hash, &patterns, store::MAX_CANDIDATES),
+                &store::search_beliefs_between(
+                    &scope_hash,
+                    &patterns,
+                    store::MAX_CANDIDATES,
+                    window.as_ref(),
+                ),
             )
             .await?;
             let note_rows = d1_rows(
                 env,
-                &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
+                &store::search_memory_notes_between(
+                    &scope_hash,
+                    &patterns,
+                    store::MAX_CANDIDATES,
+                    window.as_ref(),
+                ),
             )
             .await?;
             let candidates = recall_candidates(&belief_rows, &note_rows);
-            let pack =
-                assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
+            let pack = assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
             let capped = lanes_capped(&belief_rows, &note_rows);
             let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
             Ok(json!({
@@ -271,11 +287,14 @@ async fn call_tool(
                 "candidate_count": pack.candidate_count,
                 "no_match": pack.no_match(),
                 "lanes_capped": capped,
+                "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
+                "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
             }))
         }
+
         Tool::Why => {
             let args = parse_why(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
@@ -320,13 +339,37 @@ async fn call_tool(
             let scope_hash = lighting_core::scope_hash(&args.scope);
             let rows = d1_rows(env, &store::source_bytes(&args.source_id, &scope_hash)).await?;
             let row = rows.first().cloned().ok_or(CoreError::NotFound)?;
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            // No offset/max_bytes means the whole exact byte string, exactly as
+            // before EW5. With them, the span is byte-bounded, cut on a UTF-8
+            // boundary, and reports where to resume.
+            let span = match args.max_bytes {
+                Some(max_bytes) => Some(source_span(
+                    content,
+                    args.offset.unwrap_or_default(),
+                    max_bytes,
+                )),
+                None => None,
+            };
+            let body = match &span {
+                Some(span) => span.text.clone(),
+                None => content.to_owned(),
+            };
             Ok(json!({
                 "source": {
                     "source_id": row.get("id"),
                     "kind": row.get("kind"),
                     "fingerprint": row.get("fingerprint"),
                     "created_at": row.get("created_at"),
-                    "content": row.get("content")
+                    "content": body,
+                    "content_bytes": content.len(),
+                    "span_start": span.as_ref().map(|span| span.span_start),
+                    "span_end": span.as_ref().map(|span| span.span_end),
+                    "next_offset": span.as_ref().and_then(|span| span.next_offset),
+                    "truncated": span.as_ref().map(|span| span.truncated).unwrap_or(false)
                 },
                 "scope_hash": scope_hash
             }))
@@ -335,15 +378,23 @@ async fn call_tool(
             let args = parse_list_notes(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
+            let window = recorded_window(&args.window);
             // Optional scoped content filter: same bounds, same ordering as
             // the plain list, so notes older than the newest page stay
-            // reachable without widening any read.
+            // reachable without widening any read. The recorded-time window
+            // narrows the same bounded read; it cannot resurrect an archived
+            // note, because archived = 0 is applied first.
             let statement = match &args.query {
                 Some(query) => {
                     let pattern = format!("%{}%", escape_like(query));
-                    store::search_memory_notes(&scope_hash, &[pattern], args.limit)
+                    store::search_memory_notes_between(
+                        &scope_hash,
+                        &[pattern],
+                        args.limit,
+                        window.as_ref(),
+                    )
                 }
-                None => store::memory_note_list(&scope_hash, args.limit),
+                None => store::memory_note_list_between(&scope_hash, args.limit, window.as_ref()),
             };
             let rows = d1_rows(env, &statement).await?;
             let notes: Vec<Value> = rows
@@ -361,10 +412,25 @@ async fn call_tool(
                 "notes": notes,
                 "count": notes.len(),
                 "query": args.query,
+                "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
+                "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
                 "scope_hash": scope_hash
             }))
         }
     }
+}
+
+/// Translate the validated recall window into the storage shape.
+///
+/// Absent window stays absent: an unrequested filter must not become an empty
+/// range, which would silently return nothing.
+fn recorded_window(
+    window: &Option<lantern_mcp_core::RecordedWindowArgs>,
+) -> Option<store::RecordedWindow> {
+    window.as_ref().map(|window| store::RecordedWindow {
+        after: window.after.clone(),
+        before: window.before.clone(),
+    })
 }
 
 /// The same bounded LIKE pattern set for both recall lanes, taken from the

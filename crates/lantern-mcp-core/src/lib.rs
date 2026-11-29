@@ -449,6 +449,16 @@ pub struct ContextArgs {
     pub query: String,
     pub item_budget: usize,
     pub token_budget: usize,
+    /// Optional half-open window over each candidate's recorded timestamp.
+    pub window: Option<RecordedWindowArgs>,
+}
+
+/// GetSource options: absent means "whole exact bytes", unchanged from before.
+pub struct GetSourceArgs {
+    pub scope: Scope,
+    pub source_id: String,
+    pub offset: Option<usize>,
+    pub max_bytes: Option<usize>,
 }
 
 pub fn parse_context(params: &Value) -> Result<ContextArgs, CoreError> {
@@ -471,6 +481,7 @@ pub fn parse_context(params: &Value) -> Result<ContextArgs, CoreError> {
             .map(|value| value as usize)
             .unwrap_or(2_000)
             .clamp(128, 8_000),
+        window: parse_recorded_window(params)?,
     })
 }
 
@@ -540,10 +551,35 @@ pub fn parse_remember(params: &Value) -> Result<RememberArgs, CoreError> {
     })
 }
 
-#[derive(Debug)]
-pub struct GetSourceArgs {
-    pub scope: Scope,
-    pub source_id: String,
+pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
+    let offset = match params.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64().unwrap_or_default() as usize),
+        Some(_) => return Err(CoreError::Invalid("offset must be a number".into())),
+    };
+    let max_bytes = match params.get("max_bytes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let value = n.as_u64().unwrap_or_default() as usize;
+            if value == 0 || value > 1_048_576 {
+                return Err(CoreError::Invalid("max_bytes must be 1..=1048576".into()));
+            }
+            Some(value)
+        }
+        Some(_) => return Err(CoreError::Invalid("max_bytes must be a number".into())),
+    };
+    if max_bytes.is_none() && offset.is_some() {
+        return Err(CoreError::Invalid(
+            "offset requires max_bytes: an unbounded offset read would return the whole tail"
+                .into(),
+        ));
+    }
+    Ok(GetSourceArgs {
+        scope: require_scope(params)?,
+        source_id: require_text(params, "source_id")?,
+        offset,
+        max_bytes,
+    })
 }
 
 #[derive(Debug)]
@@ -552,6 +588,8 @@ pub struct ListNotesArgs {
     pub limit: usize,
     /// Optional bounded content filter (absent = plain newest-first page).
     pub query: Option<String>,
+    /// Optional half-open window over the note's recorded `created_at`.
+    pub window: Option<RecordedWindowArgs>,
 }
 
 pub fn parse_list_notes(params: &Value) -> Result<ListNotesArgs, CoreError> {
@@ -581,14 +619,149 @@ pub fn parse_list_notes(params: &Value) -> Result<ListNotesArgs, CoreError> {
         scope: require_scope(params)?,
         limit,
         query,
+        window: parse_recorded_window(params)?,
     })
 }
 
-pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
-    Ok(GetSourceArgs {
-        scope: require_scope(params)?,
-        source_id: require_text(params, "source_id")?,
-    })
+// ---------------------------------------------------------------------------
+// Recorded-time windows and exact spans (EW5)
+// ---------------------------------------------------------------------------
+
+/// Optional half-open window over a row's *recorded* timestamp.
+///
+/// Deliberately not named `valid_*`: the hosted schema stores `created_at`,
+/// `known_at` and `updated_at`, and nothing that says a fact was true over an
+/// interval. A caller asking "what was true then" cannot be answered here, so
+/// the surface refuses to imply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedWindowArgs {
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+/// Canonical hosted timestamp: `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ` (30 chars).
+///
+/// Lexicographic order equals chronological order for this shape, which is why
+/// the reads can compare the stored strings directly.
+pub fn is_canonical_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 30 {
+        return false;
+    }
+    let digits = |index: usize| bytes[index].is_ascii_digit();
+    let shape = matches!(bytes[4], b'-')
+        && matches!(bytes[7], b'-')
+        && matches!(bytes[10], b'T')
+        && matches!(bytes[13], b':')
+        && matches!(bytes[16], b':')
+        && matches!(bytes[19], b'.')
+        && matches!(bytes[29], b'Z');
+    if !shape {
+        return false;
+    }
+    for index in 0..29 {
+        if index == 4 || index == 7 || index == 10 || index == 13 || index == 16 || index == 19 {
+            continue;
+        }
+        if !digits(index) {
+            return false;
+        }
+    }
+    let number = |start: usize, end: usize| value[start..end].parse::<u32>().ok();
+    matches!(number(5, 7), Some(1..=12))
+        && matches!(number(8, 10), Some(1..=31))
+        && matches!(number(11, 13), Some(0..=23))
+        && matches!(number(14, 16), Some(0..=59))
+        && matches!(number(17, 19), Some(0..=59))
+}
+
+/// Parse `recorded_after` / `recorded_before`. Malformed values are a typed
+/// invalid error, never a silent no-op: a client that typed "23rd" must be told
+/// its date was not understood, not handed an unfiltered result that looks
+/// filtered.
+pub fn parse_recorded_window(params: &Value) -> Result<Option<RecordedWindowArgs>, CoreError> {
+    let after = match params.get("recorded_after") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => {
+            return Err(CoreError::Invalid(
+                "recorded_after must be a canonical timestamp string".into(),
+            ));
+        }
+    };
+    let before = match params.get("recorded_before") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => {
+            return Err(CoreError::Invalid(
+                "recorded_before must be a canonical timestamp string".into(),
+            ));
+        }
+    };
+    for (field, value) in [("recorded_after", &after), ("recorded_before", &before)] {
+        if let Some(value) = value
+            && !is_canonical_timestamp(value)
+        {
+            return Err(CoreError::Invalid(format!(
+                "{field} must be a canonical UTC timestamp like 2026-11-29T00:00:00.000000000Z"
+            )));
+        }
+    }
+    if let (Some(after), Some(before)) = (&after, &before)
+        && after > before
+    {
+        return Err(CoreError::Invalid(
+            "recorded_after must not be later than recorded_before".into(),
+        ));
+    }
+    if after.is_none() && before.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(RecordedWindowArgs { after, before }))
+}
+
+/// One byte-capped slice of stored source bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub text: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    /// Present only when more bytes remain, so a caller can hydrate in steps.
+    pub next_offset: Option<usize>,
+    pub truncated: bool,
+}
+
+/// Cut `content` to at most `max_bytes` starting at `offset`.
+///
+/// Both ends are snapped to character boundaries, so the result is always valid
+/// UTF-8 and `span_end` is the exact byte offset the caller should resume from.
+/// An offset past the end yields an empty span rather than an error: the caller
+/// asked for bytes that do not exist, which is a fact, not a fault.
+pub fn source_span(content: &str, offset: usize, max_bytes: usize) -> SourceSpan {
+    let len = content.len();
+    let start = floor_boundary(content, offset.min(len));
+    let requested_end = start.saturating_add(max_bytes).min(len);
+    let end = floor_boundary(content, requested_end);
+    let truncated = end < len;
+    SourceSpan {
+        text: content[start..end].to_owned(),
+        span_start: start,
+        span_end: end,
+        next_offset: truncated.then_some(end),
+        truncated,
+    }
+}
+
+/// Largest character boundary at or below `index`.
+fn floor_boundary(content: &str, index: usize) -> usize {
+    if index >= content.len() {
+        return content.len();
+    }
+    let mut boundary = index;
+    while boundary > 0 && !content.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,5 +1748,139 @@ mod tests {
         let spacing = recall_preview(&spaces);
         assert!(spacing.truncated);
         assert!(!spacing.text.is_empty());
+    }
+    #[test]
+    fn canonical_timestamp_shape_is_enforced_not_assumed() {
+        assert!(is_canonical_timestamp("2026-11-29T00:00:00.000000000Z"));
+        assert!(is_canonical_timestamp("2026-01-01T23:59:59.999999999Z"));
+        // Natural-language and short forms must be rejected, not coerced.
+        for bad in [
+            "23rd",
+            "2026-11-23",
+            "2026-11-29T00:00:00Z",
+            "2026-11-29 00:00:00.000000000Z",
+            "2026-13-01T00:00:00.000000000Z",
+            "2026-11-32T00:00:00.000000000Z",
+            "2026-11-29T24:00:00.000000000Z",
+        ] {
+            assert!(!is_canonical_timestamp(bad), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn recorded_window_parses_and_refuses_impossible_ranges() {
+        assert_eq!(parse_recorded_window(&json!({})).expect("absent"), None);
+
+        let window = parse_recorded_window(&json!({
+            "recorded_after": "2026-11-20T00:00:00.000000000Z",
+            "recorded_before": "2026-11-28T00:00:00.000000000Z"
+        }))
+        .expect("valid window")
+        .expect("present");
+        assert_eq!(
+            window.after.as_deref(),
+            Some("2026-11-20T00:00:00.000000000Z")
+        );
+
+        // Malformed dates are a typed refusal, never a silent no-op.
+        assert!(matches!(
+            parse_recorded_window(&json!({ "recorded_after": "23rd" })),
+            Err(CoreError::Invalid(_))
+        ));
+        // Inverted ranges are refused: an empty window is almost always a typo.
+        assert!(matches!(
+            parse_recorded_window(&json!({
+                "recorded_after": "2026-11-28T00:00:00.000000000Z",
+                "recorded_before": "2026-11-20T00:00:00.000000000Z"
+            })),
+            Err(CoreError::Invalid(_))
+        ));
+        // Equal bounds are legitimate and simply select nothing.
+        let equal = parse_recorded_window(&json!({
+            "recorded_after": "2026-11-20T00:00:00.000000000Z",
+            "recorded_before": "2026-11-20T00:00:00.000000000Z"
+        }))
+        .expect("equal bounds allowed");
+        assert!(equal.is_some());
+    }
+
+    #[test]
+    fn source_span_caps_bytes_and_reports_where_to_resume() {
+        let content = "0123456789";
+        let whole = source_span(content, 0, 64);
+        assert_eq!(whole.text, content);
+        assert!(!whole.truncated);
+        assert_eq!(whole.next_offset, None);
+
+        let first = source_span(content, 0, 4);
+        assert_eq!(first.text, "0123");
+        assert!(first.truncated);
+        assert_eq!(first.span_start, 0);
+        assert_eq!(first.span_end, 4);
+        assert_eq!(first.next_offset, Some(4));
+
+        // Resuming from the reported offset yields the remainder and no loss.
+        let second = source_span(content, first.next_offset.expect("resume"), 64);
+        assert_eq!(format!("{}{}", first.text, second.text), content);
+        assert!(!second.truncated);
+    }
+
+    #[test]
+    fn source_span_never_splits_a_character_and_handles_past_the_end() {
+        // "é" is two bytes; a 1-byte cap must snap back, not split it.
+        let content = "é🏮";
+        let snapped = source_span(content, 0, 1);
+        assert_eq!(snapped.text, "");
+        assert_eq!(snapped.span_end, 0);
+        assert!(snapped.truncated);
+
+        let one_char = source_span(content, 0, 2);
+        assert_eq!(one_char.text, "é");
+        assert_eq!(one_char.span_end, 2);
+        assert_eq!(one_char.next_offset, Some(2));
+        // The next hop starts cleanly on the four-byte character.
+        let next = source_span(content, 2, 4);
+        assert_eq!(next.text, "🏮");
+        assert!(!next.truncated);
+
+        let past_end = source_span(content, 999, 8);
+        assert_eq!(past_end.text, "");
+        assert_eq!(past_end.span_start, content.len());
+        assert!(!past_end.truncated);
+    }
+
+    #[test]
+    fn get_source_requires_bounds_for_a_partial_read() {
+        let whole = parse_get_source(&json!({ "scope": {"project": "smoke"}, "source_id": "s1" }))
+            .expect("whole read");
+        assert_eq!(whole.max_bytes, None);
+
+        let capped = parse_get_source(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "offset": 10,
+            "max_bytes": 32
+        }))
+        .expect("capped read");
+        assert_eq!(capped.offset, Some(10));
+        assert_eq!(capped.max_bytes, Some(32));
+
+        // An offset without a cap would silently return the whole tail.
+        assert!(matches!(
+            parse_get_source(&json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "offset": 10
+            })),
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_get_source(&json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "max_bytes": 0
+            })),
+            Err(CoreError::Invalid(_))
+        ));
     }
 }

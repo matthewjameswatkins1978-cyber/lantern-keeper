@@ -276,6 +276,18 @@ pub fn scoped_belief_candidates(
 /// beliefs are suppressed here exactly as in [`scoped_belief_candidates`];
 /// explicit history reads are the only stale-visible path.
 pub fn search_beliefs(scope_hash: &str, patterns: &[String], limit: usize) -> SqlStatement {
+    search_beliefs_between(scope_hash, patterns, limit, None)
+}
+
+/// [`search_beliefs`] restricted to an optional recorded-time window over
+/// `updated_at`. The window narrows the candidate set; it never makes a
+/// superseded belief visible — `stale = 0` still applies first.
+pub fn search_beliefs_between(
+    scope_hash: &str,
+    patterns: &[String],
+    limit: usize,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
     let effective = limit.min(MAX_CANDIDATES);
     if effective == 0 || patterns.is_empty() {
         return SqlStatement::new("SELECT id, payload, updated_at FROM belief WHERE 0", vec![]);
@@ -289,11 +301,13 @@ pub fn search_beliefs(scope_hash: &str, patterns: &[String], limit: usize) -> Sq
         }
         sql.push_str("(payload LIKE ? COLLATE NOCASE)");
     }
-    sql.push_str(") ORDER BY updated_at DESC, id ASC LIMIT ?");
+    sql.push(')');
     let mut params = vec![SqlValue::Text(scope_hash.to_owned())];
     for pattern in patterns {
         params.push(SqlValue::Text(pattern.clone()));
     }
+    push_window(&mut sql, &mut params, "updated_at", window);
+    sql.push_str(" ORDER BY updated_at DESC, id ASC LIMIT ?");
     params.push(SqlValue::Integer(effective as i64));
     SqlStatement::new(sql, params)
 }
@@ -424,10 +438,63 @@ pub fn lookup_remember(composite_key: &str) -> SqlStatement {
     )
 }
 
-/// Bounded scoped note list, newest first, with the `source_id` handle that
+/// Half-open recorded-time window over canonical timestamps.
+///
+/// `after` is inclusive, `before` is exclusive, and either side may be absent.
+/// This filters by the timestamp the row *records*, not by any validity window:
+/// the hosted schema carries `created_at` / `known_at` / `updated_at` only, so
+/// "what was true then" is not answerable here and must not be implied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedWindow {
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+impl RecordedWindow {
+    /// A window with neither side set is not a window at all: callers should
+    /// pass `None` so the read stays exactly as it was before EW5.
+    pub fn is_empty(&self) -> bool {
+        self.after.is_none() && self.before.is_none()
+    }
+}
+
+/// Append the window predicate and its bound parameters. Values are never
+/// interpolated: the caller's timestamps stay bound parameters, like every
+/// other read in this module.
+fn push_window(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    column: &str,
+    window: Option<&RecordedWindow>,
+) {
+    let Some(window) = window.filter(|window| !window.is_empty()) else {
+        return;
+    };
+    if let Some(after) = &window.after {
+        sql.push_str(&format!(" AND {column} >= ?"));
+        params.push(SqlValue::Text(after.clone()));
+    }
+    if let Some(before) = &window.before {
+        sql.push_str(&format!(" AND {column} < ?"));
+        params.push(SqlValue::Text(before.clone()));
+    }
+}
+
+/// Bounded scoped note list, newest firstst, with the `source_id` handle that
 /// [`source_bytes`] resolves to exact content. Zero-write. A row written
 /// before schema 0002 reports a NULL handle honestly; none is invented.
 pub fn memory_note_list(scope_hash: &str, limit: usize) -> SqlStatement {
+    memory_note_list_between(scope_hash, limit, None)
+}
+
+/// [`memory_note_list`] restricted to an optional recorded-time window over
+/// `created_at`. Archived notes stay invisible: the window narrows what is
+/// current, it cannot resurrect what was archived.
+pub fn memory_note_list_between(
+    scope_hash: &str,
+    limit: usize,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
     let effective = limit.min(MAX_CANDIDATES);
     if effective == 0 {
         return SqlStatement::new(
@@ -435,17 +502,27 @@ pub fn memory_note_list(scope_hash: &str, limit: usize) -> SqlStatement {
             vec![],
         );
     }
-    SqlStatement::new(
-        "SELECT id, content, created_at, source_id FROM memory_item WHERE scope_hash = ? AND archived = 0 ORDER BY created_at DESC, id ASC LIMIT ?",
-        vec![scope_hash.into(), (effective as i64).into()],
-    )
+    let mut sql = String::from(
+        "SELECT id, content, created_at, source_id FROM memory_item WHERE scope_hash = ? AND archived = 0",
+    );
+    let mut params = vec![SqlValue::Text(scope_hash.to_owned())];
+    push_window(&mut sql, &mut params, "created_at", window);
+    sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ?");
+    params.push(SqlValue::Integer(effective as i64));
+    SqlStatement::new(sql, params)
 }
 
-/// Bounded scoped ordinary-note query: [`memory_note_list`] plus LIKE
-/// filters bound as parameters (never interpolated), so notes older than
-/// the newest page stay findable inside the same 128-row bound. Empty
-/// patterns return no rows rather than an unscoped scan. Zero-write.
 pub fn search_memory_notes(scope_hash: &str, patterns: &[String], limit: usize) -> SqlStatement {
+    search_memory_notes_between(scope_hash, patterns, limit, None)
+}
+
+/// [`search_memory_notes`] restricted to an optional recorded-time window.
+pub fn search_memory_notes_between(
+    scope_hash: &str,
+    patterns: &[String],
+    limit: usize,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
     let effective = limit.min(MAX_CANDIDATES);
     if effective == 0 || patterns.is_empty() {
         return SqlStatement::new(
@@ -462,11 +539,13 @@ pub fn search_memory_notes(scope_hash: &str, patterns: &[String], limit: usize) 
         }
         sql.push_str("(content LIKE ? COLLATE NOCASE)");
     }
-    sql.push_str(") ORDER BY created_at DESC, id ASC LIMIT ?");
+    sql.push(')');
     let mut params = vec![SqlValue::Text(scope_hash.to_owned())];
     for pattern in patterns {
         params.push(SqlValue::Text(pattern.clone()));
     }
+    push_window(&mut sql, &mut params, "created_at", window);
+    sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ?");
     params.push(SqlValue::Integer(effective as i64));
     SqlStatement::new(sql, params)
 }
