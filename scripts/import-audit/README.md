@@ -10,7 +10,7 @@ final import (SHA-256 pinned in the acceptance receipt).
   archive manifests, history exception, byte reconciliation, import-set
   exactness, projection exactness, scope integrity, pre-import preservation,
   delete-marker resurrection, identity/duplicates, orphans, relationship
-  accounting, timestamps, off-device backup evidence. Emits a JSON report and
+  accounting, rehearsal mapping, timestamps, off-device backup evidence. Emits a JSON report and
   non-zero exit on any failing check. Never writes to production or to the
   evidence directory.
 - `test_audit_import.py` — unit tests on fully synthetic fixtures (no private

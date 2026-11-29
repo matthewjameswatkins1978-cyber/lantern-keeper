@@ -460,6 +460,82 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
               "(by contract: no new structured claims promoted)")
     checks.append(c)
 
+    # C18 rehearsal mapping identities ----------------------------------------
+    c = Check("rehearsal-mapping")
+    try:
+        rehe_path = private_dir / "scoped-import-rehearsal.json"
+        rehe = json.loads(rehe_path.read_text(encoding="utf-8"))
+        problems = []
+        rhash = sha256(rehe_path.read_bytes())
+        if rhash != receipt.get("rehearsal_sha256"):
+            problems.append({"rehearsal_sha256": {"receipt": receipt.get("rehearsal_sha256"),
+                                                  "observed": rhash}})
+        if rehe.get("baseline_sha256") != sha256(pre_sql.read_bytes()):
+            problems.append({"baseline_sha256": {"rehearsal": rehe.get("baseline_sha256"),
+                                                 "observed": sha256(pre_sql.read_bytes())}})
+        if rehe.get("preserved_rows") != receipt["reconciliation"]["preserved_rows"]:
+            problems.append({"preserved_rows": "rehearsal and final receipt disagree"})
+        if rehe.get("added") != receipt["added"]:
+            problems.append({"added": {"rehearsal": rehe.get("added"), "receipt": receipt["added"]}})
+        notes = rehe.get("notes", [])
+        if len(notes) != receipt["reconciliation"].get("verified_notes"):
+            problems.append({"note_count": {"rehearsal": len(notes),
+                                            "receipt": receipt["reconciliation"].get("verified_notes")}})
+        bad_rows = []
+        derived_fp_ok = 0
+        legacy_fp_preserved = 0
+        for row in notes:
+            scope, path, sid = row["scope"], row["path"], row["source"]
+            dsha, note_id, added = row["sha256"], row["note"], row.get("added")
+            sh = scope_hash(scope)
+            expect_src = sha256(f"basic-memory|{scope}|{path}|{dsha}".encode())[:32]
+            expect_note = sha256(f"importnote|{sh}|{expect_src}".encode())[:32]
+            if added and (sid != expect_src or note_id != expect_note):
+                bad_rows.append({"path": path, "issue": "derived id mismatch"})
+                continue
+            if not added:
+                pre_src = pre.execute("select content from source where id=?", (sid,)).fetchone()
+                pre_note = pre.execute("select 1 from memory_item where id=?", (note_id,)).fetchone()
+                if (pre_src is None or sha256(pre_src[0].encode("utf-8")) != dsha
+                        or pre_note is None):
+                    bad_rows.append({"path": path,
+                                     "issue": "reused identity not pre-existing with same bytes"})
+                    continue
+            got = post.execute(
+                "select s.title, s.content, s.fingerprint, m.scope_hash, m.archived from source s "
+                "join memory_item m on m.source_id=s.id where m.id=?", (note_id,)).fetchone()
+            if got is None:
+                bad_rows.append({"path": path, "issue": "note id not in production"})
+                continue
+            title, content, fp, msh, archived = got
+            if sha256(content.encode("utf-8")) != dsha:
+                bad_rows.append({"path": path, "issue": "content hash mismatch"})
+            elif title != f"basic-memory/{path}":
+                bad_rows.append({"path": path, "issue": "title/path mismatch"})
+            elif msh != sh:
+                bad_rows.append({"path": path, "issue": "scope mismatch"})
+            elif str(archived) not in ("0", "None"):
+                bad_rows.append({"path": path, "issue": "row archived"})
+            elif added and fp != sha256(f"basic-memory-source|{scope}|{path}|{dsha}".encode()):
+                bad_rows.append({"path": path, "issue": "added-row fingerprint derivation mismatch"})
+            elif added:
+                derived_fp_ok += 1
+            elif fp:
+                legacy_fp_preserved += 1
+        if bad_rows:
+            problems.append({"rows": bad_rows[:50], "bad_total": len(bad_rows)})
+        if problems:
+            c.fail("rehearsal mapping does not reconcile against the production export",
+                   problems=problems)
+        else:
+            c.ok("all rehearsal mappings resolve in production with derived ids, exact "
+                 "hashes, titles, scopes and (for additions) fingerprints",
+                 mappings=len(notes),
+                 added_fingerprints_derived=derived_fp_ok,
+                 reused_fingerprints_preserved_legacy=legacy_fp_preserved)
+    except FileNotFoundError as exc:
+        c.warn("rehearsal mapping evidence missing", error=str(exc))
+    checks.append(c)
     # C16 timestamps -------------------------------------------------------------
     c = Check("source-timestamps")
     added_times = sorted({e["created_at"] for sc_ in identity.values() for e in sc_["added"]})
