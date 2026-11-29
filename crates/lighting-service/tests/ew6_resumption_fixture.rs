@@ -471,11 +471,10 @@ async fn resume_envelope_is_whitelisted_complete_and_smaller_than_baseline()
     println!(
         "measure: baseline_tokens={baseline_tokens} envelope_tokens={envelope_tokens} saved={} ({}%) | verified_items={} suppressed={} next={} sections={} stale_ids={}",
         baseline_tokens.saturating_sub(envelope_tokens),
-        if baseline_tokens == 0 {
-            0
-        } else {
-            100 * baseline_tokens.saturating_sub(envelope_tokens) / baseline_tokens
-        },
+        100usize
+            .checked_mul(baseline_tokens.saturating_sub(envelope_tokens))
+            .and_then(|numerator| numerator.checked_div(baseline_tokens))
+            .unwrap_or(0),
         envelope["verified_state"]["items"]
             .as_array()
             .map_or(0, |v| v.len()),
