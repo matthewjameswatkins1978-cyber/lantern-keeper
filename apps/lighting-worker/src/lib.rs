@@ -46,7 +46,10 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 async fn serve(mut req: Request, env: Env) -> Result<Response> {
     let path = req.url()?.path().to_owned();
     if path != "/mcp" {
-        return json_status(&json_error_null(-32601, "method not found", "protocol"), 404);
+        return json_status(
+            &json_error_null(-32601, "method not found", "protocol"),
+            404,
+        );
     }
     match req.method() {
         Method::Post => {}
@@ -314,8 +317,7 @@ async fn call_tool(
             let args = parse_get_source(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
-            let rows =
-                d1_rows(env, &store::source_bytes(&args.source_id, &scope_hash)).await?;
+            let rows = d1_rows(env, &store::source_bytes(&args.source_id, &scope_hash)).await?;
             let row = rows.first().cloned().ok_or(CoreError::NotFound)?;
             Ok(json!({
                 "source": {
@@ -524,7 +526,6 @@ async fn remember(
     }
 }
 
-
 async fn correct(
     env: &Env,
     principal: &Principal,
@@ -571,7 +572,10 @@ async fn correct(
     let accepted_at = canonical_from_millis(now_ms);
     let new_token = advance_token(&args.expected_revision, now_ms);
     let merged_payload = merge_belief_payload(
-        belief.get("payload").and_then(Value::as_str).unwrap_or("{}"),
+        belief
+            .get("payload")
+            .and_then(Value::as_str)
+            .unwrap_or("{}"),
         &args.new_value,
     );
     let receipt_id = deterministic_id("receipt", &composite, &hash);
@@ -670,9 +674,10 @@ fn bind_statement(
             store::SqlValue::Real(real) => json!(real),
             store::SqlValue::Null => Value::Null,
         };
-        args.push(worker::d1::serde_wasm_bindgen::to_value(&value).map_err(|_| {
-            CoreError::Storage("parameter conversion failed".into())
-        })?);
+        args.push(
+            worker::d1::serde_wasm_bindgen::to_value(&value)
+                .map_err(|_| CoreError::Storage("parameter conversion failed".into()))?,
+        );
     }
     prepared
         .bind(&args)
@@ -698,10 +703,7 @@ async fn first_row(
     statement: &store::SqlStatement,
 ) -> std::result::Result<Option<Value>, CoreError> {
     let prepared = bind_statement(d1, statement)?;
-    prepared
-        .first::<Value>(None)
-        .await
-        .map_err(classify_any)
+    prepared.first::<Value>(None).await.map_err(classify_any)
 }
 
 // ---------------------------------------------------------------------------
@@ -716,7 +718,7 @@ fn tool_result(text: String, is_error: bool) -> Value {
 }
 
 fn json_ok(value: &Value) -> Result<Response> {
-    Ok(Response::from_json(value)?)
+    Response::from_json(value)
 }
 
 fn json_status(value: &Value, status: u16) -> Result<Response> {

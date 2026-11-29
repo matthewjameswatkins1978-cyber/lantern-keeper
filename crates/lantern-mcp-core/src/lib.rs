@@ -77,7 +77,8 @@ pub fn load_credentials(json_text: &str) -> Result<Vec<CredentialEntry>, CoreErr
                 "token_sha256 must be 64 hex chars".into(),
             ));
         }
-        if entry.principal.trim().is_empty() || (entry.scopes.is_empty() && !entry.workshop_steward) {
+        if entry.principal.trim().is_empty() || (entry.scopes.is_empty() && !entry.workshop_steward)
+        {
             return Err(CoreError::Unconfigured(
                 "credential needs principal and at least one scope".into(),
             ));
