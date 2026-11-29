@@ -394,7 +394,7 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
         c.fail("unclassified scope hashes on rows introduced by this import",
                unclassified=unclassified_new)
     elif unclassified_pre or empty_rows:
-        c.warn("pre-existing scope hashes carried over unchanged; no imported row uses an unclassified scope",
+        c.warn("pre-existing unclassified scope hashes present; no imported row uses an unclassified scope",
                pre_existing_unclassified=unclassified_pre, empty_scope_claims=empty_rows)
     else:
         c.ok("all rows sit in one of the five imported scopes or known native scopes")
