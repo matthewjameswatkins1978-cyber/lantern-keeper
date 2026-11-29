@@ -1,0 +1,51 @@
+{
+  "format": "lantern-12a-graph-feasibility-v1",
+  "description": "Self-contained synthetic fixture for LK-12A slice 1 (scoped graph projection + fusion measurement). Independent of the EW3 label set and the LK-12B pack: no shared files with either job. All content is synthetic; no private data.",
+  "scope_a": { "project": "lantern", "lane": "graph-a" },
+  "scope_b": { "project": "lantern", "lane": "graph-b" },
+  "beliefs": [
+    { "key": "a1", "scope": "a", "stale": false, "content": "copper heron shelf routing decision" },
+    { "key": "a2", "scope": "a", "stale": false, "content": "heron migration copper banding notes" },
+    { "key": "a3", "scope": "a", "stale": false, "content": "pine marten trail camera placement" },
+    { "key": "a4", "scope": "a", "stale": false, "content": "walrus haulout observation log" },
+    { "key": "a5", "scope": "a", "stale": false, "content": "granite quarry dust measurement" },
+    { "key": "a6", "scope": "a", "stale": false, "content": "saffron finch nest box notes" },
+    { "key": "a7", "scope": "a", "stale": false, "content": "cobalt glass ripple study" },
+    { "key": "a8", "scope": "a", "stale": false, "content": "tundra pool alkalinity survey" },
+    { "key": "a9", "scope": "a", "stale": false, "content": "lantern bay tide table revision" },
+    { "key": "a10", "scope": "a", "stale": false, "content": "kestrel box inspection routine" },
+    { "key": "s1", "scope": "a", "stale": true, "content": "superseded copper recall note" },
+    { "key": "b1", "scope": "b", "stale": false, "content": "copper heron b-side bulletin" },
+    { "key": "b2", "scope": "b", "stale": false, "content": "graph-b unrelated ledger note" }
+  ],
+  "relations": [
+    { "from": "a1", "to": "a2", "type": "supports" },
+    { "from": "a1", "to": "a4", "type": "supports" },
+    { "from": "a1", "to": "a5", "type": "refines" },
+    { "from": "a1", "to": "a6", "type": "part_of" },
+    { "from": "a1", "to": "a7", "type": "relates_to" },
+    { "from": "a1", "to": "a8", "type": "relates_to", "note": "fifth FRESH neighbour of a1 at hop 1 (a2 is already a visited anchor): exercises the fanout cap, a8 is truncated by sorted order" },
+    { "from": "a2", "to": "a3", "type": "supports" },
+    { "from": "a3", "to": "a9", "type": "derived_from", "note": "two-hop chain from the a1/a2 anchors" },
+    { "from": "a5", "to": "a10", "type": "derived_from", "note": "second two-hop chain" },
+    { "from": "a1", "to": "b1", "type": "relates_to", "note": "adversarial: cross-scope endpoint, must never be admitted for scope_a" },
+    { "from": "a2", "to": "belief:ghost-9001", "type": "derived_from", "note": "adversarial: dangling endpoint, must classify as unresolved" },
+    { "from": "a1", "to": "s1", "type": "supersedes", "note": "adversarial: stale endpoint, must classify as stale" }
+  ],
+  "queries": [
+    {
+      "cues": "copper heron",
+      "gold": ["a1", "a2", "a3", "a4"],
+      "gold_lexical": ["a1", "a2"],
+      "gold_graph": ["a3", "a4"],
+      "note": "lexical anchors a1/a2; a3 is one hop via a2, a4 one hop via a1. a3/a4 content deliberately shares no cue token with the query."
+    },
+    {
+      "cues": "zebra giraffe",
+      "gold": [],
+      "gold_lexical": [],
+      "gold_graph": [],
+      "note": "negative: no lexical anchor means the graph cannot start; the fused lane must abstain, not invent."
+    }
+  ]
+}
