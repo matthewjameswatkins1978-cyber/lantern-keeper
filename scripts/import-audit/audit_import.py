@@ -551,6 +551,66 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
               "not asserted as production source created_at")
     checks.append(c)
 
+    # C19 receipt-pinned evidence files ---------------------------------------
+    c = Check("evidence-hashes")
+    problems = []
+    acct_checked = 0
+    for name, v in sorted(receipt.get("accounting", {}).items()):
+        rel = v.get("report")
+        if not rel:
+            continue  # minimal fixtures omit per-report pins
+        acct_checked += 1
+        fp = private_dir / rel
+        if not fp.exists() or sha256(fp.read_bytes()) != v.get("sha256"):
+            problems.append({"accounting_report": name})
+    recovery = receipt.get("history_exception", {}).get("existing_recovery_evidence_sha256", {})
+    for fname, expect in sorted(recovery.items()):
+        fp = private_dir / fname
+        if not fp.exists() or sha256(fp.read_bytes()) != expect:
+            problems.append({"recovery_evidence": fname})
+    if problems:
+        c.fail("receipt-pinned evidence file missing or hash mismatch", problems=problems)
+    else:
+        c.ok("all receipt-pinned evidence files match their pinned sha256",
+             accounting_reports=acct_checked, recovery_evidence=len(recovery))
+    checks.append(c)
+
+    # C20 duplicate archive copies (verified-bm vs recovery '(1)' copies) ------
+    c = Check("archive-copy-parity")
+    divergences = []
+    copies_checked = 0
+    for project in ("Lantern", "main"):
+        a = private_dir / "verified-bm-9p4qh74g" / f"{project}-with-history.zip"
+        b = private_dir / f"{project}-with-history (1).zip"
+        if not (a.exists() and b.exists()):
+            continue
+        copies_checked += 1
+        with zipfile.ZipFile(a) as za, zipfile.ZipFile(b) as zb:
+            if za.namelist() != zb.namelist():
+                divergences.append({"copy": project, "issue": "member lists differ"})
+                continue
+            content_diffs = [n for n in za.namelist()
+                             if n != "manifest.json" and za.read(n) != zb.read(n)]
+            ma = json.loads(za.read("manifest.json"))
+            mb = json.loads(zb.read("manifest.json"))
+            manifest_diff_keys = sorted(k for k in set(ma) | set(mb)
+                                        if ma.get(k) != mb.get(k))
+        if content_diffs:
+            divergences.append({"copy": project, "issue": "member content differs",
+                                "members": content_diffs[:20]})
+        elif manifest_diff_keys != ["exported_at"]:
+            divergences.append({"copy": project, "issue": "manifest differs beyond exported_at",
+                                "keys": manifest_diff_keys})
+    if divergences:
+        c.fail("duplicate archive copies diverge beyond re-export timestamp",
+               divergences=divergences)
+    elif copies_checked:
+        c.ok("recovery '(1)' copies are byte-identical to the verified archives except "
+             "manifest.exported_at (re-export timestamps); both pinned by the receipt",
+             copies_checked=copies_checked)
+    else:
+        c.ok("no duplicate archive copies present to compare", copies_checked=0)
+    checks.append(c)
     # C17 off-device backup evidence ----------------------------------------------
     c = Check("off-device-backup")
     evidence_files = sorted(p.name for p in private_dir.iterdir() if p.is_file())
