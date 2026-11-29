@@ -989,6 +989,61 @@ pub fn assemble_context(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recall previews
+// ---------------------------------------------------------------------------
+
+/// How much note/claim body travels in a discovery result by default.
+///
+/// Discovery is not hydration: a client that needs the full bytes follows the
+/// item's exact handle (`source_id` -> `lantern_get_source`). Keeping the
+/// default small is what stops one imported 40 KB note from consuming an
+/// entire context budget.
+pub const RECALL_PREVIEW_CHARS: usize = 480;
+
+/// A bounded preview plus the facts needed to decide whether to hydrate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallPreview {
+    /// Preview text, cut on a character boundary and with trailing whitespace
+    /// removed so it never ends mid-padding.
+    pub text: String,
+    /// True only when `text` is shorter than the stored content.
+    pub truncated: bool,
+    /// Character count of the full stored content, not of `text`.
+    pub total_chars: usize,
+}
+
+/// Build a bounded preview of recalled content.
+///
+/// Character-based, not byte-based: a multi-byte character is never split, so
+/// the preview is always valid UTF-8. `truncated` is explicit in both
+/// directions, so a caller can tell "this is the whole thing" from "this is a
+/// prefix" without guessing.
+pub fn recall_preview(content: &str) -> RecallPreview {
+    let total_chars = content.chars().count();
+    if total_chars <= RECALL_PREVIEW_CHARS {
+        return RecallPreview {
+            text: content.to_owned(),
+            truncated: false,
+            total_chars,
+        };
+    }
+    let cut = content
+        .char_indices()
+        .nth(RECALL_PREVIEW_CHARS)
+        .map(|(index, _)| index)
+        .unwrap_or(content.len());
+    let mut text = content[..cut].trim_end().to_owned();
+    if text.is_empty() {
+        text = content[..cut].to_owned();
+    }
+    RecallPreview {
+        text,
+        truncated: true,
+        total_chars,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,5 +1527,53 @@ mod tests {
         assert!(pack.no_match());
         assert!(!pack.truncated);
         assert_eq!(pack.estimated_tokens, 0);
+    }
+    #[test]
+    fn short_content_is_not_truncated() {
+        let preview = recall_preview("The copper heron is on shelf nine.");
+        assert_eq!(preview.text, "The copper heron is on shelf nine.");
+        assert!(!preview.truncated);
+        assert_eq!(preview.total_chars, 34);
+    }
+
+    #[test]
+    fn exactly_at_the_bound_is_not_truncated() {
+        let content = "x".repeat(RECALL_PREVIEW_CHARS);
+        let preview = recall_preview(&content);
+        assert!(!preview.truncated, "the bound itself is still complete");
+        assert_eq!(preview.total_chars, RECALL_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn one_char_over_the_bound_truncates_and_reports_the_total() {
+        let content = "y".repeat(RECALL_PREVIEW_CHARS + 1);
+        let preview = recall_preview(&content);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.chars().count(), RECALL_PREVIEW_CHARS);
+        assert_eq!(preview.total_chars, RECALL_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn multibyte_content_is_cut_on_a_character_boundary() {
+        // Two-byte characters up to the bound must not be split.
+        let content = format!("{}{}", "é".repeat(RECALL_PREVIEW_CHARS), "🏮 tail");
+        let preview = recall_preview(&content);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.chars().count(), RECALL_PREVIEW_CHARS);
+        assert!(std::str::from_utf8(preview.text.as_bytes()).is_ok());
+        assert_eq!(preview.total_chars, content.chars().count());
+    }
+
+    #[test]
+    fn trailing_whitespace_is_trimmed_but_whitespace_only_content_is_kept() {
+        let padded = format!("{}\n\n   ", "z".repeat(RECALL_PREVIEW_CHARS));
+        let preview = recall_preview(&padded);
+        assert!(preview.truncated);
+        assert!(preview.text.ends_with('z'), "trailing padding is trimmed");
+        // A prefix that is nothing but whitespace must not become empty.
+        let spaces = format!("{}end", " ".repeat(RECALL_PREVIEW_CHARS));
+        let spacing = recall_preview(&spaces);
+        assert!(spacing.truncated);
+        assert!(!spacing.text.is_empty());
     }
 }
