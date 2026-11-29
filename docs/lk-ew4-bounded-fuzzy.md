@@ -63,13 +63,13 @@ Both are additive. Nothing was renamed or removed from existing responses.
 committed synthetic `bench/deep-recall` pack:
 
 ```text
-cues                     gold          exact                 with fallback         rows  kind
-copper heron shelf nine  doc-heron     [doc-heron, distractor] [doc-heron, distractor]  2  exact
-chisels north drawer     doc-stonecutter [doc-stonecutter]    [doc-stonecutter]       1  exact
-coopper herrons          doc-heron     []                    [doc-heron]              1  fuzzy
-pochaede                 doc-pochade   []                    [doc-pochade]            1  fuzzy
-crimson boulder          -             []                    []                       0  fuzzy
-zebra giraffe            -             []                    []                       0  fuzzy
+cues                       gold            exact                            with fallback                    fallbackRows  kind
+copper heron shelf nine    doc-heron       ["doc-heron", "doc-distractor"]  ["doc-heron", "doc-distractor"]             2  exact
+chisels north drawer       doc-stonecutter ["doc-stonecutter"]             ["doc-stonecutter"]                         1  exact
+coopper herrons            doc-heron       []                               ["doc-heron"]                               1  fuzzy
+pochaede                   doc-pochade     []                               ["doc-pochade"]                             1  fuzzy
+crimson boulder            -               []                               []                                          0  fuzzy-attempt
+zebra giraffe              -               []                               []                                          0  fuzzy-attempt
 
 summary: cases=6 recovered=2 silent_when_exact=2 false_positives=0
          exact_rows=3 with_fallback_rows=5
