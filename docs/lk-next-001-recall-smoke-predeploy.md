@@ -20,6 +20,7 @@ change.
 cargo test -p lantern-mcp-core -p lighting-store-d1        # 25 mcp-core + recall_lanes 4/4 + recall_matrix (7 cases)
 cargo test -p lighting-core --lib                          # lexical incl. inflections_match_but_short_prefixes_do_not
 cargo clippy -p lighting-core -p lighting-store-d1 -p lantern-mcp-core -p lighting-service --all-targets -- -D warnings
+cargo fmt --all -- --check                                   # exits 0 since recall pin bd6ff870 (gate repair)
 ```
 Pass: all green; matrix prints the 7-case baseline-vs-candidate table
 (inflected-cue and fetch-gate-limit included).
