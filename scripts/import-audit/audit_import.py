@@ -356,7 +356,7 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
 
     # C11 preservation of pre-import rows (native/newer notes protected) -----
     c = Check("pre-import-preservation")
-    lost, changed = [], []
+    lost, changed, changed_ts = [], [], []
     post_sources = {r[0]: r for r in post.execute("select id, content, created_at from source").fetchall()}
     for sid, (oid, content, ct) in pre_source.items():
         row = post_sources.get(sid)
@@ -364,10 +364,14 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
             lost.append(sid)
         elif row[1] != content:
             changed.append(sid)
-    if lost or changed:
-        c.fail("pre-import production rows were lost or altered", lost=lost, changed=changed)
+        elif row[2] != ct:
+            changed_ts.append(sid)
+    if lost or changed or changed_ts:
+        c.fail("pre-import production rows were lost or altered",
+               lost=lost, changed=changed, changed_created_at=changed_ts)
     else:
-        c.ok("all pre-import production sources preserved with identical bytes", count=len(pre_source))
+        c.ok("all pre-import production sources preserved with identical bytes and timestamps",
+             count=len(pre_source))
     checks.append(c)
 
     # C12 delete markers not resurrected --------------------------------------
@@ -538,17 +542,39 @@ def run(private_dir: pathlib.Path, scratch: pathlib.Path) -> dict:
     checks.append(c)
     # C16 timestamps -------------------------------------------------------------
     c = Check("source-timestamps")
+    bm_dates = {}
+    for project, scope in SCOPE_OF_PROJECT.items():
+        with zipfile.ZipFile(private_dir / "verified-bm-9p4qh74g"
+                             / f"{project}-with-history.zip") as z:
+            for v in json.loads(z.read("versions.json")):
+                ap = v.get("archive_path")
+                if ap:
+                    bm_dates[(scope, ap)] = v["last_modified"]
+    ts_mismatch = []
+    ts_checked = 0
+    for sc_name, pack in identity.items():
+        for e in pack["added"]:
+            lm = bm_dates.get((sc_name, f"current/{e['path']}"))
+            ts_checked += 1
+            if lm is None or e["created_at"] != lm:
+                ts_mismatch.append({"scope": sc_name, "path": e["path"],
+                                    "production_created_at": e["created_at"],
+                                    "archive_last_modified": lm})
     added_times = sorted({e["created_at"] for sc_ in identity.values() for e in sc_["added"]})
     reused_times = sorted(
         pre_source[e["source_id"]][2] for sc_ in identity.values() for e in sc_["reused"]
         if e["source_id"] in pre_source)
-    c.ok("added notes carry import-time creation stamps; reused keep pre-import stamps",
-         added_created_at_min=added_times[0] if added_times else None,
-         added_created_at_max=added_times[-1] if added_times else None,
-         reused_created_at_min=reused_times[0] if reused_times else None,
-         reused_created_at_max=reused_times[-1] if reused_times else None,
-         note="original Basic Memory last-modified times are retained in the archives, "
-              "not asserted as production source created_at")
+    if ts_mismatch:
+        c.fail("added notes do not carry the archive last_modified timestamp verbatim",
+               mismatches=ts_mismatch[:50], checked=ts_checked)
+    else:
+        c.ok("every added note carries its original Basic Memory last_modified timestamp "
+             "verbatim; reused notes keep their preserved pre-import stamps",
+             checked=ts_checked,
+             added_created_at_min=added_times[0] if added_times else None,
+             added_created_at_max=added_times[-1] if added_times else None,
+             reused_created_at_min=reused_times[0] if reused_times else None,
+             reused_created_at_max=reused_times[-1] if reused_times else None)
     checks.append(c)
 
     # C19 receipt-pinned evidence files ---------------------------------------

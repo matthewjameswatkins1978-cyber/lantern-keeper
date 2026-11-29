@@ -117,13 +117,18 @@ def build_fixture(root: pathlib.Path, mode: str = "clean") -> pathlib.Path:
         "moved-note.md": b"# moved current note",
     }
     versions = [
-        {"path": "old-note.md", "version_id": "v1", "is_latest": True, "is_delete_marker": False},
-        {"path": "new-note.md", "version_id": "v2", "is_latest": True, "is_delete_marker": False},
-        {"path": "moved-note.md", "version_id": "v3", "is_latest": True, "is_delete_marker": False},
+        {"path": "old-note.md", "version_id": "v1", "is_latest": True, "is_delete_marker": False,
+         "archive_path": "current/old-note.md", "last_modified": "2026-11-26T21:54:00Z"},
+        {"path": "new-note.md", "version_id": "v2", "is_latest": True, "is_delete_marker": False,
+         "archive_path": "current/new-note.md", "last_modified": "2026-11-29T08:56:00Z"},
+        {"path": "moved-note.md", "version_id": "v3", "is_latest": True, "is_delete_marker": False,
+         "archive_path": "current/moved-note.md", "last_modified": "2026-11-29T08:56:00Z"},
         # currently-deleted path that must be absent from production:
-        {"path": "gone.md", "version_id": "v4", "is_latest": True, "is_delete_marker": True},
+        {"path": "gone.md", "version_id": "v4", "is_latest": True, "is_delete_marker": True,
+         "archive_path": None, "last_modified": "2026-11-20T10:00:00Z"},
         # historical delete marker later resurrected (non-latest): NOT a failure.
-        {"path": "moved-note.md", "version_id": "v0", "is_latest": False, "is_delete_marker": True},
+        {"path": "moved-note.md", "version_id": "v0", "is_latest": False, "is_delete_marker": True,
+         "archive_path": None, "last_modified": "2026-11-19T10:00:00Z"},
     ]
     if mode == "resurrection":
         # production still holds the currently-deleted path as an active note
