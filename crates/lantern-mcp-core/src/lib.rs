@@ -1146,7 +1146,10 @@ pub fn fuzzy_token_match(left: &str, right: &str) -> bool {
     if shorter.chars().count() < FUZZY_MIN_TOKEN_LEN {
         return false;
     }
-    let budget = if longer.chars().count() >= FUZZY_WIDENED_TOKEN_LEN {
+    // Two edits are only plausible when BOTH sides are long. Gating on the
+    // longer side alone let a six-character token consume a two-edit budget
+    // against a long partner, which is wider than the recorded ladder.
+    let budget = if shorter.chars().count() >= FUZZY_WIDENED_TOKEN_LEN {
         2
     } else {
         1

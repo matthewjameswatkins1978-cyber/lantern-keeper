@@ -30,7 +30,7 @@ one, so the ordering is still exact-first.
 | --- | --- |
 | < 5 | none — different words, not typos |
 | >= 5 | 1 |
-| >= 8 (both sides) | 2 |
+| >= 8 on BOTH sides | 2 — the shorter side alone decides |
 
 Distance is optimal string alignment, so an adjacent transposition
 (`herno` → `heron`, `pochaed` → `pochade`) costs one edit rather than two.
@@ -72,7 +72,7 @@ crimson boulder          -             []                    []                 
 zebra giraffe            -             []                    []                       0  fuzzy
 
 summary: cases=6 recovered=2 silent_when_exact=2 false_positives=0
-         exact_rows=3 fallback_rows=5
+         exact_rows=3 with_fallback_rows=5
 ```
 
 Reading it honestly:
@@ -82,6 +82,13 @@ Reading it honestly:
 - **2 cues never engaged the fallback** because exact matching already answered.
   That is the structural preference, observed rather than asserted.
 - **0 false positives** on the negative cues.
+- `with_fallback_rows` counts items returned by the with-fallback path, exact and
+  fuzzy together — not rows the fallback added. The fuzzy contribution is the two
+  recovered cues.
+- The bench `kind` column reads `fuzzy-attempt` for a cue where the fallback ran
+  and answered nothing (`crimson boulder`, `zebra giraffe`), while the production
+  `fuzzy_fallback` field means the fallback *answered*. Same vocabulary, two
+  scopes: the bench reports attempts, the service reports outcomes.
 - Cost is **one returned item** per recovered cue in this fixture, on a pool of
   seven documents. That is a small-corpus number; the probe is bounded by the
   same 128-row clamp, and a production-size cost measurement is still owed.

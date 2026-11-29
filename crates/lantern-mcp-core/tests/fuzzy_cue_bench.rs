@@ -88,11 +88,11 @@ fn fuzzy_fallback_measures_recovered_cues_cost_and_false_positives() {
     let mut silent_when_exact = 0usize;
     let mut false_positives = 0usize;
     let mut exact_rows = 0usize;
-    let mut probe_rows = 0usize;
+    let mut with_fallback_rows = 0usize;
 
     println!(
         "{:<26} {:<10} {:<16} {:<16} {:>8} {:>7}",
-        "cues", "gold", "exact", "with fallback", "probeRows", "kind"
+        "cues", "gold", "exact", "with fallback", "fallbackRows", "kind"
     );
 
     for case in CASES {
@@ -111,9 +111,9 @@ fn fuzzy_fallback_measures_recovered_cues_cost_and_false_positives() {
             .collect();
 
         exact_rows += exact_ids.len();
-        // Rows the fallback actually returned, which is the cost a caller pays.
+        // Items returned by the with-fallback path, exact and fuzzy together.
         let probe_matches = with_fallback.items.len();
-        probe_rows += probe_matches;
+        with_fallback_rows += probe_matches;
 
         let gold_hit = |ids: &[&str]| !case.gold.is_empty() && ids.contains(&case.gold);
         if case.exact_expected {
@@ -166,13 +166,17 @@ fn fuzzy_fallback_measures_recovered_cues_cost_and_false_positives() {
             format!("{exact_ids:?}"),
             format!("{fallback_ids:?}"),
             probe_matches,
-            if fuzzy_used { "fuzzy" } else { "exact" }
+            match (fuzzy_used, fallback_ids.is_empty()) {
+                (false, _) => "exact",
+                (true, true) => "fuzzy-attempt",
+                (true, false) => "fuzzy",
+            }
         );
     }
 
     println!(
         "\nsummary: cases={} recovered={recovered} silent_when_exact={silent_when_exact} \
-         false_positives={false_positives} exact_rows={exact_rows} probe_rows={probe_rows}",
+         false_positives={false_positives} exact_rows={exact_rows} with_fallback_rows={with_fallback_rows}",
         CASES.len()
     );
     assert_eq!(false_positives, 0, "the fallback must not invent hits");
@@ -192,6 +196,8 @@ fn fuzzy_rules_are_conservative_by_construction() {
     assert!(!fuzzy_token_match("cat", "cats"));
     // Two edits are only allowed on long tokens.
     assert!(fuzzy_token_match("migratons", "migrations"));
+    // A two-edit budget needs BOTH sides long: the shorter side alone decides.
+    assert!(!fuzzy_token_match("migrat", "migrations"));
     assert!(!fuzzy_token_match("heron", "stonecutter"));
     // Prefix probe is bounded and only for long tokens.
     let probe = fuzzy_probe_patterns("cooper heron shelf nine");

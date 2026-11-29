@@ -58,7 +58,7 @@ is for *hydration*, and both report their own truncation honestly.
 - an out-of-range window returns nothing rather than falling back to unfiltered.
 
 `crates/lantern-mcp-core` — 5 new unit tests: canonical-timestamp shape and range
-rejection (including `23rd`, a 19-character form, month 13, day 32, hour 24), window
+rejection (including `23rd`, a 20-character form, month 13, day 32, hour 24), window
 parsing/refusal, byte-cap resume (`first.text + second.text == content`), UTF-8
 boundary snapping (`é`/`🏮` never split; a 1-byte cap yields an empty span with
 `span_end = 0`), and `get_source` argument rules.
