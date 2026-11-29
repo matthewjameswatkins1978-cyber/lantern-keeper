@@ -196,7 +196,7 @@ pub fn tool_catalog() -> Value {
             },
             {
                 "name": "lantern_search",
-                "description": "Scoped bounded search over beliefs. Read-only.",
+                "description": "Scoped bounded search over beliefs and ordinary notes, typed by kind. Read-only.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -209,7 +209,7 @@ pub fn tool_catalog() -> Value {
             },
             {
                 "name": "lantern_context",
-                "description": "Bounded scoped context pack. Read-only, zero writes.",
+                "description": "Bounded scoped context pack over beliefs and ordinary notes, typed by kind. Read-only, zero writes.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -814,21 +814,173 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Simple token-overlap relevance score for the hosted context tool. This is
-/// NOT native compile_select parity; it is a bounded, honest subset.
+/// Token-overlap relevance score for the hosted recall lanes.
+///
+/// Tokenisation is the shared canonical one (`lighting_core::lexical`), so a
+/// hosted lexical match means the same thing as a native one: whole tokens,
+/// lowercase, stopwords dropped. The hosted subset still lacks native
+/// scope/state weighting and lineage hydration, so callers are told the
+/// ranking is a bounded subset rather than native parity.
 pub fn context_score(payload: &str, query: &str) -> u32 {
-    let haystack = payload.to_ascii_lowercase();
-    query
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .map(|token| {
-            if token.len() >= 2 && haystack.contains(token) {
-                1
-            } else {
-                0
-            }
+    let haystack = lighting_core::lexical::context_tokens(payload);
+    lighting_core::lexical::context_tokens(query)
+        .iter()
+        .filter(|token| haystack.iter().any(|candidate| candidate == *token))
+        .count() as u32
+}
+
+// ---------------------------------------------------------------------------
+// Recall lanes
+// ---------------------------------------------------------------------------
+
+/// Which store a recall candidate came from. The hosted surface never
+/// conflates an ordinary note with an evidence-backed belief: an imported
+/// Markdown note is not a claim, and a belief is not a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallKind {
+    Belief,
+    Note,
+}
+
+impl RecallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Belief => "belief",
+            Self::Note => "note",
+        }
+    }
+}
+
+/// One retrieval candidate before ranking.
+///
+/// `revision` is the candidate's canonical timestamp token (`updated_at` for
+/// a belief, `created_at` for an ordinary note). It is used only for
+/// deterministic tie-breaking, never as a freshness claim. `source_id` is the
+/// exact-evidence handle an ordinary note carries and a belief does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallCandidate {
+    pub kind: RecallKind,
+    pub id: String,
+    pub content: String,
+    pub revision: String,
+    pub source_id: Option<String>,
+}
+
+impl RecallCandidate {
+    pub fn belief(id: String, content: String, updated_at: String) -> Self {
+        Self {
+            kind: RecallKind::Belief,
+            id,
+            content,
+            revision: updated_at,
+            source_id: None,
+        }
+    }
+
+    pub fn note(id: String, content: String, created_at: String, source_id: String) -> Self {
+        Self {
+            kind: RecallKind::Note,
+            id,
+            content,
+            revision: created_at,
+            source_id: Some(source_id),
+        }
+    }
+}
+
+/// A candidate plus the score that justified its selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoredRecall {
+    pub score: u32,
+    pub candidate: RecallCandidate,
+}
+
+/// Deterministic ranking shared by both recall lanes: score descending, then
+/// newest canonical timestamp, then kind, then id. The kind/id tail makes the
+/// order total, so repeated calls over the same candidates cannot reorder.
+/// Zero-score candidates are dropped: a recalled item must have matched at
+/// least one query token, and honest abstention beats filler context.
+pub fn rank_recall(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let mut scored: Vec<ScoredRecall> = candidates
+        .into_iter()
+        .map(|candidate| ScoredRecall {
+            score: context_score(&candidate.content, query),
+            candidate,
         })
-        .sum()
+        .filter(|scored| scored.score > 0)
+        .collect();
+    scored.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
+            .then_with(|| {
+                left.candidate
+                    .kind
+                    .as_str()
+                    .cmp(right.candidate.kind.as_str())
+            })
+            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+    });
+    scored
+}
+
+/// Result of assembling a bounded context pack from ranked candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallPack {
+    pub items: Vec<ScoredRecall>,
+    pub estimated_tokens: usize,
+    /// True only when a selected-budget (items or tokens) cut the pack. A
+    /// query with no matching candidates is `no_match`, never `truncated`.
+    pub truncated: bool,
+    /// How many candidates matched the query before budgeting.
+    pub candidate_count: usize,
+}
+
+impl RecallPack {
+    /// Explicit no-match: nothing matched inside the authorised scope. This is
+    /// distinct from truncation and from a retrieval error.
+    pub fn no_match(&self) -> bool {
+        self.items.is_empty() && self.candidate_count == 0
+    }
+}
+
+/// Assemble a bounded context pack. Selection stops at the first candidate
+/// that would exceed either budget, exactly like the existing hosted budget
+/// rule, so item order matches what the caller sees.
+pub fn assemble_context(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> RecallPack {
+    let ranked = rank_recall(candidates, query);
+    let candidate_count = ranked.len();
+    let mut items = Vec::new();
+    let mut estimated_tokens = 0usize;
+    let mut truncated = false;
+    for scored in ranked {
+        if items.len() >= item_budget {
+            truncated = true;
+            break;
+        }
+        let item_tokens = scored.candidate.content.len() / 4 + 24;
+        if estimated_tokens + item_tokens > token_budget {
+            truncated = true;
+            break;
+        }
+        estimated_tokens += item_tokens;
+        items.push(scored);
+    }
+    RecallPack {
+        items,
+        estimated_tokens,
+        truncated,
+        candidate_count,
+    }
 }
 
 #[cfg(test)]
@@ -1153,5 +1305,150 @@ mod tests {
             parse_correct(&missing),
             Err(CoreError::Invalid(_))
         ));
+    }
+
+    // ------------------------------------------------------------------
+    // Recall lanes (LK-IMPORT-RECALL-001). Fixture text is synthetic: no
+    // production note content, ids or scope values appear in tests.
+    // ------------------------------------------------------------------
+
+    const HERON_NOTE: &str = "The copper heron is on shelf nine.";
+    const HERON_SOURCE: &str = "01b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    fn heron_note() -> RecallCandidate {
+        RecallCandidate::note(
+            "note-heron".to_owned(),
+            HERON_NOTE.to_owned(),
+            "2026-11-27T11:04:19.969000000Z".to_owned(),
+            HERON_SOURCE.to_owned(),
+        )
+    }
+
+    fn belief_candidate(id: &str, content: &str, updated_at: &str) -> RecallCandidate {
+        RecallCandidate::belief(id.to_owned(), content.to_owned(), updated_at.to_owned())
+    }
+
+    #[test]
+    fn belief_only_context_misses_a_listable_note() {
+        // Baseline defect: with only the belief lane, a real, listable
+        // ordinary note produced zero context.
+        let beliefs = vec![belief_candidate(
+            "belief-unrelated",
+            "matthew.workshop = lantern",
+            "2026-11-29T09:00:00.000000000Z",
+        )];
+        let baseline = assemble_context(beliefs, "copper heron shelf", 32, 8_000);
+        assert!(baseline.items.is_empty());
+        assert!(baseline.no_match(), "zero context is an explicit no-match");
+        assert!(!baseline.truncated);
+
+        let with_note = assemble_context(vec![heron_note()], "copper heron shelf", 32, 8_000);
+        assert_eq!(with_note.items.len(), 1);
+        let hit = &with_note.items[0];
+        assert_eq!(hit.candidate.kind, RecallKind::Note);
+        assert_eq!(hit.candidate.id, "note-heron");
+        assert_eq!(hit.candidate.source_id.as_deref(), Some(HERON_SOURCE));
+        assert_eq!(hit.score, 3, "copper, heron and shelf all overlap");
+        assert!(!with_note.no_match());
+    }
+
+    #[test]
+    fn recall_ranks_overlap_then_recency_then_id() {
+        let same_score_newer = RecallCandidate::note(
+            "note-b".to_owned(),
+            "copper heron shelf".to_owned(),
+            "2026-11-28T00:00:00.000000000Z".to_owned(),
+            "src-b".to_owned(),
+        );
+        let same_score_older = RecallCandidate::note(
+            "note-a".to_owned(),
+            "copper heron shelf".to_owned(),
+            "2026-11-27T00:00:00.000000000Z".to_owned(),
+            "src-a".to_owned(),
+        );
+        let weak = belief_candidate("belief-c", "heron alone", "2026-11-29T00:00:00.000000000Z");
+        let ranked = rank_recall(
+            vec![weak, same_score_older, same_score_newer],
+            "copper heron shelf",
+        );
+        let order: Vec<&str> = ranked.iter().map(|s| s.candidate.id.as_str()).collect();
+        assert_eq!(order, vec!["note-b", "note-a", "belief-c"]);
+        assert_eq!(ranked[0].score, 3, "all three tokens overlap");
+        assert_eq!(ranked[2].score, 1, "one overlapping token");
+    }
+
+    #[test]
+    fn recall_is_deterministic_for_identical_scores_and_timestamps() {
+        let same_at = "2026-11-27T00:00:00.000000000Z";
+        let left = RecallCandidate::note(
+            "note-z".to_owned(),
+            "heron".to_owned(),
+            same_at.to_owned(),
+            "src-z".to_owned(),
+        );
+        let right = RecallCandidate::note(
+            "note-a".to_owned(),
+            "heron".to_owned(),
+            same_at.to_owned(),
+            "src-a".to_owned(),
+        );
+        let first = rank_recall(vec![left.clone(), right.clone()], "heron");
+        let second = rank_recall(vec![right, left], "heron");
+        assert_eq!(
+            first, second,
+            "candidate order must not depend on input order"
+        );
+        assert_eq!(first[0].candidate.id, "note-a");
+    }
+
+    #[test]
+    fn context_item_budget_marks_truncation_and_keeps_kinds_typed() {
+        let pack = assemble_context(
+            vec![
+                heron_note(),
+                belief_candidate(
+                    "belief-heron",
+                    "matthew.heron_preference = copper",
+                    "2026-11-29T09:00:00.000000000Z",
+                ),
+            ],
+            "copper heron shelf",
+            1,
+            8_000,
+        );
+        assert_eq!(pack.items.len(), 1, "item budget is a hard cap");
+        assert!(pack.truncated, "a budget cut must be reported, not hidden");
+        assert_eq!(pack.candidate_count, 2);
+        assert!(!pack.no_match(), "candidates existed and one was selected");
+    }
+
+    #[test]
+    fn context_token_budget_is_honest_about_what_it_dropped() {
+        let long_note = RecallCandidate::note(
+            "note-long".to_owned(),
+            format!("heron {}", "x".repeat(2_000)),
+            "2026-11-27T00:00:00.000000000Z".to_owned(),
+            "src-long".to_owned(),
+        );
+        let pack = assemble_context(vec![long_note], "heron", 32, 128);
+        assert!(
+            pack.items.is_empty(),
+            "an over-budget item must not be included"
+        );
+        assert!(pack.truncated);
+        assert_eq!(pack.candidate_count, 1);
+        assert!(
+            !pack.no_match(),
+            "the note matched; it did not fit the budget"
+        );
+    }
+
+    #[test]
+    fn context_query_without_matches_is_no_match_not_truncation() {
+        let pack = assemble_context(vec![heron_note()], "zebra giraffe", 32, 8_000);
+        assert!(pack.items.is_empty());
+        assert!(pack.no_match());
+        assert!(!pack.truncated);
+        assert_eq!(pack.estimated_tokens, 0);
     }
 }

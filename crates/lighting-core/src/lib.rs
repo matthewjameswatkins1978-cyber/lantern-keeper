@@ -16,6 +16,7 @@ pub mod bridge_intent;
 pub mod dreamer;
 pub mod epistemic;
 pub mod ledger;
+pub mod lexical;
 pub mod memory;
 pub mod memory_path;
 pub mod receipt;

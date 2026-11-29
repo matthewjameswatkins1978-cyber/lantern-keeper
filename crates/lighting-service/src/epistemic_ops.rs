@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::Utc;
+use lighting_core::lexical::context_tokens;
 use lighting_core::{
     Belief, BeliefId, BeliefLineage, BeliefRevision, BeliefRevisionId, BeliefState, Claim, ClaimId,
     ContextPack, ContextPackId, ContextSection, ContextTrace, CorrectionIdempotencyRecord,
@@ -2164,57 +2165,6 @@ fn score_sections(query_tokens: &[String], sources: &[Source]) -> Vec<ContextSec
     });
     hits.truncate(MAX_SECTION_HITS);
     hits
-}
-
-fn context_tokens(query: &str) -> Vec<String> {
-    query
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| token.len() >= 2)
-        .map(str::to_ascii_lowercase)
-        .filter(|token| !is_lexical_stopword(token))
-        .collect()
-}
-
-fn is_lexical_stopword(token: &str) -> bool {
-    matches!(
-        token,
-        "a" | "an"
-            | "and"
-            | "are"
-            | "as"
-            | "at"
-            | "be"
-            | "but"
-            | "by"
-            | "do"
-            | "does"
-            | "for"
-            | "from"
-            | "how"
-            | "i"
-            | "if"
-            | "in"
-            | "is"
-            | "it"
-            | "me"
-            | "my"
-            | "of"
-            | "on"
-            | "or"
-            | "that"
-            | "the"
-            | "this"
-            | "to"
-            | "was"
-            | "what"
-            | "when"
-            | "where"
-            | "which"
-            | "who"
-            | "why"
-            | "with"
-            | "you"
-    )
 }
 
 fn history_requested(query_tokens: &[String]) -> bool {

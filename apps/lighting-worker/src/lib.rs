@@ -16,12 +16,12 @@
 //! * tokens and memory content are never logged.
 
 use lantern_mcp_core::{
-    ClientMsg, CoreError, Principal, Tool, advance_token, authenticate,
-    canonical_from_millis, classify_d1_error, context_score, deterministic_id, escape_like,
-    from_batch_refusal, load_credentials, merge_belief_payload, parse_client_msg, parse_context,
-    parse_correct, parse_get_source, parse_list_notes, parse_remember, parse_search,
-    parse_why, payload_hash, remember_payload_hash, rpc_error, rpc_result, tool_catalog,
-    sha256_hex, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+    ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
+    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, authenticate,
+    canonical_from_millis, classify_d1_error, deterministic_id, escape_like, from_batch_refusal,
+    load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
+    parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
+    rank_recall, remember_payload_hash, rpc_error, rpc_result, sha256_hex, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -201,75 +201,70 @@ async fn call_tool(
             let args = parse_search(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
-            let pattern = format!("%{}%", escape_like(&args.query));
-            let statement = store::search_beliefs(&scope_hash, &[pattern], args.limit);
-            let rows = d1_rows(env, &statement).await?;
-            let results: Vec<Value> = rows
-                .iter()
-                .map(|row| {
-                    json!({
-                        "belief_id": row.get("id"),
-                        "current_revision": row.get("updated_at"),
-                        "payload": row.get("payload")
-                    })
-                })
+            let patterns = query_patterns(&args.query);
+            // Same exact scope, same bounded pattern set, two lanes: typed
+            // beliefs and ordinary notes. Ordinary notes live in memory_item,
+            // so a belief-only read silently hid every imported note from
+            // search even though lantern_list_notes could see it.
+            let belief_rows = d1_rows(
+                env,
+                &store::search_beliefs(&scope_hash, &patterns, store::MAX_CANDIDATES),
+            )
+            .await?;
+            let note_rows = d1_rows(
+                env,
+                &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
+            )
+            .await?;
+            let ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
+            let candidate_count = ranked.len();
+            let results: Vec<Value> = ranked
+                .into_iter()
+                .take(args.limit)
+                .map(|scored| recall_item_json(&scored))
                 .collect();
-            Ok(json!({ "results": results, "count": results.len(), "scope_hash": scope_hash }))
+            Ok(json!({
+                "results": results,
+                "count": results.len(),
+                "candidate_count": candidate_count,
+                "truncated": candidate_count > results.len(),
+                "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
+                "lanes": ["typed-belief", "ordinary-note"],
+                "scope_hash": scope_hash
+            }))
         }
         Tool::Context => {
             let args = parse_context(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
-            let patterns: Vec<String> = args
-                .query
-                .split_whitespace()
-                .filter(|token| token.len() <= 64)
-                .take(8)
-                .map(|token| format!("%{}%", escape_like(token)))
-                .collect();
-            let statement = store::search_beliefs(&scope_hash, &patterns, 128);
-            let rows = d1_rows(env, &statement).await?;
-            let mut scored: Vec<(u32, Value)> = rows
-                .iter()
-                .map(|row| {
-                    let payload = row
-                        .get("payload")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    (context_score(payload, &args.query), row.clone())
-                })
-                .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
-            let mut items = Vec::new();
-            let mut estimated_tokens = 0usize;
-            let mut truncated = false;
-            for (score, row) in scored {
-                let payload_len = row
-                    .get("payload")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .unwrap_or(0);
-                let item_tokens = payload_len / 4 + 24;
-                if items.len() >= args.item_budget
-                    || estimated_tokens + item_tokens > args.token_budget
-                {
-                    truncated = true;
-                    break;
-                }
-                estimated_tokens += item_tokens;
-                items.push(json!({
-                    "belief_id": row.get("id"),
-                    "current_revision": row.get("updated_at"),
-                    "payload": row.get("payload"),
-                    "score": score
-                }));
-            }
+            let patterns = query_patterns(&args.query);
+            // Both lanes are already filtered by the same LIKE patterns and
+            // scoped by the exact scope hash. Imported Markdown notes are
+            // ordinary notes, not claims: the belief lane alone returned zero
+            // context for a known note that lantern_list_notes could list.
+            let belief_rows = d1_rows(
+                env,
+                &store::search_beliefs(&scope_hash, &patterns, store::MAX_CANDIDATES),
+            )
+            .await?;
+            let note_rows = d1_rows(
+                env,
+                &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
+            )
+            .await?;
+            let candidates = recall_candidates(&belief_rows, &note_rows);
+            let pack =
+                assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
+            let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
             Ok(json!({
                 "items": items,
                 "count": items.len(),
-                "estimated_tokens": estimated_tokens,
-                "truncated": truncated,
-                "ranking": "bounded token-overlap subset (not native compile_select parity)",
+                "estimated_tokens": pack.estimated_tokens,
+                "truncated": pack.truncated,
+                "candidate_count": pack.candidate_count,
+                "no_match": pack.no_match(),
+                "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
+                "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
             }))
         }
@@ -362,6 +357,77 @@ async fn call_tool(
                 "scope_hash": scope_hash
             }))
         }
+    }
+}
+
+/// The same bounded LIKE pattern set for both recall lanes, taken from the
+/// shared canonical tokeniser so stopwords never widen the candidate read.
+/// Patterns stay bound parameters downstream; an empty token set returns no
+/// rows rather than an unscoped scan.
+fn query_patterns(query: &str) -> Vec<String> {
+    lighting_core::lexical::context_tokens(query)
+        .into_iter()
+        .take(8)
+        .map(|token| format!("%{}%", escape_like(&token)))
+        .collect()
+}
+
+fn text_field(row: &Value, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One typed candidate list assembled from a belief lane and a note lane.
+fn recall_candidates(belief_rows: &[Value], note_rows: &[Value]) -> Vec<RecallCandidate> {
+    let mut candidates = Vec::with_capacity(belief_rows.len() + note_rows.len());
+    for row in belief_rows {
+        candidates.push(RecallCandidate::belief(
+            text_field(row, "id"),
+            text_field(row, "payload"),
+            text_field(row, "updated_at"),
+        ));
+    }
+    for row in note_rows {
+        candidates.push(RecallCandidate::note(
+            text_field(row, "id"),
+            text_field(row, "content"),
+            text_field(row, "created_at"),
+            text_field(row, "source_id"),
+        ));
+    }
+    candidates
+}
+
+/// One ranked item as JSON. A belief exposes the correction target
+/// (`belief_id` + `current_revision`); an ordinary note exposes its exact
+/// `source_id` handle. `kind` keeps the two epistemically distinct, and
+/// nothing here promotes a note to a claim or a belief.
+fn recall_item_json(scored: &ScoredRecall) -> Value {
+    let candidate = &scored.candidate;
+    let reasons = json!([format!("lexical-match:{}", scored.score)]);
+    match candidate.kind {
+        RecallKind::Belief => json!({
+            "kind": "belief",
+            "belief_id": candidate.id,
+            "note_id": Value::Null,
+            "source_id": Value::Null,
+            "current_revision": candidate.revision,
+            "payload": candidate.content,
+            "score": scored.score,
+            "reasons": reasons
+        }),
+        RecallKind::Note => json!({
+            "kind": "note",
+            "belief_id": Value::Null,
+            "note_id": candidate.id,
+            "source_id": candidate.source_id,
+            "current_revision": candidate.revision,
+            "payload": candidate.content,
+            "score": scored.score,
+            "reasons": reasons
+        }),
     }
 }
 
