@@ -312,3 +312,225 @@ fn score_semantics_are_unchanged() {
         2
     );
 }
+
+// ---------------------------------------------------------------------------
+// Comparator corrections from independent review (30 November 2026)
+//
+// The first version put "contains the query as a substring" ahead of overlap
+// score. Review disproved that with `red otter`: "A bored otter." contains the
+// literal substring across a word boundary and scores 1, while "The otter is
+// red." scores 2 without any phrase. Score is now the unconditional primary
+// key, and phrase matching requires token boundaries on both edges.
+// ---------------------------------------------------------------------------
+
+fn scored_pairs(candidates: Vec<RecallCandidate>, query: &str) -> Vec<(String, u32)> {
+    rank_recall(candidates, query)
+        .into_iter()
+        .map(|scored| (scored.candidate.id, scored.score))
+        .collect()
+}
+
+#[test]
+fn review_oracle_score_beats_a_straddling_substring() {
+    let candidates = vec![
+        note(
+            "note-bored",
+            "A bored otter.".to_owned(),
+            "2026-11-29T00:00:00Z",
+        ),
+        note(
+            "note-red",
+            "The otter is red.".to_owned(),
+            "2026-11-20T00:00:00Z",
+        ),
+    ];
+    let order = scored_pairs(candidates, "red otter");
+    println!("oracle → {order:?}");
+    assert_eq!(
+        order.first().map(|(id, _)| id.as_str()),
+        Some("note-red"),
+        "higher overlap must win even though the other candidate contains the \
+         queried characters across a word boundary"
+    );
+    assert_eq!(
+        order,
+        vec![("note-red".to_owned(), 2), ("note-bored".to_owned(), 1)]
+    );
+}
+
+#[test]
+fn phrase_matches_require_token_boundaries_on_both_edges() {
+    // Right edge: "otter" inside "otters" is not the phrase "amber otter".
+    let suffix = vec![
+        note(
+            "note-plural",
+            "amber otters".to_owned(),
+            "2026-11-29T00:00:00Z",
+        ),
+        note(
+            "note-plain",
+            "the amber otter".to_owned(),
+            "2026-11-01T00:00:00Z",
+        ),
+    ];
+    // Equal scores, so the phrase/boundary rule decides; the plain candidate
+    // states the cue and the plural one only contains its characters.
+    assert_eq!(
+        scored_pairs(suffix, "amber otter")
+            .first()
+            .map(|(id, _)| id.as_str()),
+        Some("note-plain")
+    );
+
+    // Left edge: "red" inside "bored" is not the phrase "red otter".
+    let prefix = vec![
+        note(
+            "note-bored",
+            "A bored otter.".to_owned(),
+            "2026-11-29T00:00:00Z",
+        ),
+        note(
+            "note-words",
+            "red otter notes".to_owned(),
+            "2026-11-01T00:00:00Z",
+        ),
+    ];
+    assert_eq!(
+        scored_pairs(prefix, "red otter")
+            .first()
+            .map(|(id, _)| id.as_str()),
+        Some("note-words")
+    );
+}
+
+#[test]
+fn non_phrase_ties_fall_through_to_the_declared_tail() {
+    let candidates = vec![
+        note(
+            "note-older",
+            "otter and amber and shelf".to_owned(),
+            "2026-11-01T00:00:00Z",
+        ),
+        note(
+            "note-newer",
+            "amber and otter and shelf".to_owned(),
+            "2026-11-10T00:00:00Z",
+        ),
+    ];
+    // Neither contains the phrase "amber otter"; equal scores; newest wins.
+    assert_eq!(
+        scored_pairs(candidates, "amber otter")
+            .first()
+            .map(|(id, _)| id.as_str()),
+        Some("note-newer")
+    );
+}
+
+#[test]
+fn a_shared_phrase_tie_prefers_the_shorter_statement() {
+    let candidates = vec![
+        note(
+            "note-short",
+            "amber otter on shelf".to_owned(),
+            "2026-11-01T00:00:00Z",
+        ),
+        note(
+            "note-long",
+            format!("amber otter on shelf {}", "ledger detail ".repeat(40)),
+            "2026-11-29T00:00:00Z",
+        ),
+    ];
+    assert_eq!(
+        scored_pairs(candidates, "amber otter")
+            .first()
+            .map(|(id, _)| id.as_str()),
+        Some("note-short"),
+        "both state the cue, so the statement outranks the commentary"
+    );
+}
+
+#[test]
+fn fuzzy_path_also_orders_by_score_first() {
+    let candidates = vec![
+        note(
+            "note-frag",
+            "bored otter".to_owned(),
+            "2026-11-29T00:00:00Z",
+        ),
+        note("note-full", "otter red".to_owned(), "2026-11-01T00:00:00Z"),
+    ];
+    let ranked = lantern_mcp_core::rank_recall_fuzzy(candidates, "red otter");
+    let pairs: Vec<(String, u32)> = ranked
+        .into_iter()
+        .map(|scored| (scored.candidate.id, scored.score))
+        .collect();
+    println!("fuzzy → {pairs:?}");
+    assert_eq!(
+        pairs.first().map(|(id, _)| id.as_str()),
+        Some("note-full"),
+        "the typo lane must agree with the exact lane about what better means"
+    );
+}
+
+#[test]
+fn sorted_output_is_monotonic_and_phrase_key_never_outranks_score() {
+    // An invariant over adversarial pairs, rather than another happy path:
+    // whatever the fixture, returned scores never increase, and a candidate may
+    // only be promoted on a phrase key while its score ties the one above it.
+    let corpus = vec![
+        note("c1", "A bored otter.".to_owned(), "2026-11-29T00:00:00Z"),
+        note("c2", "The otter is red.".to_owned(), "2026-11-20T00:00:00Z"),
+        note("c3", "red otter".to_owned(), "2026-11-05T00:00:00Z"),
+        note(
+            "c4",
+            format!("red otter {}", "context ".repeat(60)),
+            "2026-11-27T00:00:00Z",
+        ),
+        note("c5", "otters red".to_owned(), "2026-11-28T00:00:00Z"),
+        note(
+            "c6",
+            "nothing to see here".to_owned(),
+            "2026-11-30T00:00:00Z",
+        ),
+    ];
+    for query in [
+        "red otter",
+        "amber otter",
+        "otter",
+        "red otters",
+        "café crème",
+        "red",
+    ] {
+        let ranked = rank_recall(corpus.clone(), query);
+        let scores: Vec<u32> = ranked.iter().map(|scored| scored.score).collect();
+        println!("{query:?} → {scores:?}");
+        assert!(
+            scores.windows(2).all(|pair| pair[0] >= pair[1]),
+            "scores must never increase after sorting for {query:?}: {scores:?}"
+        );
+    }
+}
+
+#[test]
+fn non_ascii_queries_are_measured_without_panicking() {
+    let candidates = vec![
+        note(
+            "note-cafe",
+            "Le café crème est prêt.".to_owned(),
+            "2026-11-01T00:00:00Z",
+        ),
+        note(
+            "note-emoji",
+            "🏮 lantern 🏮 on the shelf".to_owned(),
+            "2026-11-02T00:00:00Z",
+        ),
+    ];
+    let by_query = scored_pairs(candidates.clone(), "café crème");
+    assert_eq!(
+        by_query.first().map(|(id, _)| id.as_str()),
+        Some("note-cafe")
+    );
+
+    let emoji = scored_pairs(candidates, "🏮 lantern");
+    assert_eq!(emoji.first().map(|(id, _)| id.as_str()), Some("note-emoji"));
+}

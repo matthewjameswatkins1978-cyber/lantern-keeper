@@ -1034,46 +1034,97 @@ pub fn context_score(payload: &str, query: &str) -> u32 {
 /// True when the whole query appears in the payload as a contiguous phrase,
 /// case-insensitively, with runs of whitespace collapsed on both sides.
 ///
-/// Token overlap alone cannot tell "the note that IS the cue" from "a long
-/// document that mentions its words": both match every query token, and the
-/// tie then falls to whichever is newer — which is how a 5.6 KB report
-/// outranked the one-sentence source it was written about. A quoted cue is
-/// literal evidence, so it is checked literally. An empty query is never a
-/// phrase, and nothing here is specific to one corpus or one source id.
+/// The match must also sit on token boundaries: a partial-word hit is not a
+/// phrase. Without that rule `red otter` matches inside "A bo|red otter|.",
+/// which is how a weaker candidate beat a stronger one during review. The
+/// boundary is required only where the query itself starts or ends with an
+/// alphanumeric character, so a query that is already punctuated still matches
+/// its own punctuation.
 fn phrase_present(payload: &str, query: &str) -> bool {
     let needle = collapse_whitespace(&query.to_lowercase());
     if needle.is_empty() {
         return false;
     }
-    collapse_whitespace(&payload.to_lowercase()).contains(&needle)
+    let haystack = collapse_whitespace(&payload.to_lowercase());
+    let left_bounded = !needle.starts_with(|ch: char| ch.is_alphanumeric());
+    let right_bounded = !needle.ends_with(|ch: char| ch.is_alphanumeric());
+    let mut from = 0usize;
+    while let Some(offset) = haystack[from..].find(&needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let left_ok = left_bounded
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        let right_ok = right_bounded
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + needle.len();
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    false
 }
 
 fn collapse_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Ranking shared by both recall lanes, so an exact pass and a typo pass cannot
-/// disagree about what "better" means.
+/// Ordering evidence, computed once per candidate so the comparator never
+/// re-normalises a payload, and so a key cannot disagree with itself mid-sort.
+#[derive(Debug, Clone, Copy)]
+struct RankKey {
+    phrase: bool,
+    len: usize,
+}
+
+fn rank_key(content: &str, query: &str) -> RankKey {
+    RankKey {
+        phrase: phrase_present(content, query),
+        len: content.len(),
+    }
+}
+
+/// Shared ordering for both lanes.
 ///
 /// Keys, in order:
-/// 1. the query appears as a contiguous phrase — the strongest available
-///    evidence that a document states the cue rather than referring to it;
-/// 2. overlap score (existing semantics, unchanged);
-/// 3. shorter payload, reached only when 1 and 2 both tie: between two
-///    documents that state the cue equally well, the short one is the statement
-///    and the long one is commentary. This is a tie-break, never a preference
-///    for short notes — it cannot promote a document with weaker evidence;
+/// 1. overlap score, descending. Relevance comes first: a phrase hit is NOT
+///    proof of better coverage, because a literal substring can straddle a word
+///    boundary and match fewer canonical tokens than a non-phrase candidate.
+///    Review disproved the earlier ordering with `red otter` against "A bored
+///    otter." (score 1) versus "The otter is red." (score 2).
+/// 2. contiguous phrase, boundary-checked — but only among candidates that
+///    already tie on score, and only ever as a tie-break;
+/// 3. shorter payload, reached only when score ties AND both candidates carry a
+///    genuine phrase: between two documents that state the cue equally well, the
+///    short one is the statement and the long one is commentary. Length never
+///    decides between candidates that do not both state the cue, and it cannot
+///    judge whether a statement is true;
 /// 4. newest canonical timestamp, kind, id — the existing total order, which
 ///    keeps repeated calls over the same candidates from reordering.
-fn compare_scored(left: &ScoredRecall, right: &ScoredRecall, query: &str) -> std::cmp::Ordering {
-    phrase_present(&right.candidate.content, query)
-        .cmp(&phrase_present(&left.candidate.content, query))
-        .then_with(|| right.score.cmp(&left.score))
+fn compare_ranked(
+    left_key: &RankKey,
+    left: &ScoredRecall,
+    right_key: &RankKey,
+    right: &ScoredRecall,
+) -> std::cmp::Ordering {
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| right_key.phrase.cmp(&left_key.phrase))
         .then_with(|| {
-            left.candidate
-                .content
-                .len()
-                .cmp(&right.candidate.content.len())
+            if left_key.phrase && right_key.phrase {
+                left_key.len.cmp(&right_key.len)
+            } else {
+                std::cmp::Ordering::Equal
+            }
         })
         .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
         .then_with(|| {
@@ -1083,6 +1134,19 @@ fn compare_scored(left: &ScoredRecall, right: &ScoredRecall, query: &str) -> std
                 .cmp(right.candidate.kind.as_str())
         })
         .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+}
+
+/// Sort a scored set with the shared key order, computing each candidate's
+/// evidence once rather than per comparison.
+fn rank_scored(mut scored: Vec<ScoredRecall>, query: &str) -> Vec<ScoredRecall> {
+    let mut keyed: Vec<(RankKey, ScoredRecall)> = scored
+        .drain(..)
+        .map(|scored| (rank_key(&scored.candidate.content, query), scored))
+        .collect();
+    keyed.sort_by(|(left_key, left), (right_key, right)| {
+        compare_ranked(left_key, left, right_key, right)
+    });
+    keyed.into_iter().map(|(_, scored)| scored).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,7 +1227,7 @@ pub fn rank_recall(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,
 ) -> Vec<ScoredRecall> {
-    let mut scored: Vec<ScoredRecall> = candidates
+    let scored: Vec<ScoredRecall> = candidates
         .into_iter()
         .map(|candidate| ScoredRecall {
             score: context_score(&candidate.content, query),
@@ -1172,8 +1236,7 @@ pub fn rank_recall(
         })
         .filter(|scored| scored.score > 0)
         .collect();
-    scored.sort_by(|left, right| compare_scored(left, right, query));
-    scored
+    rank_scored(scored, query)
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,7 +1350,7 @@ pub fn rank_recall_fuzzy(
     query: &str,
 ) -> Vec<ScoredRecall> {
     let query_tokens = lighting_core::lexical::context_tokens(query);
-    let mut scored: Vec<ScoredRecall> = candidates
+    let scored: Vec<ScoredRecall> = candidates
         .into_iter()
         .filter_map(|candidate| {
             let candidate_tokens = lighting_core::lexical::context_tokens(&candidate.content);
@@ -1315,8 +1378,7 @@ pub fn rank_recall_fuzzy(
             })
         })
         .collect();
-    scored.sort_by(|left, right| compare_scored(left, right, query));
-    scored
+    rank_scored(scored, query)
 }
 
 /// Result of assembling a bounded context pack from ranked candidates.
@@ -1339,9 +1401,14 @@ impl RecallPack {
     }
 }
 
-/// Assemble a bounded context pack. Selection stops at the first candidate
-/// that would exceed either budget, exactly like the existing hosted budget
-/// rule, so item order matches what the caller sees.
+/// Assemble a bounded context pack.
+///
+/// The item budget stops selection (nothing further can fit by count), but a
+/// candidate that exceeds the *token* budget is skipped rather than treated as
+/// the end of the list: an oversized top hit used to hide every smaller hit
+/// behind it, returning zero items at a one-item budget. The budgets stay hard
+/// and `truncated` still reports the cut, so the caller is told rather than
+/// quietly short-changed.
 pub fn assemble_context(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,

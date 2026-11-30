@@ -47,20 +47,24 @@ returned "The amber otter is on shelf seven." by id, but a `search` for
 - **One budgeting authority**: `assemble_context` now delegates to `pack_ranked`,
   so the exact and typo passes cannot drift apart about what fits. They were two
   copies of the same loop before this change.
-- **Rank (`compare_scored`)**: a contiguous, case-insensitive whole-query phrase
-  match is checked first — literal evidence that a document states the cue rather
-  than referring to it. Then the existing overlap score. Then payload length,
-  reachable **only** when phrase and score both tie: between two documents that
-  state the cue equally well, the shorter one is the statement and the longer one
-  is commentary. Then the existing newest/kind/id tail, so the order stays total
-  and deterministic.
-- **Scope of that first key, stated precisely because it was reviewed and
-  overstated here first**: a contiguous phrase implies every query token matched,
-  and coverage is capped at the query's token count, so a phrase hit is always a
-  *maximum-score* candidate. The phrase key therefore only reorders candidates
-  that already tie on score; it can never lift a document above one with better
-  word overlap. It is a tie-break among the best-overlapping documents, not a
-  ranking signal that outranks relevance.
+- **Rank (`compare_ranked`)**: overlap score first, unconditionally. Then a
+  contiguous phrase match **among candidates that already tie on score**, with
+  token boundaries required on both edges — a partial-word hit is not a phrase.
+  Then payload length, but only when score ties *and* both candidates carry a
+  genuine phrase: between two documents that state the cue equally well, the short
+  one is the statement and the long one is commentary. Then the existing
+  newest/kind/id tail, so the order stays total and deterministic. Each
+  candidate's phrase/length evidence is computed once into a small key, not
+  re-normalised inside the comparator.
+- **Why score leads, corrected after independent review**: the first version put
+  the phrase match first and claimed in this document that a phrase implied
+  maximal coverage. That claim was false, because substring matching can straddle
+  a word boundary. The disproving pair: query `red otter`, where "A bo**red
+  otter**." contains the literal characters and scores **1**, while "The otter is
+  red." scores **2** with no phrase at all — so phrase-first promoted the weaker
+  candidate. Score now leads, the phrase key only breaks ties, and boundary
+  checking stops a straddling match from counting as a phrase. The reviewer's
+  oracle pair is a regression test.
 - **`context_score` is unchanged.** Its semantics are a public contract; the new
   signal lives in the comparator, not in the score.
 
@@ -124,10 +128,10 @@ widening and belongs in its own ticket with agreement, not in a dogfood repair.
 
 - **Fixture scale.** One reported session, five synthetic candidates. Real-corpus
   ranking quality is Lucy's post-release check, not this fixture's claim.
-- **The length tie-break is a tie-break, and it is form-only.** It cannot promote
-  a document with weaker phrase or score evidence. Two documents stating the cue
-  equally well are ordered short-first, which is a deliberate reading of
-  "statement vs commentary" and worth a reviewer's objection if someone disagrees.
+- **The length tie-break is narrow and form-only.** It applies only when score
+  ties and both candidates carry a genuine phrase: it cannot promote a document
+  with weaker evidence, and length never decides between candidates that do not
+  both state the cue. It cannot judge truth either (next limit).
 - **Ordering cannot judge truth, and that is a boundary of this design, not a
   bug to fix here.** Review instantiated it twice on this fixture: a note whose
   entire content is the cue (`amber otter`, 11 bytes) ranks above the 34-byte
