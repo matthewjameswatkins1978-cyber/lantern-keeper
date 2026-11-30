@@ -64,6 +64,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate deployment credentials before build
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID LANTERN_WORKER_URL LANTERN_MCP_DEPLOY_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            printf '::error::Missing required GitHub Actions secret(s): %s\n' "${missing[*]}"
+            exit 1
+          fi
+          # Never print credential values or raw authentication responses.
+          if ! curl --silent --show-error --fail --max-time 15 \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/tokens/verify" \
+            | jq -e '.success == true and .result.status == "active"' >/dev/null; then
+            echo "::error::Cloudflare account deployment token is invalid, expired or unavailable"
+            exit 1
+          fi
+          if ! curl --silent --show-error --fail --max-time 15 \
+            -H "Authorization: Bearer ${LANTERN_MCP_DEPLOY_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"lantern-deploy-preflight","version":"0.1.0"}}}' \
+            "${LANTERN_WORKER_URL}/mcp" \
+            | jq -e '.result.serverInfo.name == "lantern-keeper-mcp"' >/dev/null; then
+            echo "::error::Synthetic proof credential or Worker endpoint failed authentication"
+            exit 1
+          fi
+          echo "Deployment credentials present and authentication preflight passed."
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
