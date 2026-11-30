@@ -1,0 +1,24 @@
+{
+  "format": "lanternbench-ew3-labels-v1",
+  "description": "Self-contained labelled set for the EW3 BM25 feasibility measurement. Synthetic only; deliberately independent of the LK-12B pack so the two jobs do not share files.",
+  "docs": [
+    { "id": "doc-heron", "title": "Shelf inventory", "external_id": "src-doc-heron", "body": "The copper heron is on shelf nine." },
+    { "id": "doc-stonecutter", "title": "Workshop ledger", "external_id": "src-doc-stonecutter", "body": "The stonecutter keeps its chisels in the north drawer." },
+    { "id": "doc-welsh", "title": "Silff naw", "external_id": "src-doc-welsh", "body": "Mae'r garreg goch ar silff naw." },
+    { "id": "doc-pochade", "title": "Pochade", "external_id": "src-doc-pochade", "body": "An adaptable art program where artists combine and invent tools with AI as facilitator." },
+    { "id": "doc-dated", "title": "Audit trail", "external_id": "src-doc-dated", "body": "Recorded on 2026-11-23 for the audit trail." },
+    { "id": "doc-distractor", "title": "Weathervane", "external_id": "src-doc-distractor", "body": "The brass heron weathervane was repainted last spring." },
+    { "id": "doc-long", "title": "Long workshop ledger", "external_id": "src-doc-long", "body": "# Long workshop ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\n" }
+  ],
+  "cases": [
+    { "id": "dc-01", "class": "multi-cue", "cues": "copper heron shelf nine", "gold": ["doc-heron"] },
+    { "id": "dc-02", "class": "multi-cue", "cues": "chisels north drawer", "gold": ["doc-stonecutter"] },
+    { "id": "dc-03", "class": "partial-name", "cues": "Pochade", "gold": ["doc-pochade"] },
+    { "id": "dc-04", "class": "multilingual", "cues": "garreg goch silff", "gold": ["doc-welsh"] },
+    { "id": "dc-05", "class": "temporal", "cues": "2026-11-23", "gold": ["doc-dated"] },
+    { "id": "dc-06", "class": "ambiguous", "cues": "heron", "gold": ["doc-heron"] },
+    { "id": "dc-07", "class": "negative", "cues": "crimson boulder", "gold": [] },
+    { "id": "dc-08", "class": "negative", "cues": "zebra giraffe", "gold": [] },
+    { "id": "dc-09", "class": "negative", "cues": "around the 23rd", "gold": [] }
+  ]
+}
