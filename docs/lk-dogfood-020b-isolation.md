@@ -21,11 +21,11 @@ and idempotent replay succeeded. Isolation clean, or server defect?
 
 The strings `Session terminated` and `INVALID_ARGUMENT` have **zero occurrences
 anywhere in this repository** (repo-wide search at the base, target caches
-excluded). Neither the worker nor the gateway can have emitted them.
+excluded). Neither the worker nor the gateway can have emitted them. This now holds at THREE refs: base `ef6d817` (zero hits, re-verified by Lane B), gateway source at `7ea7e28` (zero hits for both strings over `apps/lantern-chatgpt` — `git grep -c` exits 1), and the codex shared checkout where this review first ran.
 
 ## The three-case matrix, as the deployed code actually implements it
 
-All shapes verified at the base sha; live controls where the rules allowed them.
+Verification provenance is stated per source below — amended after Lane B's review found the original blanket sentence over-claimed for the gateway paths (worker/library claims at the base sha; gateway claims at ref 7ea7e28, absent from the base tree; live controls through the deployed endpoint).
 
 | Case | Where it stops | HTTP | JSON-RPC | `data.typed` | Content? | Live evidence |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -33,6 +33,8 @@ All shapes verified at the base sha; live controls where the rules allowed them.
 | B. entitled scope, source owned elsewhere | `source_bytes(id, scope_hash)` misses — same path as C | 404 | -32000 | `not_found` | none | B≡C by construction (below); no live B: exercising it needs another project's real id, and probing real private content cross-scope is forbidden |
 | C. entitled scope, unknown source id | `rows.first().ok_or(CoreError::NotFound)` | 404 | -32000 | `not_found` (`message: "not found"`) | none | **live today**: in-scope fictional id `ffff…ff01` → HTTP 404, body `{"error":{"code":-32000,"data":{"typed":"not_found"},"message":"not found"},"id":2}` |
 | D. wrong/missing credential | `authenticate_request` / registry precedence | 401 | -32000 | `unauthenticated` | none | code maps (`Auth/Unconfigured → 401`); gateway adversarial suite asserts the shape (stubs + `denies unauthenticated…` test) |
+
+Per-row provenance: rows A-C code paths = base `ef6d817` (worker + lantern-mcp-core); row D worker mapping = base, its gateway-side assertion = `7ea7e28`; all live cells = production endpoint through the deployed gateway.
 
 **No existence oracle**: B and C are the *same* code path filtered only by
 `scope_hash`, so a wrong-owner id and a never-seen id are indistinguishable by
@@ -52,7 +54,9 @@ construction — the "distinction" the contract requires is A vs (B=C), not B vs
   http_status)` — "typed refusals carry their HTTP status in the JSON-RPC
   error body" (worker, documented contract).
 
-## Gateway envelope passthrough: asserted, not assumed
+## Gateway envelope passthrough: asserted at ref 7ea7e28 (unmerged OAuth branch), NOT present at the base
+
+The deployed 0.2.0 base tree does NOT contain `apps/lantern-chatgpt` at all (`git ls-tree ef6d817 apps/` = worker + lighting only, re-verified). The gateway source lives on the OAuth lane's branch `7ea7e28` (`fix/lk-oauth-scope-compat` worktree, the branch the OAuth thread ties to the live gateway deployment) and is unmerged into master. Every gateway claim below is verified THERE, not at the base — and the deployed gateway's behavior is separately proven branch-independently by the live end-to-end probes: our typed denials travelled through the ACTUAL deployed gateway and back.
 
 `apps/lantern-chatgpt/tests/adversarial/lantern-chatgpt-oauth.test.ts` stubs
 upstream typed failures (including `-32002/403 forbidden: scope not granted to
