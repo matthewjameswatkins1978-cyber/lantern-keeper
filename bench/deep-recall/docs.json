@@ -1,0 +1,48 @@
+{
+  "format": "lanternbench-deep-recall-docs-v1",
+  "description": "Synthetic documents for the LK-12B human deep-recall fixture pack. No private memory: every body is authored for this bench.",
+  "docs": [
+    {
+      "id": "doc-heron",
+      "body": "The copper heron is on shelf nine.",
+      "created_at": "2026-11-27T11:04:19.969000000Z",
+      "source_id": "src-doc-heron"
+    },
+    {
+      "id": "doc-stonecutter",
+      "body": "# Workshop ledger\n\nThe stonecutter keeps its chisels in the north drawer.",
+      "created_at": "2026-11-26T08:00:00.000000000Z",
+      "source_id": "src-doc-stonecutter"
+    },
+    {
+      "id": "doc-welsh",
+      "body": "Mae'r garreg goch ar silff naw.",
+      "created_at": "2026-11-25T08:00:00.000000000Z",
+      "source_id": "src-doc-welsh"
+    },
+    {
+      "id": "doc-pochade",
+      "body": "# Pochade\n\nAn adaptable art program where artists combine and invent tools with AI as facilitator.",
+      "created_at": "2026-11-24T08:00:00.000000000Z",
+      "source_id": "src-doc-pochade"
+    },
+    {
+      "id": "doc-dated",
+      "body": "Recorded on 2026-11-23 for the audit trail.",
+      "created_at": "2026-11-23T08:00:00.000000000Z",
+      "source_id": "src-doc-dated"
+    },
+    {
+      "id": "doc-distractor",
+      "body": "The brass heron weathervane was repainted last spring.",
+      "created_at": "2026-11-22T08:00:00.000000000Z",
+      "source_id": "src-doc-distractor"
+    },
+    {
+      "id": "doc-long",
+      "body": "# Long workshop ledger\n\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\nline of workshop notes about the ledger\n",
+      "created_at": "2026-11-21T08:00:00.000000000Z",
+      "source_id": "src-doc-long"
+    }
+  ]
+}

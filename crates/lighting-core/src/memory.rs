@@ -193,6 +193,11 @@ pub struct MemorySearchQuery {
     /// Historical queries intentionally include superseded records when they were
     /// valid at the requested instant.
     pub as_of: Option<DateTime<Utc>>,
+    /// Optional bound applied by the store AFTER ranking (top-k under the
+    /// query's `ORDER BY`). `None` preserves the complete-enumeration contract
+    /// that export paths depend on. A caller that applies a bound must
+    /// disclose truncation instead of silently dropping rows.
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Error)]
