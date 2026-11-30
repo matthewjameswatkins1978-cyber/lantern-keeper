@@ -1031,6 +1031,60 @@ pub fn context_score(payload: &str, query: &str) -> u32 {
         .count() as u32
 }
 
+/// True when the whole query appears in the payload as a contiguous phrase,
+/// case-insensitively, with runs of whitespace collapsed on both sides.
+///
+/// Token overlap alone cannot tell "the note that IS the cue" from "a long
+/// document that mentions its words": both match every query token, and the
+/// tie then falls to whichever is newer — which is how a 5.6 KB report
+/// outranked the one-sentence source it was written about. A quoted cue is
+/// literal evidence, so it is checked literally. An empty query is never a
+/// phrase, and nothing here is specific to one corpus or one source id.
+fn phrase_present(payload: &str, query: &str) -> bool {
+    let needle = collapse_whitespace(&query.to_lowercase());
+    if needle.is_empty() {
+        return false;
+    }
+    collapse_whitespace(&payload.to_lowercase()).contains(&needle)
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Ranking shared by both recall lanes, so an exact pass and a typo pass cannot
+/// disagree about what "better" means.
+///
+/// Keys, in order:
+/// 1. the query appears as a contiguous phrase — the strongest available
+///    evidence that a document states the cue rather than referring to it;
+/// 2. overlap score (existing semantics, unchanged);
+/// 3. shorter payload, reached only when 1 and 2 both tie: between two
+///    documents that state the cue equally well, the short one is the statement
+///    and the long one is commentary. This is a tie-break, never a preference
+///    for short notes — it cannot promote a document with weaker evidence;
+/// 4. newest canonical timestamp, kind, id — the existing total order, which
+///    keeps repeated calls over the same candidates from reordering.
+fn compare_scored(left: &ScoredRecall, right: &ScoredRecall, query: &str) -> std::cmp::Ordering {
+    phrase_present(&right.candidate.content, query)
+        .cmp(&phrase_present(&left.candidate.content, query))
+        .then_with(|| right.score.cmp(&left.score))
+        .then_with(|| {
+            left.candidate
+                .content
+                .len()
+                .cmp(&right.candidate.content.len())
+        })
+        .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
+        .then_with(|| {
+            left.candidate
+                .kind
+                .as_str()
+                .cmp(right.candidate.kind.as_str())
+        })
+        .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+}
+
 // ---------------------------------------------------------------------------
 // Recall lanes
 // ---------------------------------------------------------------------------
@@ -1118,19 +1172,7 @@ pub fn rank_recall(
         })
         .filter(|scored| scored.score > 0)
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
-            .then_with(|| {
-                left.candidate
-                    .kind
-                    .as_str()
-                    .cmp(right.candidate.kind.as_str())
-            })
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
-    });
+    scored.sort_by(|left, right| compare_scored(left, right, query));
     scored
 }
 
@@ -1273,19 +1315,7 @@ pub fn rank_recall_fuzzy(
             })
         })
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
-            .then_with(|| {
-                left.candidate
-                    .kind
-                    .as_str()
-                    .cmp(right.candidate.kind.as_str())
-            })
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
-    });
+    scored.sort_by(|left, right| compare_scored(left, right, query));
     scored
 }
 
@@ -1318,30 +1348,9 @@ pub fn assemble_context(
     item_budget: usize,
     token_budget: usize,
 ) -> RecallPack {
-    let ranked = rank_recall(candidates, query);
-    let candidate_count = ranked.len();
-    let mut items = Vec::new();
-    let mut estimated_tokens = 0usize;
-    let mut truncated = false;
-    for scored in ranked {
-        if items.len() >= item_budget {
-            truncated = true;
-            break;
-        }
-        let item_tokens = scored.candidate.content.len() / 4 + 24;
-        if estimated_tokens + item_tokens > token_budget {
-            truncated = true;
-            break;
-        }
-        estimated_tokens += item_tokens;
-        items.push(scored);
-    }
-    RecallPack {
-        items,
-        estimated_tokens,
-        truncated,
-        candidate_count,
-    }
+    // One budgeting authority: the exact and typo passes share `pack_ranked`,
+    // so they cannot disagree about what fits.
+    pack_ranked(rank_recall(candidates, query), item_budget, token_budget)
 }
 
 /// Assemble a context pack, falling back to bounded typo tolerance only when
@@ -1383,8 +1392,14 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
         }
         let item_tokens = scored.candidate.content.len() / 4 + 24;
         if estimated_tokens + item_tokens > token_budget {
+            // Skip, never stop. Stopping here is what let one oversized top hit
+            // hide every smaller hit behind it: an item_budget of 1 with a 512
+            // token budget returned ZERO items, and `truncated` claimed the
+            // budget had cut the pack while nothing had been offered at all.
+            // The budget stays hard — this candidate is refused — and the flag
+            // still reports that selection was cut.
             truncated = true;
-            break;
+            continue;
         }
         estimated_tokens += item_tokens;
         items.push(scored);
