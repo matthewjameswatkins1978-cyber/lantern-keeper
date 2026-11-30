@@ -40,3 +40,38 @@ adapter fixture that forces a statement rejection after successful
 transport, then asserts an error and no new stored row. Repeat the
 pattern for migrations and relation writes after ownership is agreed.
 Keep this separate from retrieval integration and live migration.
+
+## Repair: receipt + authority statement guards (Lane A, 30 November 2026)
+
+Branch `lk/qw-ddl-check` (inventory commit above cherry-picked as cited
+evidence). Scope is exactly the inventory's first step — receipt creation and
+grant/revocation writes; migrations and relation writes remain parked with the
+bootstrap owner (Lane B, after LK-12B), per the split recorded in the wake and
+collision receipts.
+
+- `receipt_store.rs`: `SurrealReceiptError::StatementRejected { context,
+  statement, detail }` plus a local `refuse_statements` guard (same
+  `take_errors` pattern as `epistemic_store` and `bounded_store`) applied to
+  the `CREATE receipt` response in `append`.
+- `authority_store.rs`: the same typed variant and guard applied to
+  `issue_grant` and `revoke_grant`, replacing the `map(|_| ())` response
+  discard.
+- `tests/statement_error_reporting_authority_receipt.rs` proves both paths
+  surface a statement rejection made AFTER a successful transport, with no row
+  persisted, and that the happy paths are unharmed.
+
+Forcing the rejection took more care than the guard itself: every domain layer
+pre-checks what it owns (receipt append verifies ids and chain links, the
+authority ledger owns revocation ids), so duplicate-id CREATEs never reach the
+statement layer on those paths — only grant issuance has no id pre-check and
+takes the inventory's loopback duplicate lever directly. The other two use a
+test-local schema lever on the disposable store: tighten `payload` to
+`TYPE int` (compat level 4 requires an empty table, so the receipt test
+tightens first, proves rejection at zero rows, restores the column, then runs
+the sealed happy path), so the next otherwise-valid CREATE carries a string
+into an int field — a genuine statement error inside a successful transport.
+
+Gates on this branch: `cargo fmt --all -- --check` 0; `cargo clippy -p
+lighting-store-surreal --all-targets -- -D warnings` 0; full
+`lighting-store-surreal` suite green including the new test, with the ci.yml
+`LIGHTING_SKIP_INTEGRATION_TESTS=1` switch and `RUST_MIN_STACK=33554432`.

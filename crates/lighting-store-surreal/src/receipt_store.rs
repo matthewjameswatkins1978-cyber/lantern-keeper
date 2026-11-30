@@ -18,8 +18,33 @@ pub enum SurrealReceiptError {
     Invalid(String),
     #[error("receipt payload is missing")]
     MissingPayload,
+    #[error("receipt statement {statement} rejected in {context}: {detail}")]
+    StatementRejected {
+        context: &'static str,
+        statement: usize,
+        detail: String,
+    },
 }
 
+/// `Query::await` reports transport and parse failures only. A statement
+/// rejected by the server arrives inside a successful response, so without
+/// this check a rejected CREATE reports `Ok` and the caller records a write
+/// that does not exist. Same guard as `epistemic_store::refuse_statements`
+/// and `bounded_store`'s batch check, kept local per store by design.
+fn refuse_statements(
+    response: &mut surrealdb::IndexedResults,
+    context: &'static str,
+) -> Result<(), SurrealReceiptError> {
+    let errors = response.take_errors();
+    if let Some((statement, error)) = errors.into_iter().min_by_key(|(index, _)| *index) {
+        return Err(SurrealReceiptError::StatementRejected {
+            context,
+            statement,
+            detail: error.to_string(),
+        });
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub struct SurrealReceiptRepository {
     store: SurrealStore,
@@ -98,7 +123,7 @@ impl SurrealReceiptRepository {
         }
 
         let payload = serde_json::to_string(&receipt).map_err(SurrealReceiptError::Encode)?;
-        self.store
+        let mut response = self.store
             .query(
                 "CREATE receipt CONTENT { id: $id, payload: $payload, receipt_hash: $hash, previous_receipt_hash: $previous, decided_at: $decided_at };",
             )
@@ -109,6 +134,7 @@ impl SurrealReceiptRepository {
             .bind(("decided_at", receipt.decided_at))
             .await
             .map_err(SurrealReceiptError::Query)?;
+        refuse_statements(&mut response, "append_receipt")?;
         Ok(receipt)
     }
 

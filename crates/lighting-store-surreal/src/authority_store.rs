@@ -20,8 +20,31 @@ pub enum SurrealAuthorityError {
     MissingPayload,
     #[error("authority ledger is corrupt: {0}")]
     Corrupt(String),
+    #[error("authority statement {statement} rejected in {context}: {detail}")]
+    StatementRejected {
+        context: &'static str,
+        statement: usize,
+        detail: String,
+    },
 }
 
+/// Same statement guard as `epistemic_store::refuse_statements`, kept local:
+/// a CREATE rejected by the server inside a successful transport must surface
+/// as a typed error instead of a false `Ok` that authorises nothing.
+fn refuse_statements(
+    response: &mut surrealdb::IndexedResults,
+    context: &'static str,
+) -> Result<(), SurrealAuthorityError> {
+    let errors = response.take_errors();
+    if let Some((statement, error)) = errors.into_iter().min_by_key(|(index, _)| *index) {
+        return Err(SurrealAuthorityError::StatementRejected {
+            context,
+            statement,
+            detail: error.to_string(),
+        });
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub struct SurrealAuthorityRepository {
     store: SurrealStore,
@@ -89,7 +112,7 @@ impl SurrealAuthorityRepository {
 
     pub async fn issue_grant(&self, grant: &AuthorityGrant) -> Result<(), SurrealAuthorityError> {
         let payload = serde_json::to_string(grant).map_err(SurrealAuthorityError::Encode)?;
-        self.store
+        let mut response = self.store
             .query(
                 "CREATE authority_grant CONTENT { id: $id, payload: $payload, issuer_principal_id: $issuer, authenticated_session_id: $auth_session, source_episode_id: $source_episode, issued_at: $issued_at, expires_at: $expires_at };",
             )
@@ -101,8 +124,8 @@ impl SurrealAuthorityRepository {
             .bind(("issued_at", grant.issued_at))
             .bind(("expires_at", grant.expires_at))
             .await
-            .map(|_| ())
-            .map_err(SurrealAuthorityError::Query)
+            .map_err(SurrealAuthorityError::Query)?;
+        refuse_statements(&mut response, "issue_grant")
     }
 
     pub async fn revoke_grant(
@@ -114,7 +137,7 @@ impl SurrealAuthorityRepository {
             .revoke_grant(revocation.clone())
             .map_err(|error| SurrealAuthorityError::Corrupt(error.to_string()))?;
         let payload = serde_json::to_string(revocation).map_err(SurrealAuthorityError::Encode)?;
-        self.store
+        let mut response = self.store
             .query(
                 "CREATE authority_revocation CONTENT { id: $id, payload: $payload, grant_id: $grant_id, issuer_principal_id: $issuer, authenticated_session_id: $auth_session, source_episode_id: $source_episode, revoked_at: $revoked_at };",
             )
@@ -126,8 +149,8 @@ impl SurrealAuthorityRepository {
             .bind(("source_episode", revocation.source_episode_id.to_string()))
             .bind(("revoked_at", revocation.revoked_at))
             .await
-            .map(|_| ())
-            .map_err(SurrealAuthorityError::Query)
+            .map_err(SurrealAuthorityError::Query)?;
+        refuse_statements(&mut response, "revoke_grant")
     }
 }
 
