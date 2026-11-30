@@ -1510,7 +1510,10 @@ mod tests {
         let proof_scope = Scope::from([("project".to_owned(), "deploy-proof".to_owned())]);
         let other_scope = Scope::from([("project".to_owned(), "lantern".to_owned())]);
         assert_eq!(principal.principal, "lantern-deploy-proof");
-        assert_eq!(principal.scopes, [proof_scope.clone()]);
+        assert_eq!(
+            principal.scopes.as_slice(),
+            std::slice::from_ref(&proof_scope)
+        );
         assert!(!principal.workshop_steward);
         authorize(&principal, Tool::Search, Some(&proof_scope)).expect("read proof scope");
         authorize(&principal, Tool::Correct, Some(&proof_scope)).expect("write proof scope");
