@@ -130,6 +130,29 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
     })
 }
 
+/// Authenticate the optional deployment proof bearer for its fixed synthetic scope.
+pub fn authenticate_deploy_proof(
+    token_sha256: &str,
+    presented: &str,
+) -> Result<Principal, CoreError> {
+    if token_sha256.len() != 64 || !token_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CoreError::Auth);
+    }
+    authenticate(
+        &[CredentialEntry {
+            token_sha256: token_sha256.to_owned(),
+            principal: "lantern-deploy-proof".to_owned(),
+            scopes: vec![Scope::from([(
+                "project".to_owned(),
+                "deploy-proof".to_owned(),
+            )])],
+            workshop_steward: false,
+            permissions: vec!["read".to_owned(), "write".to_owned()],
+        }],
+        presented,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tools
 // ---------------------------------------------------------------------------
@@ -1465,6 +1488,38 @@ mod tests {
         assert!(pi.can_write && pi.can_read);
         assert!(authenticate(&entries, "token-guess").is_err());
         assert!(authenticate(&entries, "").is_err());
+    }
+
+    #[test]
+    fn deploy_proof_bearer_is_fail_closed_and_scoped() {
+        let token = "synthetic-deploy-proof-test";
+        let hash = hex_digest(token.as_bytes());
+        for invalid_hash in ["", "bad", &"g".repeat(64)] {
+            assert!(matches!(
+                authenticate_deploy_proof(invalid_hash, token),
+                Err(CoreError::Auth)
+            ));
+        }
+        for wrong_token in ["", "unrelated-token", hash.as_str()] {
+            assert!(matches!(
+                authenticate_deploy_proof(&hash, wrong_token),
+                Err(CoreError::Auth)
+            ));
+        }
+        let principal = authenticate_deploy_proof(&hash, token).expect("proof bearer");
+        let proof_scope = Scope::from([("project".to_owned(), "deploy-proof".to_owned())]);
+        let other_scope = Scope::from([("project".to_owned(), "lantern".to_owned())]);
+        assert_eq!(principal.principal, "lantern-deploy-proof");
+        assert_eq!(principal.scopes, [proof_scope.clone()]);
+        assert!(!principal.workshop_steward);
+        authorize(&principal, Tool::Search, Some(&proof_scope)).expect("read proof scope");
+        authorize(&principal, Tool::Correct, Some(&proof_scope)).expect("write proof scope");
+        for tool in [Tool::Search, Tool::Correct] {
+            assert!(matches!(
+                authorize(&principal, tool, Some(&other_scope)),
+                Err(CoreError::Forbidden(_))
+            ));
+        }
     }
 
     #[test]
