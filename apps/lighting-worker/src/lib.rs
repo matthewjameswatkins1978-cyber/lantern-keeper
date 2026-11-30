@@ -17,11 +17,13 @@
 
 use lantern_mcp_core::{
     ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
-    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, authenticate,
+    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, assemble_context_fallback,
+    authenticate,
     canonical_from_millis, classify_d1_error, deterministic_id, escape_like, from_batch_refusal,
     load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
     parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
-    rank_recall, remember_payload_hash, rpc_error, rpc_result, sha256_hex, tool_catalog,
+    fuzzy_probe_patterns, rank_recall, rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
+    source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -219,9 +221,34 @@ async fn call_tool(
                 &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
             )
             .await?;
-            let ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
+            let mut ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
+            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            let mut fuzzy_fallback = false;
+            // Typo tolerance only after the exact pass found nothing, through
+            // the same scoped statement and row clamp.
+            if ranked.is_empty() {
+                let probe = fuzzy_probe_patterns(&args.query);
+                if !probe.is_empty() {
+                    let probe_beliefs = d1_rows(
+                        env,
+                        &store::search_beliefs(&scope_hash, &probe, store::MAX_CANDIDATES),
+                    )
+                    .await?;
+                    let probe_notes = d1_rows(
+                        env,
+                        &store::search_memory_notes(&scope_hash, &probe, store::MAX_CANDIDATES),
+                    )
+                    .await?;
+                    let probe_ranked =
+                        rank_recall_fuzzy(recall_candidates(&probe_beliefs, &probe_notes), &args.query);
+                    if !probe_ranked.is_empty() {
+                        ranked = probe_ranked;
+                        capped = lanes_capped(&probe_beliefs, &probe_notes);
+                        fuzzy_fallback = true;
+                    }
+                }
+            }
             let candidate_count = ranked.len();
-            let capped = lanes_capped(&belief_rows, &note_rows);
             let results: Vec<Value> = ranked
                 .into_iter()
                 .take(args.limit)
@@ -233,6 +260,7 @@ async fn call_tool(
                 "candidate_count": candidate_count,
                 "truncated": candidate_count > results.len(),
                 "lanes_capped": capped,
+                "fuzzy_fallback": fuzzy_fallback,
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
@@ -243,24 +271,87 @@ async fn call_tool(
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
             let patterns = query_patterns(&args.query);
+            let window = recorded_window(&args.window);
             // Both lanes are already filtered by the same LIKE patterns and
             // scoped by the exact scope hash. Imported Markdown notes are
             // ordinary notes, not claims: the belief lane alone returned zero
             // context for a known note that lantern_list_notes could list.
+            //
+            // The optional recorded-time window narrows candidates by the
+            // timestamp each row records (`updated_at` for a belief,
+            // `created_at` for a note). It is not a validity filter: a
+            // superseded belief stays suppressed, and archived notes stay
+            // invisible, because those predicates apply first.
             let belief_rows = d1_rows(
                 env,
-                &store::search_beliefs(&scope_hash, &patterns, store::MAX_CANDIDATES),
+                &store::search_beliefs_between(
+                    &scope_hash,
+                    &patterns,
+                    store::MAX_CANDIDATES,
+                    window.as_ref(),
+                ),
             )
             .await?;
             let note_rows = d1_rows(
                 env,
-                &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
+                &store::search_memory_notes_between(
+                    &scope_hash,
+                    &patterns,
+                    store::MAX_CANDIDATES,
+                    window.as_ref(),
+                ),
             )
             .await?;
-            let candidates = recall_candidates(&belief_rows, &note_rows);
-            let pack =
-                assemble_context(candidates, &args.query, args.item_budget, args.token_budget);
-            let capped = lanes_capped(&belief_rows, &note_rows);
+            let mut candidates = recall_candidates(&belief_rows, &note_rows);
+            let mut pack = assemble_context(
+                candidates.clone(),
+                &args.query,
+                args.item_budget,
+                args.token_budget,
+            );
+            let mut fuzzy_fallback = false;
+            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            // Exact pass first. Typo tolerance is attempted ONLY when that pass
+            // produced no items, and it re-reads the same scope, the same
+            // archived/stale filters and the same row clamp through a wider
+            // prefix probe — it never widens authorisation.
+            if pack.no_match() {
+                let probe = fuzzy_probe_patterns(&args.query);
+                if !probe.is_empty() {
+                    let probe_beliefs = d1_rows(
+                        env,
+                        &store::search_beliefs_between(
+                            &scope_hash,
+                            &probe,
+                            store::MAX_CANDIDATES,
+                            window.as_ref(),
+                        ),
+                    )
+                    .await?;
+                    let probe_notes = d1_rows(
+                        env,
+                        &store::search_memory_notes_between(
+                            &scope_hash,
+                            &probe,
+                            store::MAX_CANDIDATES,
+                            window.as_ref(),
+                        ),
+                    )
+                    .await?;
+                    candidates = recall_candidates(&probe_beliefs, &probe_notes);
+                    capped = lanes_capped(&probe_beliefs, &probe_notes);
+                    let (fallback_pack, used) = assemble_context_fallback(
+                        candidates.clone(),
+                        &args.query,
+                        args.item_budget,
+                        args.token_budget,
+                    );
+                    if used && !fallback_pack.no_match() {
+                        pack = fallback_pack;
+                        fuzzy_fallback = true;
+                    }
+                }
+            }
             let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
             Ok(json!({
                 "items": items,
@@ -270,11 +361,15 @@ async fn call_tool(
                 "candidate_count": pack.candidate_count,
                 "no_match": pack.no_match(),
                 "lanes_capped": capped,
+                "fuzzy_fallback": fuzzy_fallback,
+                "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
+                "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
                 "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
                 "lanes": ["typed-belief", "ordinary-note"],
                 "scope_hash": scope_hash
             }))
         }
+
         Tool::Why => {
             let args = parse_why(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
@@ -319,13 +414,37 @@ async fn call_tool(
             let scope_hash = lighting_core::scope_hash(&args.scope);
             let rows = d1_rows(env, &store::source_bytes(&args.source_id, &scope_hash)).await?;
             let row = rows.first().cloned().ok_or(CoreError::NotFound)?;
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            // No offset/max_bytes means the whole exact byte string, exactly as
+            // before EW5. With them, the span is byte-bounded, cut on a UTF-8
+            // boundary, and reports where to resume.
+            let span = match args.max_bytes {
+                Some(max_bytes) => Some(source_span(
+                    content,
+                    args.offset.unwrap_or_default(),
+                    max_bytes,
+                )),
+                None => None,
+            };
+            let body = match &span {
+                Some(span) => span.text.clone(),
+                None => content.to_owned(),
+            };
             Ok(json!({
                 "source": {
                     "source_id": row.get("id"),
                     "kind": row.get("kind"),
                     "fingerprint": row.get("fingerprint"),
                     "created_at": row.get("created_at"),
-                    "content": row.get("content")
+                    "content": body,
+                    "content_bytes": content.len(),
+                    "span_start": span.as_ref().map(|span| span.span_start),
+                    "span_end": span.as_ref().map(|span| span.span_end),
+                    "next_offset": span.as_ref().and_then(|span| span.next_offset),
+                    "truncated": span.as_ref().map(|span| span.truncated).unwrap_or(false)
                 },
                 "scope_hash": scope_hash
             }))
@@ -334,15 +453,23 @@ async fn call_tool(
             let args = parse_list_notes(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
+            let window = recorded_window(&args.window);
             // Optional scoped content filter: same bounds, same ordering as
             // the plain list, so notes older than the newest page stay
-            // reachable without widening any read.
+            // reachable without widening any read. The recorded-time window
+            // narrows the same bounded read; it cannot resurrect an archived
+            // note, because archived = 0 is applied first.
             let statement = match &args.query {
                 Some(query) => {
                     let pattern = format!("%{}%", escape_like(query));
-                    store::search_memory_notes(&scope_hash, &[pattern], args.limit)
+                    store::search_memory_notes_between(
+                        &scope_hash,
+                        &[pattern],
+                        args.limit,
+                        window.as_ref(),
+                    )
                 }
-                None => store::memory_note_list(&scope_hash, args.limit),
+                None => store::memory_note_list_between(&scope_hash, args.limit, window.as_ref()),
             };
             let rows = d1_rows(env, &statement).await?;
             let notes: Vec<Value> = rows
@@ -360,10 +487,25 @@ async fn call_tool(
                 "notes": notes,
                 "count": notes.len(),
                 "query": args.query,
+                "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
+                "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
                 "scope_hash": scope_hash
             }))
         }
     }
+}
+
+/// Translate the validated recall window into the storage shape.
+///
+/// Absent window stays absent: an unrequested filter must not become an empty
+/// range, which would silently return nothing.
+fn recorded_window(
+    window: &Option<lantern_mcp_core::RecordedWindowArgs>,
+) -> Option<store::RecordedWindow> {
+    window.as_ref().map(|window| store::RecordedWindow {
+        after: window.after.clone(),
+        before: window.before.clone(),
+    })
 }
 
 /// The same bounded LIKE pattern set for both recall lanes, taken from the
@@ -420,6 +562,13 @@ fn recall_candidates(belief_rows: &[Value], note_rows: &[Value]) -> Vec<RecallCa
 fn recall_item_json(scored: &ScoredRecall) -> Value {
     let candidate = &scored.candidate;
     let reasons = json!([format!("lexical-match:{}", scored.score)]);
+    // Discovery, not hydration: a bounded preview travels here, and the full
+    // bytes stay reachable through the item's own handle (a note's
+    // `source_id` resolves through lantern_get_source). `payload_truncated`
+    // and `content_chars` make the difference explicit instead of leaving a
+    // caller to guess whether the payload is complete.
+    let preview = recall_preview(&candidate.content);
+    let match_kind = if scored.fuzzy { "fuzzy" } else { "exact" };
     match candidate.kind {
         RecallKind::Belief => json!({
             "kind": "belief",
@@ -427,9 +576,12 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
             "note_id": Value::Null,
             "source_id": Value::Null,
             "current_revision": candidate.revision,
-            "payload": candidate.content,
+            "payload": preview.text,
+            "payload_truncated": preview.truncated,
+            "content_chars": preview.total_chars,
             "score": scored.score,
-            "reasons": reasons
+            "reasons": reasons,
+            "match_kind": match_kind
         }),
         RecallKind::Note => json!({
             "kind": "note",
@@ -437,9 +589,12 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
             "note_id": candidate.id,
             "source_id": candidate.source_id,
             "current_revision": candidate.revision,
-            "payload": candidate.content,
+            "payload": preview.text,
+            "payload_truncated": preview.truncated,
+            "content_chars": preview.total_chars,
             "score": scored.score,
-            "reasons": reasons
+            "reasons": reasons,
+            "match_kind": match_kind
         }),
     }
 }

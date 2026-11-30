@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use lighting_core::{
-    Memory, MemoryId, MemoryKind, MemoryRepository, MemoryRepositoryError, MemorySearchQuery,
-    NewMemory, ProjectId,
+    MAX_RANKED_ROWS, Memory, MemoryId, MemoryKind, MemoryRepository, MemoryRepositoryError,
+    MemorySearchQuery, NewMemory, ProjectId,
 };
 
 use crate::memory_dto::{
@@ -102,12 +102,29 @@ impl MemoryService {
             phrase: phrase.clone(),
             include_inactive,
             as_of,
+            limit: None,
         };
-        let memories = self
-            .repo
-            .search(&query)
-            .await
-            .map_err(map_repository_error)?;
+        let (memories, truncated, channel, ranked_lanes) = if phrase.is_some() {
+            let ranked = self
+                .repo
+                .search_ranked(&query, MAX_RANKED_ROWS)
+                .await
+                .map_err(map_repository_error)?;
+            let (memories, lanes): (Vec<_>, Vec<_>) = ranked
+                .hits
+                .into_iter()
+                .map(|hit| (hit.memory, hit.lane))
+                .unzip();
+            (memories, ranked.truncated, "native-ranked", lanes)
+        } else {
+            // The git export and the bridge depend on complete enumeration.
+            let memories = self
+                .repo
+                .search(&query)
+                .await
+                .map_err(map_repository_error)?;
+            (memories, false, "lexical-project-status", Vec::new())
+        };
         let ids: Vec<String> = memories
             .iter()
             .map(|memory| memory.id.to_string())
@@ -115,13 +132,15 @@ impl MemoryService {
         let abstained = memories.is_empty();
         Ok(RecallResponse {
             memories,
+            truncated,
             abstained,
             reason: abstained.then(|| "Lantern has no reliable matching active Memory.".to_owned()),
             trace: RetrievalTrace {
                 query: phrase,
                 candidate_memory_ids: ids.clone(),
                 selected_memory_ids: ids,
-                channel: "lexical-project-status".to_owned(),
+                channel: channel.to_owned(),
+                ranked_lanes,
             },
         })
     }
@@ -173,6 +192,7 @@ impl MemoryService {
         Ok(ContextResponse {
             context,
             memories: recall.memories,
+            truncated: recall.truncated,
             abstained: recall.abstained,
             reason: recall.reason,
             trace: recall.trace,

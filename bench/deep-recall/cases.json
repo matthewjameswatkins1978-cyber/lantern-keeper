@@ -1,0 +1,84 @@
+{
+  "format": "lanternbench-deep-recall-cases-v1",
+  "description": "Blinded human deep-recall cases for LK-12B. `cues` is what a client would say; `expected` is the gold label the scorer compares against AFTER ranking. Keep the two separate: a harness that reads `expected` while ranking is not measuring recall.",
+  "expected_semantics": {
+    "recall": "at least one gold id appears in the returned items, and the top item is gold",
+    "abstain": "no items are returned and no_match is true",
+    "allowed_extra": "ids that may legitimately appear in addition to gold (ambiguity made explicit)",
+    "scope_of_measurement": "selection over an already-fetched candidate set; the LIKE fetch gate is measured separately in recall_matrix"
+  },
+  "cases": [
+    {
+      "id": "dc-01",
+      "class": "multi-cue",
+      "cues": "copper heron shelf nine",
+      "expected": { "outcome": "recall", "gold": ["doc-heron"], "allowed_extra": ["doc-distractor"], "note": "three cue tokens, exact body" }
+    },
+    {
+      "id": "dc-02",
+      "class": "multi-cue",
+      "cues": "chisels north drawer",
+      "expected": { "outcome": "recall", "gold": ["doc-stonecutter"], "allowed_extra": [], "note": "wording never appears in a title" }
+    },
+    {
+      "id": "dc-03",
+      "class": "partial-name",
+      "cues": "pochade",
+      "expected": { "outcome": "recall", "gold": ["doc-pochade"], "allowed_extra": [], "note": "exact partial name" }
+    },
+    {
+      "id": "dc-04",
+      "class": "partial-name",
+      "cues": "pochad",
+      "expected": { "outcome": "recall", "gold": ["doc-pochade"], "allowed_extra": [], "note": "truncated form matches by the shared-prefix rule; stemming, not fuzzy matching" }
+    },
+    {
+      "id": "dc-05",
+      "class": "partial-name",
+      "cues": "pochaed",
+      "expected": { "outcome": "abstain", "gold": [], "allowed_extra": [], "note": "transposed letters are NOT matched; recorded so prefix stemming is never mistaken for a spell corrector" }
+    },
+    {
+      "id": "dc-06",
+      "class": "multilingual",
+      "cues": "garreg goch silff",
+      "expected": { "outcome": "recall", "gold": ["doc-welsh"], "allowed_extra": [], "note": "Welsh cue against a Welsh body" }
+    },
+    {
+      "id": "dc-07",
+      "class": "multilingual",
+      "cues": "crimson boulder",
+      "expected": { "outcome": "abstain", "gold": [], "allowed_extra": [], "note": "English cue against a Welsh-only body: no translation lane exists, so abstain honestly. Deliberately avoids any word that shares a prefix with an English body (the word 'stone' would stem-match 'stonecutter'), so it tests translation absence rather than stemming reach" }
+    },
+    {
+      "id": "dc-08",
+      "class": "temporal",
+      "cues": "2026-11-23",
+      "expected": { "outcome": "recall", "gold": ["doc-dated"], "allowed_extra": [], "note": "an exact date string in the body is lexical" }
+    },
+    {
+      "id": "dc-09",
+      "class": "temporal",
+      "cues": "around the 23rd",
+      "expected": { "outcome": "abstain", "gold": [], "allowed_extra": [], "note": "approximate date language has no lexical signal; unknown dates stay unknown" }
+    },
+    {
+      "id": "dc-10",
+      "class": "negative",
+      "cues": "zebra giraffe",
+      "expected": { "outcome": "abstain", "gold": [], "allowed_extra": [], "note": "no-answer control" }
+    },
+    {
+      "id": "dc-11",
+      "class": "ambiguous",
+      "cues": "heron shelf",
+      "expected": { "outcome": "recall", "gold": ["doc-heron"], "allowed_extra": ["doc-distractor"], "note": "two docs share 'heron'; the gold doc must rank first and the ambiguity is declared, not hidden" }
+    },
+    {
+      "id": "dc-12",
+      "class": "token-cost",
+      "cues": "long workshop ledger notes",
+      "expected": { "outcome": "recall", "gold": ["doc-long"], "allowed_extra": ["doc-stonecutter"], "note": "the long body must rank first and still arrive as a bounded preview" }
+    }
+  ]
+}

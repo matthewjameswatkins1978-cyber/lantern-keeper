@@ -65,6 +65,9 @@ pub struct RetrievalTrace {
     pub candidate_memory_ids: Vec<String>,
     pub selected_memory_ids: Vec<String>,
     pub channel: String,
+    /// Ranked lane for each candidate ID, in the same order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranked_lanes: Vec<lighting_core::RankedLane>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +76,11 @@ pub struct RecallResponse {
     pub abstained: bool,
     pub reason: Option<String>,
     pub trace: RetrievalTrace,
+    /// True when the ranked phrase search hit the candidate bound: rows beyond
+    /// the bound were dropped AFTER ranking, never before. Phrase-less
+    /// enumeration is never bounded, so this stays false for export paths.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +98,10 @@ pub struct ContextResponse {
     pub abstained: bool,
     pub reason: Option<String>,
     pub trace: RetrievalTrace,
+    /// Propagated from the recall that produced this context; same disclosure
+    /// rule as `RecallResponse::truncated`.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
