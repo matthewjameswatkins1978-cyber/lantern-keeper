@@ -23,6 +23,7 @@ use lantern_mcp_core::{
     parse_why, payload_hash, remember_payload_hash, rpc_error, rpc_result, tool_catalog,
     sha256_hex, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
 };
+use lantern_mcp_core::authenticate_deploy_proof;
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
 use worker::*;
@@ -32,6 +33,7 @@ const SCHEMA_VERSION_SQL: &str = "SELECT value FROM schema_meta WHERE key = 'sch
 
 const CREDENTIALS_SECRET: &str = "LANTERN_MCP_CREDENTIALS";
 const PROJECT_CREDENTIALS_SECRET: &str = "LANTERN_MCP_PROJECT_CREDENTIALS";
+const DEPLOY_PROOF_HASH_SECRET: &str = "LANTERN_MCP_DEPLOY_PROOF_SHA256";
 const D1_BINDING: &str = "LANTERN_DB";
 
 fn branding_icons() -> Value {
@@ -160,7 +162,11 @@ async fn authenticate_request(
         .map_err(|_| CoreError::Auth)?
         .to_string();
     let project_entries = load_credentials(&project_secret).map_err(|_| CoreError::Auth)?;
-    authenticate(&project_entries, token)
+    if let Ok(principal) = authenticate(&project_entries, token) {
+        return Ok(principal);
+    }
+    let proof_hash = env.secret(DEPLOY_PROOF_HASH_SECRET).map_err(|_| CoreError::Auth)?;
+    authenticate_deploy_proof(&proof_hash.to_string(), token)
 }
 
 // ---------------------------------------------------------------------------
