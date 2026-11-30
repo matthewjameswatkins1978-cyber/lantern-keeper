@@ -54,6 +54,13 @@ returned "The amber otter is on shelf seven." by id, but a `search` for
   state the cue equally well, the shorter one is the statement and the longer one
   is commentary. Then the existing newest/kind/id tail, so the order stays total
   and deterministic.
+- **Scope of that first key, stated precisely because it was reviewed and
+  overstated here first**: a contiguous phrase implies every query token matched,
+  and coverage is capped at the query's token count, so a phrase hit is always a
+  *maximum-score* candidate. The phrase key therefore only reorders candidates
+  that already tie on score; it can never lift a document above one with better
+  word overlap. It is a tie-break among the best-overlapping documents, not a
+  ranking signal that outranks relevance.
 - **`context_score` is unchanged.** Its semantics are a public contract; the new
   signal lives in the comparator, not in the score.
 
@@ -117,10 +124,21 @@ widening and belongs in its own ticket with agreement, not in a dogfood repair.
 
 - **Fixture scale.** One reported session, five synthetic candidates. Real-corpus
   ranking quality is Lucy's post-release check, not this fixture's claim.
-- **The length tie-break is a tie-break.** It cannot promote a document with
-  weaker phrase or score evidence. It does mean that two documents stating the
-  cue equally well are ordered short-first, which is a deliberate reading of
+- **The length tie-break is a tie-break, and it is form-only.** It cannot promote
+  a document with weaker phrase or score evidence. Two documents stating the cue
+  equally well are ordered short-first, which is a deliberate reading of
   "statement vs commentary" and worth a reviewer's objection if someone disagrees.
+- **Ordering cannot judge truth, and that is a boundary of this design, not a
+  bug to fix here.** Review instantiated it twice on this fixture: a note whose
+  entire content is the cue (`amber otter`, 11 bytes) ranks above the 34-byte
+  source sentence, and — the harder case — a well-formed *false* sentence that
+  quotes the cue (`Amber otter was sold yesterday.`, 31 bytes) also ranks above
+  the truth. A guard that demotes a cue-only label fixes the first and does
+  nothing for the second, and an attempt to add it here regressed the quoted-
+  sentence case (a verbose copy then outranked the source), so it was withdrawn
+  rather than shipped half-working. No form-only ordering can separate a true
+  statement from a false one: retrieval returns candidates, and verification is
+  downstream. Clients must not read ranking as certification.
 - **Phrase detection is whitespace-normalised, not punctuation-normalised.** A
   quoted sentence split by a full stop inside the payload will not be seen as a
   contiguous phrase.
