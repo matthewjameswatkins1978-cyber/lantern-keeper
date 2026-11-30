@@ -1,0 +1,108 @@
+# LK-DOGFOOD-020-B — typed cross-scope rejection without session loss (29-30 November 2026)
+
+Status: **evidence-only closure — no code defect found on the server, gateway,
+or shared library side; no code changes in this slice.** Base:
+`origin/master` @ `ef6d8174a29a022fa106206a18c1e44b0d61942e` (CI 46453852789,
+"Merge scoped Lantern deployment proof credential"; deployed Worker reports
+`version 0.2.0`, `schema_version hosted-2`, `writer "lighting-worker (D1 batch)"`
+— verified by live status read). Branch `lk/dogfood-020b-isolation` carries this
+document only.
+
+## What Matthew observed (the question)
+
+In ordinary Chat against the native Primary at 0.2.0: an exact-source read with
+the correct scope `{project: lantern}` (source `fbe48d69ea3569539eb84a8bb5e6139e`)
+succeeds; the same id with explicit `{project: main}` produced a tool-level
+`INVALID_ARGUMENT / McpServerError: Session terminated`. No source content was
+returned; the next status call succeeded; subsequent scoped remember, readback
+and idempotent replay succeeded. Isolation clean, or server defect?
+
+## Verdict: origin is the CLIENT-side rendering; our seam is clean
+
+The strings `Session terminated` and `INVALID_ARGUMENT` have **zero occurrences
+anywhere in this repository** (repo-wide search at the base, target caches
+excluded). Neither the worker nor the gateway can have emitted them.
+
+## The three-case matrix, as the deployed code actually implements it
+
+All shapes verified at the base sha; live controls where the rules allowed them.
+
+| Case | Where it stops | HTTP | JSON-RPC | `data.typed` | Content? | Live evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| A. principal unentitled to the requested scope (e.g. `{project: main}`) | `authorize` BEFORE any lookup (`tools/call` arm, worker `lib.rs`; `rpc_code`/`http_status`/`typed` in `lantern-mcp-core`) | 403 | -32002 | `forbidden` | never (no store call) | production: 403 + `-32002 forbidden: scope not granted to this credential`, seven times in one bounded session (2026-11-30 acceptance run) plus my own morning probe; follow-ups healthy |
+| B. entitled scope, source owned elsewhere | `source_bytes(id, scope_hash)` misses — same path as C | 404 | -32000 | `not_found` | none | B≡C by construction (below); no live B: exercising it needs another project's real id, and probing real private content cross-scope is forbidden |
+| C. entitled scope, unknown source id | `rows.first().ok_or(CoreError::NotFound)` | 404 | -32000 | `not_found` (`message: "not found"`) | none | **live today**: in-scope fictional id `ffff…ff01` → HTTP 404, body `{"error":{"code":-32000,"data":{"typed":"not_found"},"message":"not found"},"id":2}` |
+| D. wrong/missing credential | `authenticate_request` / registry precedence | 401 | -32000 | `unauthenticated` | none | code maps (`Auth/Unconfigured → 401`); gateway adversarial suite asserts the shape (stubs + `denies unauthenticated…` test) |
+
+**No existence oracle**: B and C are the *same* code path filtered only by
+`scope_hash`, so a wrong-owner id and a never-seen id are indistinguishable by
+construction — the "distinction" the contract requires is A vs (B=C), not B vs C.
+
+## Session lifecycle: the server never had a session to lose
+
+- The worker has **no session concept at all** (zero occurrences in
+  `apps/lighting-worker/src/lib.rs`); it is stateless Streamable-HTTP POST.
+- The gateway forwards `mcp-session-id` and `mcp-protocol-version` verbatim in
+  both directions (`FORWARD_REQUEST_HEADERS`/`FORWARD_RESPONSE_HEADERS`,
+  `index.ts`) and contains **no session-kill or terminate path** — its own
+  contract comment: "Non-200 upstream responses (including typed JSON-RPC
+  errors) pass through verbatim; this gateway never rewrites the error
+  envelope."
+- Tool errors return `json_status(rpc_code, message-with-typed,
+  http_status)` — "typed refusals carry their HTTP status in the JSON-RPC
+  error body" (worker, documented contract).
+
+## Gateway envelope passthrough: asserted, not assumed
+
+`apps/lantern-chatgpt/tests/adversarial/lantern-chatgpt-oauth.test.ts` stubs
+upstream typed failures (including `-32002/403 forbidden: scope not granted to
+this credential`) and asserts verbatim envelope preservation end to end
+(`preserves protocol negotiation: GET 405, headers, SSE and error envelopes` —
+`__force_error` round-trip asserting `error.code` + `data.typed` unchanged).
+Scope authorization itself is unit-covered by
+`crates/lantern-mcp-core/tests/hosted_scope_authorization.rs` (granted scope
+read+write; denied scope forbidden BEFORE data access; steward bound to
+project-only; read-only cannot write; argument validation).
+
+## The precise client limitation (do not "fix" server-side)
+
+1. Upstream + gateway return: HTTP 403, JSON-RPC `-32002`, `data.typed
+   = "forbidden"`, no content — a clean, typed, deterministic refusal.
+2. The ordinary Chat MCP client renders that refusal as tool-level
+   `INVALID_ARGUMENT` **and terminates its own local session**; the next call
+   re-establishes it. Server-side nothing terminated: **follow-up proof, same
+   flow, after a live 404 control today: HTTP 200, `result.isError:false`,
+   real payload (hosted-2 / 0.2.0)** — plus the acceptance run's seven denials
+   each followed by successful status/remember/readback/replay.
+3. Therefore: no server change is warranted, and **relaxing auth or rewriting
+   the error to appease the client is explicitly the wrong repair** — it would
+   trade a correct refusal for a client-appeasing lie. The fix belongs to the
+   client's error mapping (render the typed refusal as a normal tool error;
+   keep the session). The observation is reproducible on demand by any
+   wrong-scope tool call through the Chat surface.
+
+## Bounds, reuse, what was deliberately NOT done
+
+- Reused: production deployment proof and typed-isolation evidence (no
+  re-run of the deployment workflow), the gateway adversarial suite, the
+  hosted-scope unit tests, this morning's acceptance run.
+- **No production error spam**: exactly one new bounded probe today (control C,
+  in-scope fictional id) plus one healthy follow-up; never real private content
+  cross-scope; no tokens/bodies/content logged — shapes and codes only.
+- No credential/grant/config/schema/deploy changes; no staging diagnosis
+  (reconnect stays a separately reported issue); no graph/alias/section work;
+  no gateway writes (the OAuth lane owns `wt-lantern-oauth-compat` @ `7ea7e28`).
+- Existing gaps noted as observations, not fixed here: CI has no gateway
+  (vitest/Miniflare) job — the passthrough suite runs locally only; a
+  worker-level unit test for the B≡C NotFound equivalence does not exist yet
+  (case proven by code reading + live C; a synthetic test would be a cheap
+  future addition under the worker's owner).
+
+## Gates for this slice
+
+Documentation-only delta: no cargo run was needed (none was run — build
+protocol respected: Lane B holds the heavy lanes; nothing heavy was due).
+`git diff` shows exactly this one new file on `lk/dogfood-020b-isolation`.
+
+Review request: independent review of this evidence document at the pushed sha,
+same non-author discipline as the release pins.
