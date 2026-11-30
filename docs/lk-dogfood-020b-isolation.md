@@ -107,3 +107,76 @@ protocol respected: Lane B holds the heavy lanes; nothing heavy was due).
 
 Review request: independent review of this evidence document at the pushed sha,
 same non-author discipline as the release pins.
+
+- Existing gaps noted as observations, not fixed here: CI has no gateway
+  (vitest/Miniflare) job — the passthrough suite runs locally only; a
+  worker-level unit test for the B≡C NotFound equivalence does not exist yet
+  (case proven by code reading + live C; a synthetic test would be a cheap
+  future addition under the worker's owner).
+
+## Transport representation — bounded synthetic investigation (30 November 2026)
+
+Commissioned by Lucy as a continuation: does a protocol-compatible rejection
+representation exist? **Local synthetic only** — a five-shape stub server, one
+local client run per shape, no production request, no deploy-path change, no
+credentials. Client: the installed `@modelcontextprotocol/sdk` **1.32.2**, the
+real streamable-HTTP transport, exercising `initialize` + `tools/call`.
+Results, machine-observed:
+
+| # | Shape (HTTP status + body) | Client outcome |
+|---|---|---|
+| A | 404 + JSON-RPC error `{-32000, data.typed=not_found}` — today's unknown/wrong-owner shape | `THREW StreamableHTTPError(code=404)`; the JSON-RPC body survives only as **message text** — `code`/`data.typed` are not machine-reachable |
+| B | 403 + JSON-RPC error `{-32002, data.typed=forbidden}` — today's unentitled-scope shape | `THREW StreamableHTTPError(code=403)`; same loss |
+| C | 200 + `result.isError=true` + typed content | **RETURNED** `isError=true`, typed payload **intact** — a tool result |
+| D | 200 + success (control) | `RETURNED isError=false` |
+| E | 200 + JSON-RPC error `{-32002, data.typed=forbidden}` | `THREW McpError(code=-32002)` — typed code preserved, but as a **protocol exception** |
+
+Findings.
+
+1. Under the SDK families clients actually use, today's A/B shapes arrive as
+   **transport-level exceptions**, not as domain refusals: only the HTTP status
+   is structured; our typed body is opaque text. The Python SDK v2 error table
+   goes further for A: a 404 after a session is established is re-mapped to
+   `MCPError(-32600, "Session terminated")` — a **misleading** protocol meaning
+   (session loss) for what is actually a domain `not_found`.
+2. E preserves the typed code as a machine-readable `McpError`, but per the MCP
+   errors documentation a JSON-RPC error is a *protocol* error: "the model
+   never sees it". A permission refusal that the operator's model cannot see
+   defeats the purpose of a typed denial — denials must reach the tool caller.
+3. C is the only observed shape where a domain refusal surfaces **as a tool
+   result with the typed payload intact** — which is exactly what the MCP spec
+   asks for: tool execution errors SHOULD be reported inside a `CallToolResult`
+   with `isError`, while JSON-RPC errors are reserved for protocol-level
+   failures (parse/validation/unknown-method — e.g. this server's `-32601`).
+   C keeps the non-oracle property: unknown-source and wrong-owner keep the
+   same observable shape, and authentication failures (401, plus gateway
+   unauthorised 403) stay genuine transport status — representation, never
+   permission.
+
+Legacy constraints recorded before anyone wires this to a decision:
+
+- The deployment smoke asserts status codes (403/404 on domain denials);
+  moving domain denials to C changes that contract and the smoke must move in
+  the same versioned change.
+- The hosted client's *macro* behaviour with A is already observed healthy
+  (the earlier 404 probe, then an `isError:false` follow-up), but the raw
+  hosted exchange was never captured, so how it rendered A is unrecorded.
+- The gateway passthrough is byte-verified only on `7ea7e28` (not deployed);
+  current-source behaviour is unverified.
+- The Python SDK row is documentation-derived (SDK not installed locally, not
+  executed); the matrix rows are execution-derived on TS 1.32.2 only.
+
+Candidate change (proposal, not implementation — requires Lucy's separate
+approval per her instruction; not automatic 0.2.1 material): in the worker,
+separate **authentication** failures (stay HTTP 401/403 — genuine transport)
+from **domain** refusals (`forbidden`, `not_found` → HTTP 200 + `isError:true`
++ the existing typed content payload), keep `CoreError::typed` verbatim in the
+payload, update the smoke's expected status codes in the same commit, and add
+the worker-level test that does not exist yet (the B≡C equivalence, oracles
+checked). What this investigation does **not** claim: that C is appropriate
+for every deployment, that no client depends on A/B status codes, or that any
+production behaviour changes without a version boundary.
+
+Gates for this slice: documentation delta (this section); the matrix script
+lives outside the repo (temp tool, harness-only), run to exit 0 with all five
+rows printed; no cargo run was due (docs-only), build protocol respected.
