@@ -17,11 +17,11 @@ succeeds; the same id with explicit `{project: main}` produced a tool-level
 returned; the next status call succeeded; subsequent scoped remember, readback
 and idempotent replay succeeded. Isolation clean, or server defect?
 
-## Verdict: origin is the CLIENT-side rendering; our seam is clean
+## Verdict (narrowed after Lucy's independent review): the strings originate CLIENT-side; the wire contract is an OPEN follow-up
 
 The strings `Session terminated` and `INVALID_ARGUMENT` have **zero occurrences
 anywhere in this repository** (repo-wide search at the base, target caches
-excluded). Neither the worker nor the gateway can have emitted them. This now holds at THREE refs: base `ef6d817` (zero hits, re-verified by Lane B), gateway source at `7ea7e28` (zero hits for both strings over `apps/lantern-chatgpt` — `git grep -c` exits 1), and the codex shared checkout where this review first ran.
+excluded). Neither the worker nor the gateway can have emitted them. This now holds at THREE refs: base `ef6d817` (zero hits, re-verified by Lane B), gateway source at `7ea7e28` (zero hits for both strings over `apps/lantern-chatgpt` — `git grep -c` exits 1), and the codex shared checkout where this review first ran. What that proves, and ONLY that: neither our worker nor our gateway *emitted those strings*. It does not identify which case of the matrix the failing Chat call actually hit, and it does not prove the server representation is fully protocol-compatible — see the open follow-up below. Two limits on the causal claim, added per Lucy's review: (i) no raw failing exchange was ever captured (the observation is a client-side label, not a wire recording); (ii) the failing Personal Primary principal was qualified with `project=main` in earlier qualification, so the same-id request with `scope: {project: main}` may have been case B (scoped 404 miss on a lantern-owned source) rather than case A (403 unentitled) — the matrix distinguishes the cases; the original event does not, from what was recorded.
 
 ## The three-case matrix, as the deployed code actually implements it
 
@@ -80,10 +80,7 @@ project-only; read-only cannot write; argument validation).
    each followed by successful status/remember/readback/replay.
 3. Therefore: no server change is warranted, and **relaxing auth or rewriting
    the error to appease the client is explicitly the wrong repair** — it would
-   trade a correct refusal for a client-appeasing lie. The fix belongs to the
-   client's error mapping (render the typed refusal as a normal tool error;
-   keep the session). The observation is reproducible on demand by any
-   wrong-scope tool call through the Chat surface.
+   trade a correct refusal for a client-appeasing lie. TWO READS REMAIN OPEN, and Lucy's review forbids asserting either as settled. (1) TRANSPORT CONTRACT: the worker returns HTTP 403/404 with a JSON-RPC error body for TOOL-domain refusals, while MCP SDK v2 documentation distinguishes ordinary tool errors (200 result with `isError: true`) from protocol/transport errors, and documents 404/session-termination ambiguity — an HTTP 404 on a Streamable-HTTP POST is transport-meaningful (session not found) in the SDK world, so a tool-miss 404 may be indistinguishable from session loss at the client. Whether the current representation is a genuine interoperability defect against the actually negotiated protocol is the subject of the bounded synthetic investigation now running under this ticket — with the hard rule that the alternative (200/isError) must NOT be asserted as appropriate until spec and client tests prove it, and with legacy expectations on record (the deployment smoke workflow asserts status codes). (2) CLIENT RENDERING: the strings themselves are still client-produced, still unexplained by any code here at three refs — that fact stands. Security posture unchanged: fail-closed auth, typed denials, no existence oracle, zero content leakage — investigation targets representation, never permission. The observation is reproducible on demand by any wrong-scope tool call through the Chat surface.
 
 ## Bounds, reuse, what was deliberately NOT done
 
