@@ -22,7 +22,7 @@ use lighting_store_d1::BatchRefusal;
 /// Server-side MCP protocol version the worker speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 pub const SERVER_NAME: &str = "lantern-keeper-mcp";
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Normalised scope type shared with the native engine.
 pub type Scope = std::collections::BTreeMap<String, String>;

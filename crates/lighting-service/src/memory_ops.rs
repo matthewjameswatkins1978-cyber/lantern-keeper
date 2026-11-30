@@ -2,18 +2,14 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use lighting_core::{
-    Memory, MemoryId, MemoryKind, MemoryRepository, MemoryRepositoryError, MemorySearchQuery,
-    NewMemory, ProjectId,
+    MAX_RANKED_ROWS, Memory, MemoryId, MemoryKind, MemoryRepository, MemoryRepositoryError,
+    MemorySearchQuery, NewMemory, ProjectId,
 };
 
 use crate::memory_dto::{
     ContextResponse, RecallResponse, RememberRequest, RetrievalTrace, SupersedeResponse,
 };
 use crate::source_dto::ApiError;
-
-/// Upper bound for ranked phrase-search candidates. Phrase-less enumeration
-/// (git-mirror export, bridge live fetch) is deliberately NOT bounded.
-const MAX_RECALL_CANDIDATES: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryOperationError {
@@ -101,27 +97,34 @@ impl MemoryService {
         let phrase = phrase
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        // Ranked phrase searches are bounded candidates (top-k, disclosed via
-        // `truncated`); phrase-less enumeration stays COMPLETE because the
-        // git-mirror export (scripts/lantern_git_export.py) and the bridge's
-        // fetch_live_memory both depend on receiving every row.
-        let bound = phrase.as_ref().map(|_| MAX_RECALL_CANDIDATES + 1);
         let query = MemorySearchQuery {
             project_id,
             phrase: phrase.clone(),
             include_inactive,
             as_of,
-            limit: bound,
+            limit: None,
         };
-        let mut memories = self
-            .repo
-            .search(&query)
-            .await
-            .map_err(map_repository_error)?;
-        let truncated = memories.len() > MAX_RECALL_CANDIDATES;
-        if truncated {
-            memories.truncate(MAX_RECALL_CANDIDATES);
-        }
+        let (memories, truncated, channel, ranked_lanes) = if phrase.is_some() {
+            let ranked = self
+                .repo
+                .search_ranked(&query, MAX_RANKED_ROWS)
+                .await
+                .map_err(map_repository_error)?;
+            let (memories, lanes): (Vec<_>, Vec<_>) = ranked
+                .hits
+                .into_iter()
+                .map(|hit| (hit.memory, hit.lane))
+                .unzip();
+            (memories, ranked.truncated, "native-ranked", lanes)
+        } else {
+            // The git export and the bridge depend on complete enumeration.
+            let memories = self
+                .repo
+                .search(&query)
+                .await
+                .map_err(map_repository_error)?;
+            (memories, false, "lexical-project-status", Vec::new())
+        };
         let ids: Vec<String> = memories
             .iter()
             .map(|memory| memory.id.to_string())
@@ -136,7 +139,8 @@ impl MemoryService {
                 query: phrase,
                 candidate_memory_ids: ids.clone(),
                 selected_memory_ids: ids,
-                channel: "lexical-project-status".to_owned(),
+                channel: channel.to_owned(),
+                ranked_lanes,
             },
         })
     }

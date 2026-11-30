@@ -9,6 +9,8 @@ use lighting_core::{
 use surrealdb::types::{Datetime, Object, RecordId, RecordIdKey, ToSql};
 use thiserror::Error;
 
+pub use lighting_core::{RankedLane, RankedMemories, RankedMemory};
+
 use crate::connection::SurrealStore;
 
 #[derive(Debug, Error)]
@@ -64,7 +66,7 @@ fn refuse_statements(
 /// Upper bound on rows any one ranked lane may return. The lane is a bounded
 /// read, not an enumeration: `search` keeps the complete-enumeration contract
 /// that export depends on, and this path must never be mistaken for it.
-pub const MAX_RANKED_ROWS: usize = 64;
+pub use lighting_core::MAX_RANKED_ROWS;
 
 /// What the full-text index actually indexes. `content` alone would miss a
 /// query that names the kind, and `SCHEMAFULL` rejects unknown fields, so the
@@ -88,48 +90,6 @@ fn scoped_predicates(query: &MemorySearchQuery) -> String {
         sql.push_str(" AND project_id = $project_id");
     }
     sql
-}
-
-/// Which lane answered a ranked read. Disclosed so a caller can tell an exact
-/// answer from a scored one instead of inferring it from position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RankedLane {
-    /// Exact content equality: precise, and never widened by a near miss.
-    Exact,
-    /// Case-insensitive literal substring: how a partial name arrives. Still
-    /// literal, so a transposition remains a miss rather than a guess.
-    Identifier,
-    /// Native BM25 over the analyzer index.
-    Bm25,
-}
-
-/// One ranked hit, with the lane that produced it.
-#[derive(Debug, Clone)]
-pub struct RankedMemory {
-    pub memory: Memory,
-    pub score: f64,
-    pub lane: RankedLane,
-}
-
-/// Bounded ranked read. `truncated` is observed from one extra fetched row, not
-/// assumed from the returned length.
-#[derive(Debug, Clone, Default)]
-pub struct RankedMemories {
-    pub hits: Vec<RankedMemory>,
-    pub truncated: bool,
-}
-
-impl RankedMemories {
-    /// Lanes that actually contributed, in the order they would appear.
-    pub fn lanes(&self) -> Vec<RankedLane> {
-        let mut lanes: Vec<RankedLane> = Vec::new();
-        for hit in &self.hits {
-            if !lanes.contains(&hit.lane) {
-                lanes.push(hit.lane);
-            }
-        }
-        lanes
-    }
 }
 
 #[derive(Clone)]
@@ -319,6 +279,14 @@ impl SurrealMemoryRepository {
 
 #[async_trait]
 impl MemoryRepository for SurrealMemoryRepository {
+    async fn search_ranked(
+        &self,
+        query: &MemorySearchQuery,
+        limit: usize,
+    ) -> Result<RankedMemories, MemoryRepositoryError> {
+        SurrealMemoryRepository::search_ranked(self, query, limit).await
+    }
+
     async fn store(&self, memory: Memory) -> Result<Memory, MemoryRepositoryError> {
         let record: Option<Object> = self
             .store

@@ -65,6 +65,9 @@ pub struct RetrievalTrace {
     pub candidate_memory_ids: Vec<String>,
     pub selected_memory_ids: Vec<String>,
     pub channel: String,
+    /// Ranked lane for each candidate ID, in the same order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ranked_lanes: Vec<lighting_core::RankedLane>,
 }
 
 #[derive(Debug, Serialize)]

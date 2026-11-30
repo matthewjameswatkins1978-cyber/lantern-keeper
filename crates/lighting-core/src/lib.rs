@@ -53,8 +53,8 @@ pub use ledger::{
     LedgerRepositoryError, LedgerRole,
 };
 pub use memory::{
-    Memory, MemoryError, MemoryKind, MemoryRepository, MemoryRepositoryError, MemorySearchQuery,
-    MemoryStatus, NewMemory,
+    MAX_RANKED_ROWS, Memory, MemoryError, MemoryKind, MemoryRepository, MemoryRepositoryError,
+    MemorySearchQuery, MemoryStatus, NewMemory, RankedLane, RankedMemories, RankedMemory,
 };
 pub use memory_path::{
     Episode, EpisodeError, EpisodeMarkerLink, EpisodeProjectLink, EpisodeTitle, Marker,
