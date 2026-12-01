@@ -17,3 +17,8 @@
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local runtime/backup artifacts never meant for the repo (reconciled 2026-12-01)
+/.lighting-backup/
+/.wrangler/
+/target-bridge-test/
