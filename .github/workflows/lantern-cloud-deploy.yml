@@ -257,6 +257,26 @@ jobs:
           NO_MATCH="$(mcp_call '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"qzxvkjwplmfrt","scope":{"project":"deploy-proof"},"limit":1}}}')"
           echo "$NO_MATCH" | jq -r '.result.content[0].text' | jq -e '.count == 0 and .results == []' >/dev/null
 
+          echo "== 12. unentitled scope -> 200 + isError typed forbidden (LK-021-B) =="
+          FORBID_PAYLOAD="$(jq -nc '{jsonrpc:"2.0",id:12,method:"tools/call",params:{name:"lantern_get_source",arguments:{scope:{"project":"lantern"},source_id:"ffff01ffff01ffff01ffff01ffff01ffff01"}}}')"
+          FORBID="$(mcp_status "$FORBID_PAYLOAD")"
+          FORBID_CODE="$(echo "$FORBID" | sed -n '1p')"
+          [ "$FORBID_CODE" = "200" ]
+          echo "$FORBID" | tail -n +2 | jq -e '.result.isError == true' >/dev/null
+          echo "$FORBID" | tail -n +2 | jq -r '.result.content[0].text' | jq -e '.typed == "forbidden"' >/dev/null
+
+          echo "== 13. in-scope unknown id -> 200 + isError typed not_found (LK-021-B) =="
+          NOTFOUND_PAYLOAD="$(jq -nc '{jsonrpc:"2.0",id:13,method:"tools/call",params:{name:"lantern_get_source",arguments:{scope:{"project":"deploy-proof"},source_id:"ffff01ffff01ffff01ffff01ffff01ffff01"}}}')"
+          NOTFOUND="$(mcp_status "$NOTFOUND_PAYLOAD")"
+          NOTFOUND_CODE="$(echo "$NOTFOUND" | sed -n '1p')"
+          [ "$NOTFOUND_CODE" = "200" ]
+          echo "$NOTFOUND" | tail -n +2 | jq -e '.result.isError == true' >/dev/null
+          echo "$NOTFOUND" | tail -n +2 | jq -r '.result.content[0].text' | jq -e '.typed == "not_found"' >/dev/null
+
+          echo "== 14. valid follow-up read after refusals =="
+          AFTER_REFUSALS="$(mcp_call '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"synthetic-1-fixed","scope":{"project":"deploy-proof"},"limit":64}}}')"
+          echo "$AFTER_REFUSALS" | jq -r '.result.content[0].text' | jq -e '.count >= 1' >/dev/null
+
           echo "MCP synthetic read/write proof: PASS (deploy ${GITHUB_SHA})"
 
       - name: D1-direct reconcile probe (counts + payload fingerprints)

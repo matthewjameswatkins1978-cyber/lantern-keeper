@@ -406,6 +406,45 @@ pub fn rpc_error(id: &Value, code: i32, message: &str, typed: &str) -> Value {
     })
 }
 
+/// LK-021-B — domain-refusal compatibility (five-shape matrix, evidence
+/// 922bad1): an authenticated tool-domain refusal must reach the model
+/// as a visible tool result. Under client-SDK error handling, today's 4xx
+/// JSON-RPC error bodies degrade to transport exceptions (TS SDK 1.32.2:
+/// `StreamableHTTPError(403/404)`, typed payload lost as message text;
+/// Python SDK v2 even re-maps a 404 to a misleading "Session terminated"),
+/// so a typed denial the model never sees defeats its purpose.
+///
+/// `forbidden` and `not_found` — the refusals an authenticated principal
+/// meets inside an entitled tool call — become an HTTP 200 tool result
+/// with `isError: true` and the typed payload verbatim (shape C of the
+/// matrix: the MCP spec asks tool execution errors to travel inside a
+/// result and reserves JSON-RPC errors for protocol failures). The local
+/// console surface (`apps/lighting` `tool_failure`) already used this
+/// representation; this reconciles the hosted worker with it.
+///
+/// Every other error returns `None`: keep the typed JSON-RPC transport
+/// envelope with its HTTP status. Authentication (401) stays genuine
+/// transport status; protocol, invalid-argument (400) and write-conflict
+/// (409) errors stay real JSON-RPC errors — permission never changes,
+/// only the refusal's representation. The non-oracle property holds: a
+/// wrong-owner id and a never-seen id both arrive as `CoreError::NotFound`
+/// and produce byte-identical results.
+pub fn domain_refusal_result(error: &CoreError) -> Option<Value> {
+    match error {
+        CoreError::Forbidden(_) | CoreError::NotFound => Some(json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "typed": error.typed(),
+                    "message": error.to_string(),
+                }).to_string()
+            }],
+            "isError": true
+        })),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool arguments
 // ---------------------------------------------------------------------------
