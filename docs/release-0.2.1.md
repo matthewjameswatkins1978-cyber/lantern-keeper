@@ -1,31 +1,18 @@
-# Lantern Keeper 0.2.1 Release (candidate `2c04a14`)
+# Lantern Keeper 0.2.1 release candidate
 
 ## What changed
-- **Domain refusal compatibility** – authenticated `Forbidden` and `NotFound` tool errors now return **HTTP 200** with a JSON‑RPC `result` containing `isError: true` and the typed payload (`{message, typed}`).
-- Authentication (`401`), other protocol errors (`400`/`409`/`500`) retain their original status and typed JSON‑RPC envelope.
-- No‑existence‑oracle preservation: a wrong‑owner id (exists in another scope) and an unknown id are byte‑identical on the wire (`CoreError::NotFound`).
-- Version bumps to `0.2.1` for `lantern-mcp-core` and `lighting‑worker` (serverInfo.version reports `0.2.1`).
-- Smoke‑pipeline steps **12‑14** added to pin the new contract; existing steps 8‑9 (revision conflict, invalid argument) remain unchanged.
 
-## Compatibility
-- Existing client SDK families (`@modelcontextprotocol/sdk` 1.32.2, `mcp` 2.3.0) now see refusals as regular tool results (`isError:true`) instead of transport‑level exceptions.
-- Clients that relied on HTTP 403/404 for domain refusals will see **200 + isError** – this is a documented trade‑off.
-- The gateway (`apps/lantern‑chatgpt`) is a byte‑passthrough; no changes required.
+- Authenticated MCP tool calls that return Forbidden or NotFound now use HTTP 200 with a JSON-RPC tool result whose `isError` flag is true and whose text payload contains `message` and `typed`. Clients that used HTTP 403 or 404 for these outcomes must read the tool result.
+- Authentication and protocol failures retain their transport statuses and typed JSON-RPC errors. The gateway continues to pass through the Worker response.
+- Hosted recall keeps relevance score first and uses whole-token phrase matches as a ranking signal. Phrase matching checks overlapping occurrences on UTF-8 boundaries. An over-budget item no longer prevents later, smaller items from being packed.
+- The deploy smoke checks the initialized server version against `lantern-mcp-core` in the candidate checkout and verifies typed refusals and a successful follow-up read.
 
-## Rollback plan
-1. **Tag the current release** (e.g. `v0.2.1‑candidate`).
-2. To revert, checkout the previous tag (`v0.2.0`) on `master` and push a fast‑forward or new branch.
-3. The smoke workflow will detect the missing steps 12‑14 and fail, preventing accidental deployment.
-4. If a hot‑fix is required, create a new candidate branch from the `v0.2.0` tag, apply only the necessary fixes, and bump the version to `0.2.2`.
+## Local Worker proof
 
-## Verification checklist (green CI)
-- `cargo fmt --all -- --check`
-- `cargo clippy -p lantern-mcp-core --all-targets -- -D warnings`
-- `cargo test -p lantern-mcp-core` (64 green, including 3 new gate tests)
-- `cargo test -p lighting-store-d1` (11 green, including `source_owner_isolation.rs`)
-- `cargo check --locked --workspace -j 2`
-- `cargo check --locked --target wasm32‑unknown‑unknown -p lighting‑worker`
-- **Synthetic Miniflare round‑trip** (forbidden, not_found, 401/400/409, follow‑up search) – already recorded.
-- **SDK legs** – TS 1.32.2 and Python 2.3.0 client checks (already recorded).
+From `apps/lighting-worker`, run `worker-build --release`. Then run `node tests/lantern_worker_source_isolation.mjs` from the repository root with Miniflare and Wrangler available on Node's module path. The proof used Miniflare `4.20260515.0`, Wrangler `4.168.0` for SQL migration parsing, and `MINIFLARE_WORKERD_PATH` pointing at workerd `2026-11-23` to support the Worker's compatibility date. The test runs the built Worker against ephemeral D1, applies the repository migrations, and uses fictional read-only principals. It checks a successful owner read, byte-identical wrong-owner and never-seen MCP response bodies with HTTP 200 and typed NotFound, and a successful follow-up read.
 
-All evidence is in the repository; no re‑run of heavy builds is needed.
+## Rollback
+
+1. Before an approved rollout, capture the active Worker version UUID and confirm that the intended fallback's bindings and schema still match the live D1 resources. Cloudflare deploy history on 1 December 2026 identifies Worker version 12, `4f2f37ed-bfc7-4732-a103-50ba7c1e0a97`, as the previously deployed, qualified scoped authentication bootstrap (Git `621d026ef366abf25ae1e21ccda8caac49a29998`). This is the documented fallback for that behavior. Version 13, `67a7d6ca-5615-4a45-a4cc-bf66046984f1`, served 0.2.0 but failed the full deploy proof at step 10, so active deployment alone does not establish qualification. [Deploy proof](https://github.com/matthewjameswatkins1978-cyber/lantern-keeper/actions/runs/46457829530)
+2. With release-owner approval, roll back the Worker to the verified compatible UUID using `wrangler rollback <VERSION_ID> --config wrangler.jsonc` from `apps/lighting-worker`. Verify the selected version serves 100% of traffic and run the fallback version's applicable health and scoped smoke checks. Worker rollback leaves D1 data and schema in place. [Cloudflare rollback guidance](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
+3. To restore the intended state in Git, open a forward revert PR based on the current default branch using `git revert` for the release changes (use `-m 1` for a merge commit). Qualify that PR before merging or deploying it. The deploy smoke runs after deployment and its failure does not roll back traffic.

@@ -14,7 +14,9 @@
 //! with the full hosted schema applied, mirroring production migrations
 //! 0001–0003.
 
-use lighting_store_d1::{SCHEMA_SQL, REMEMBER_SCHEMA_SQL, REMEMBER_ATTR_SCHEMA_SQL, SqlStatement, SqlValue, source_bytes};
+use lighting_store_d1::{
+    REMEMBER_ATTR_SCHEMA_SQL, REMEMBER_SCHEMA_SQL, SCHEMA_SQL, SqlStatement, SqlValue, source_bytes,
+};
 use rusqlite::{Connection, Result as SqlResult};
 
 /// Fictional scopes; no real project or principal is named here.
@@ -70,7 +72,9 @@ fn run(conn: &Connection, statement: &SqlStatement) -> Vec<Vec<rusqlite::types::
         })
         .collect();
     let mut prepared = conn.prepare(&statement.sql).expect("prepare");
-    let mut query = prepared.query(rusqlite::params_from_iter(params)).expect("query");
+    let mut query = prepared
+        .query(rusqlite::params_from_iter(params))
+        .expect("query");
     let mut out = Vec::new();
     while let Some(row) = query.next().expect("row") {
         let mut cells = Vec::new();
@@ -88,12 +92,19 @@ fn run(conn: &Connection, statement: &SqlStatement) -> Vec<Vec<rusqlite::types::
 #[test]
 fn owned_sources_resolve_in_their_own_scopes() {
     let conn = open_schema().expect("schema");
-    insert_owned_source(&conn, "fictional-src-alpha-owned-0001", SCOPE_ALPHA, ALPHA_MARK)
-        .expect("seed alpha");
-    insert_owned_source(&conn, SRC_BETA_OWNED, SCOPE_BETA, BETA_MARK)
-        .expect("seed beta");
+    insert_owned_source(
+        &conn,
+        "fictional-src-alpha-owned-0001",
+        SCOPE_ALPHA,
+        ALPHA_MARK,
+    )
+    .expect("seed alpha");
+    insert_owned_source(&conn, SRC_BETA_OWNED, SCOPE_BETA, BETA_MARK).expect("seed beta");
 
-    let alpha_read = run(&conn, &source_bytes("fictional-src-alpha-owned-0001", SCOPE_ALPHA));
+    let alpha_read = run(
+        &conn,
+        &source_bytes("fictional-src-alpha-owned-0001", SCOPE_ALPHA),
+    );
     assert_eq!(alpha_read.len(), 1, "owning scope resolves its source");
     let content = match &alpha_read[0][1] {
         rusqlite::types::Value::Text(text) => text.clone(),

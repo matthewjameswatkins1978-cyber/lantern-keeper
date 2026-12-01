@@ -1104,12 +1104,18 @@ fn phrase_present(payload: &str, query: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        from = start + needle.len();
-        if from >= haystack.len() {
-            break;
-        }
+        // A rejected occurrence may overlap a valid one. Advance one scalar.
+        from = start + haystack[start..].chars().next().unwrap().len_utf8();
     }
     false
+}
+
+#[cfg(test)]
+#[test]
+fn phrase_matching_checks_overlaps_at_utf8_boundaries() {
+    assert!(phrase_present("xred red red", "red red"));
+    assert!(phrase_present("xété été été", "été été"));
+    assert!(!phrase_present("xété été étéx", "été été"));
 }
 
 fn collapse_whitespace(value: &str) -> String {
