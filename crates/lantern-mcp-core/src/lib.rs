@@ -406,6 +406,45 @@ pub fn rpc_error(id: &Value, code: i32, message: &str, typed: &str) -> Value {
     })
 }
 
+/// LK-021-B — domain-refusal compatibility (five-shape matrix, evidence
+/// 922bad1): an authenticated tool-domain refusal must reach the model
+/// as a visible tool result. Under client-SDK error handling, today's 4xx
+/// JSON-RPC error bodies degrade to transport exceptions (TS SDK 1.32.2:
+/// `StreamableHTTPError(403/404)`, typed payload lost as message text;
+/// Python SDK v2 even re-maps a 404 to a misleading "Session terminated"),
+/// so a typed denial the model never sees defeats its purpose.
+///
+/// `forbidden` and `not_found` — the refusals an authenticated principal
+/// meets inside an entitled tool call — become an HTTP 200 tool result
+/// with `isError: true` and the typed payload verbatim (shape C of the
+/// matrix: the MCP spec asks tool execution errors to travel inside a
+/// result and reserves JSON-RPC errors for protocol failures). The local
+/// console surface (`apps/lighting` `tool_failure`) already used this
+/// representation; this reconciles the hosted worker with it.
+///
+/// Every other error returns `None`: keep the typed JSON-RPC transport
+/// envelope with its HTTP status. Authentication (401) stays genuine
+/// transport status; protocol, invalid-argument (400) and write-conflict
+/// (409) errors stay real JSON-RPC errors — permission never changes,
+/// only the refusal's representation. The non-oracle property holds: a
+/// wrong-owner id and a never-seen id both arrive as `CoreError::NotFound`
+/// and produce byte-identical results.
+pub fn domain_refusal_result(error: &CoreError) -> Option<Value> {
+    match error {
+        CoreError::Forbidden(_) | CoreError::NotFound => Some(json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "typed": error.typed(),
+                    "message": error.to_string(),
+                }).to_string()
+            }],
+            "isError": true
+        })),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tool arguments
 // ---------------------------------------------------------------------------
@@ -1031,6 +1070,130 @@ pub fn context_score(payload: &str, query: &str) -> u32 {
         .count() as u32
 }
 
+/// True when the whole query appears in the payload as a contiguous phrase,
+/// case-insensitively, with runs of whitespace collapsed on both sides.
+///
+/// The match must also sit on token boundaries: a partial-word hit is not a
+/// phrase. Without that rule `red otter` matches inside "A bo|red otter|.",
+/// which is how a weaker candidate beat a stronger one during review. The
+/// boundary is required only where the query itself starts or ends with an
+/// alphanumeric character, so a query that is already punctuated still matches
+/// its own punctuation.
+fn phrase_present(payload: &str, query: &str) -> bool {
+    let needle = collapse_whitespace(&query.to_lowercase());
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = collapse_whitespace(&payload.to_lowercase());
+    let left_bounded = !needle.starts_with(|ch: char| ch.is_alphanumeric());
+    let right_bounded = !needle.ends_with(|ch: char| ch.is_alphanumeric());
+    let mut from = 0usize;
+    while let Some(offset) = haystack[from..].find(&needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let left_ok = left_bounded
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        let right_ok = right_bounded
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        // A rejected occurrence may overlap a valid one. Advance one scalar.
+        from = start + haystack[start..].chars().next().unwrap().len_utf8();
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn phrase_matching_checks_overlaps_at_utf8_boundaries() {
+    assert!(phrase_present("xred red red", "red red"));
+    assert!(phrase_present("xété été été", "été été"));
+    assert!(!phrase_present("xété été étéx", "été été"));
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Ordering evidence, computed once per candidate so the comparator never
+/// re-normalises a payload, and so a key cannot disagree with itself mid-sort.
+#[derive(Debug, Clone, Copy)]
+struct RankKey {
+    phrase: bool,
+    len: usize,
+}
+
+fn rank_key(content: &str, query: &str) -> RankKey {
+    RankKey {
+        phrase: phrase_present(content, query),
+        len: content.len(),
+    }
+}
+
+/// Shared ordering for both lanes.
+///
+/// Keys, in order:
+/// 1. overlap score, descending. Relevance comes first: a phrase hit is NOT
+///    proof of better coverage, because a literal substring can straddle a word
+///    boundary and match fewer canonical tokens than a non-phrase candidate.
+///    Review disproved the earlier ordering with `red otter` against "A bored
+///    otter." (score 1) versus "The otter is red." (score 2).
+/// 2. contiguous phrase, boundary-checked — but only among candidates that
+///    already tie on score, and only ever as a tie-break;
+/// 3. shorter payload, reached only when score ties AND both candidates carry a
+///    genuine phrase: between two documents that state the cue equally well, the
+///    short one is the statement and the long one is commentary. Length never
+///    decides between candidates that do not both state the cue, and it cannot
+///    judge whether a statement is true;
+/// 4. newest canonical timestamp, kind, id — the existing total order, which
+///    keeps repeated calls over the same candidates from reordering.
+fn compare_ranked(
+    left_key: &RankKey,
+    left: &ScoredRecall,
+    right_key: &RankKey,
+    right: &ScoredRecall,
+) -> std::cmp::Ordering {
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| right_key.phrase.cmp(&left_key.phrase))
+        .then_with(|| {
+            if left_key.phrase && right_key.phrase {
+                left_key.len.cmp(&right_key.len)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
+        .then_with(|| {
+            left.candidate
+                .kind
+                .as_str()
+                .cmp(right.candidate.kind.as_str())
+        })
+        .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+}
+
+/// Sort a scored set with the shared key order, computing each candidate's
+/// evidence once rather than per comparison.
+fn rank_scored(mut scored: Vec<ScoredRecall>, query: &str) -> Vec<ScoredRecall> {
+    let mut keyed: Vec<(RankKey, ScoredRecall)> = scored
+        .drain(..)
+        .map(|scored| (rank_key(&scored.candidate.content, query), scored))
+        .collect();
+    keyed.sort_by(|(left_key, left), (right_key, right)| {
+        compare_ranked(left_key, left, right_key, right)
+    });
+    keyed.into_iter().map(|(_, scored)| scored).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Recall lanes
 // ---------------------------------------------------------------------------
@@ -1109,7 +1272,7 @@ pub fn rank_recall(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,
 ) -> Vec<ScoredRecall> {
-    let mut scored: Vec<ScoredRecall> = candidates
+    let scored: Vec<ScoredRecall> = candidates
         .into_iter()
         .map(|candidate| ScoredRecall {
             score: context_score(&candidate.content, query),
@@ -1118,20 +1281,7 @@ pub fn rank_recall(
         })
         .filter(|scored| scored.score > 0)
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
-            .then_with(|| {
-                left.candidate
-                    .kind
-                    .as_str()
-                    .cmp(right.candidate.kind.as_str())
-            })
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
-    });
-    scored
+    rank_scored(scored, query)
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,7 +1395,7 @@ pub fn rank_recall_fuzzy(
     query: &str,
 ) -> Vec<ScoredRecall> {
     let query_tokens = lighting_core::lexical::context_tokens(query);
-    let mut scored: Vec<ScoredRecall> = candidates
+    let scored: Vec<ScoredRecall> = candidates
         .into_iter()
         .filter_map(|candidate| {
             let candidate_tokens = lighting_core::lexical::context_tokens(&candidate.content);
@@ -1273,20 +1423,7 @@ pub fn rank_recall_fuzzy(
             })
         })
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
-            .then_with(|| {
-                left.candidate
-                    .kind
-                    .as_str()
-                    .cmp(right.candidate.kind.as_str())
-            })
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
-    });
-    scored
+    rank_scored(scored, query)
 }
 
 /// Result of assembling a bounded context pack from ranked candidates.
@@ -1309,39 +1446,23 @@ impl RecallPack {
     }
 }
 
-/// Assemble a bounded context pack. Selection stops at the first candidate
-/// that would exceed either budget, exactly like the existing hosted budget
-/// rule, so item order matches what the caller sees.
+/// Assemble a bounded context pack.
+///
+/// The item budget stops selection (nothing further can fit by count), but a
+/// candidate that exceeds the *token* budget is skipped rather than treated as
+/// the end of the list: an oversized top hit used to hide every smaller hit
+/// behind it, returning zero items at a one-item budget. The budgets stay hard
+/// and `truncated` still reports the cut, so the caller is told rather than
+/// quietly short-changed.
 pub fn assemble_context(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,
     item_budget: usize,
     token_budget: usize,
 ) -> RecallPack {
-    let ranked = rank_recall(candidates, query);
-    let candidate_count = ranked.len();
-    let mut items = Vec::new();
-    let mut estimated_tokens = 0usize;
-    let mut truncated = false;
-    for scored in ranked {
-        if items.len() >= item_budget {
-            truncated = true;
-            break;
-        }
-        let item_tokens = scored.candidate.content.len() / 4 + 24;
-        if estimated_tokens + item_tokens > token_budget {
-            truncated = true;
-            break;
-        }
-        estimated_tokens += item_tokens;
-        items.push(scored);
-    }
-    RecallPack {
-        items,
-        estimated_tokens,
-        truncated,
-        candidate_count,
-    }
+    // One budgeting authority: the exact and typo passes share `pack_ranked`,
+    // so they cannot disagree about what fits.
+    pack_ranked(rank_recall(candidates, query), item_budget, token_budget)
 }
 
 /// Assemble a context pack, falling back to bounded typo tolerance only when
@@ -1383,8 +1504,14 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
         }
         let item_tokens = scored.candidate.content.len() / 4 + 24;
         if estimated_tokens + item_tokens > token_budget {
+            // Skip, never stop. Stopping here is what let one oversized top hit
+            // hide every smaller hit behind it: an item_budget of 1 with a 512
+            // token budget returned ZERO items, and `truncated` claimed the
+            // budget had cut the pack while nothing had been offered at all.
+            // The budget stays hard — this candidate is refused — and the flag
+            // still reports that selection was cut.
             truncated = true;
-            break;
+            continue;
         }
         estimated_tokens += item_tokens;
         items.push(scored);

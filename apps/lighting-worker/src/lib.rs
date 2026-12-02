@@ -19,12 +19,12 @@ use lantern_mcp_core::authenticate_deploy_proof;
 use lantern_mcp_core::{
     ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
     SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, assemble_context_fallback,
-    authenticate, canonical_from_millis, classify_d1_error, deterministic_id, escape_like,
-    from_batch_refusal, fuzzy_probe_patterns, load_credentials, merge_belief_payload,
-    parse_client_msg, parse_context, parse_correct, parse_get_source, parse_list_notes,
-    parse_remember, parse_search, parse_why, payload_hash, rank_recall, rank_recall_fuzzy,
-    recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex, source_span,
-    tool_catalog,
+    authenticate, canonical_from_millis, classify_d1_error, deterministic_id,
+    domain_refusal_result, escape_like, from_batch_refusal, fuzzy_probe_patterns, load_credentials,
+    merge_belief_payload, parse_client_msg, parse_context, parse_correct, parse_get_source,
+    parse_list_notes, parse_remember, parse_search, parse_why, payload_hash, rank_recall,
+    rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
+    source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -122,12 +122,25 @@ async fn serve(mut req: Request, env: Env) -> Result<Response> {
             match call_tool(&env, &principal, &name, &arguments).await {
                 Ok(payload) => json_ok(&rpc_result(&id, tool_result(payload.to_string(), false))),
                 Err(error) => {
-                    // Documented contract (smoke): typed refusals carry their
-                    // HTTP status in the JSON-RPC error body.
-                    json_status(
-                        &rpc_error(&id, error.rpc_code(), &error.to_string(), error.typed()),
-                        error.http_status(),
-                    )
+                    // LK-021-B: authenticated tool-domain refusals
+                    // (forbidden, not_found) surface as HTTP 200 +
+                    // `result.isError` with the typed payload verbatim,
+                    // so client SDKs show the model a typed denial instead
+                    // of a transport exception or a misleading
+                    // "Session terminated" label. Authentication (401),
+                    // protocol, invalid-argument (400) and write-conflict
+                    // (409) errors keep the documented typed JSON-RPC
+                    // transport contract below.
+                    if let Some(result) = domain_refusal_result(&error) {
+                        json_ok(&rpc_result(&id, result))
+                    } else {
+                        // Documented contract (smoke): typed errors carry
+                        // their HTTP status in the JSON-RPC error body.
+                        json_status(
+                            &rpc_error(&id, error.rpc_code(), &error.to_string(), error.typed()),
+                            error.http_status(),
+                        )
+                    }
                 }
             }
         }
