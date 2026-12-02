@@ -15,18 +15,17 @@
 //!   never in the storage namespace;
 //! * tokens and memory content are never logged.
 
+use lantern_mcp_core::authenticate_deploy_proof;
 use lantern_mcp_core::{
     ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
     SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, assemble_context_fallback,
-    authenticate,
-    canonical_from_millis, classify_d1_error, deterministic_id, domain_refusal_result,
-    escape_like, from_batch_refusal, load_credentials, merge_belief_payload, parse_client_msg,
-    parse_context, parse_correct,
-    parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
-    fuzzy_probe_patterns, rank_recall, rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
+    authenticate, canonical_from_millis, classify_d1_error, deterministic_id,
+    domain_refusal_result, escape_like, from_batch_refusal, fuzzy_probe_patterns, load_credentials,
+    merge_belief_payload, parse_client_msg, parse_context, parse_correct, parse_get_source,
+    parse_list_notes, parse_remember, parse_search, parse_why, payload_hash, rank_recall,
+    rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
     source_span, tool_catalog,
 };
-use lantern_mcp_core::authenticate_deploy_proof;
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
 use worker::*;
@@ -36,6 +35,7 @@ const SCHEMA_VERSION_SQL: &str = "SELECT value FROM schema_meta WHERE key = 'sch
 
 const CREDENTIALS_SECRET: &str = "LANTERN_MCP_CREDENTIALS";
 const PROJECT_CREDENTIALS_SECRET: &str = "LANTERN_MCP_PROJECT_CREDENTIALS";
+const ENROLLMENT_CREDENTIALS_SECRET: &str = "LANTERN_MCP_ENROLLMENT_CREDENTIALS";
 const DEPLOY_PROOF_HASH_SECRET: &str = "LANTERN_MCP_DEPLOY_PROOF_SHA256";
 const D1_BINDING: &str = "LANTERN_DB";
 
@@ -184,8 +184,66 @@ async fn authenticate_request(
     if let Ok(principal) = authenticate(&project_entries, token) {
         return Ok(principal);
     }
-    let proof_hash = env.secret(DEPLOY_PROOF_HASH_SECRET).map_err(|_| CoreError::Auth)?;
-    authenticate_deploy_proof(&proof_hash.to_string(), token)
+    if let Ok(proof_hash) = env.secret(DEPLOY_PROOF_HASH_SECRET)
+        && let Ok(principal) = authenticate_deploy_proof(&proof_hash.to_string(), token)
+    {
+        return Ok(principal);
+    }
+    let enrollment = env
+        .secret(ENROLLMENT_CREDENTIALS_SECRET)
+        .map_err(|_| CoreError::Auth)?;
+    authenticate_enrollment(&enrollment.to_string(), token)
+}
+
+fn authenticate_enrollment(secret: &str, token: &str) -> Result<Principal, CoreError> {
+    let entries = load_credentials(secret).map_err(|_| CoreError::Auth)?;
+    if entries.iter().any(|entry| entry.workshop_steward) {
+        return Err(CoreError::Auth);
+    }
+    authenticate(&entries, token)
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_accepts_only_the_configured_read_scope() {
+        let token = "synthetic-enrollment-token";
+        let secret = json!({"credentials":[{
+            "principal":"synthetic-personal",
+            "token_sha256": lantern_mcp_core::hex_digest(token.as_bytes()),
+            "scopes":[{"project":"synthetic-personal"}],
+            "permissions":["read"]
+        }]});
+        let principal = authenticate_enrollment(&secret.to_string(), token).unwrap();
+        assert!(principal.can_read);
+        assert!(!principal.can_write);
+        assert!(!principal.workshop_steward);
+        let personal = [("project".into(), "synthetic-personal".into())]
+            .into_iter()
+            .collect();
+        let unrelated = [("project".into(), "unrelated".into())]
+            .into_iter()
+            .collect();
+        assert!(lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&personal)).is_ok());
+        assert!(
+            lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&unrelated)).is_err()
+        );
+        assert!(lantern_mcp_core::authorize(&principal, Tool::Remember, Some(&personal)).is_err());
+        assert_eq!(
+            principal.scopes,
+            [[("project".into(), "synthetic-personal".into())]
+                .into_iter()
+                .collect()]
+        );
+        assert!(authenticate_enrollment(&secret.to_string(), "unregistered").is_err());
+        assert!(authenticate_enrollment("malformed", token).is_err());
+
+        let mut steward = secret;
+        steward["credentials"][0]["workshop_steward"] = json!(true);
+        assert!(authenticate_enrollment(&steward.to_string(), token).is_err());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -259,8 +317,10 @@ async fn call_tool(
                         &store::search_memory_notes(&scope_hash, &probe, store::MAX_CANDIDATES),
                     )
                     .await?;
-                    let probe_ranked =
-                        rank_recall_fuzzy(recall_candidates(&probe_beliefs, &probe_notes), &args.query);
+                    let probe_ranked = rank_recall_fuzzy(
+                        recall_candidates(&probe_beliefs, &probe_notes),
+                        &args.query,
+                    );
                     if !probe_ranked.is_empty() {
                         ranked = probe_ranked;
                         capped = lanes_capped(&probe_beliefs, &probe_notes);
