@@ -382,6 +382,10 @@ pub struct RememberInput {
 /// Statement 1 (source) uses INSERT ... ON CONFLICT DO NOTHING: the same
 /// bytes re-remembered resolve to the same source row instead of failing.
 /// Statements 2-3 carry the write's identity and abort duplicates.
+/// Statement 4 is the mutation receipt inside the same boundary, so a
+/// remember carries durable proof exactly like a correction (LK pairing
+/// repair gate): `staged` counts the one governed domain write (the
+/// memory row); receipts are bookkeeping, not staged.
 pub fn build_remember_batch(w: &RememberInput) -> Result<Vec<SqlStatement>, BatchRefusal> {
     if w.content.trim().is_empty() {
         return Err(BatchRefusal::BlankContent);
@@ -424,6 +428,18 @@ pub fn build_remember_batch(w: &RememberInput) -> Result<Vec<SqlStatement>, Batc
                 w.idempotency_key.clone().into(),
                 w.payload_hash.clone().into(),
                 w.result_json.clone().into(),
+                w.accepted_at.clone().into(),
+            ],
+        ),
+        SqlStatement::new(
+            "INSERT INTO mutation_receipt (receipt_id, envelope_version, principal, scope_hash, payload_hash, staged, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                w.receipt_id.clone().into(),
+                WRITE_ENVELOPE_VERSION.into(),
+                w.principal.clone().into(),
+                w.scope_hash.clone().into(),
+                w.payload_hash.clone().into(),
+                1i64.into(),
                 w.accepted_at.clone().into(),
             ],
         ),

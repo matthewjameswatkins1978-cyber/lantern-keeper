@@ -233,6 +233,58 @@ pub fn retire_pairing_credential(
     }
 }
 
+/// Current registry revision: sha256 of the exact registry text. Callers
+/// read this before mutating and hand it back as the fencing token, so a
+/// concurrent writer is detected instead of silently clobbered.
+pub fn registry_revision(registry_json: &str) -> String {
+    crate::sha256_hex(registry_json)
+}
+
+/// Fail closed unless `registry_json` still hashes to the revision the
+/// caller based its intent on. A stale caller gets `RevisionConflict` with
+/// the registry untouched and retries by re-reading, re-basing its intent,
+/// and re-applying; retrying an already-applied intent is byte-identical
+/// (`Unchanged`), so crash/retry reconciliation converges without a
+/// second authority.
+fn check_registry_revision(
+    registry_json: &str,
+    expected_revision_sha256: &str,
+) -> Result<(), CoreError> {
+    if registry_revision(registry_json).eq_ignore_ascii_case(expected_revision_sha256) {
+        Ok(())
+    } else {
+        Err(CoreError::RevisionConflict)
+    }
+}
+
+/// Revision-fenced upsert: the LK-owned provider control-plane entry point
+/// for Secret Hatch orchestration (no manual registry edits, no owner
+/// handling of raw secrets or hashes beyond the opaque fencing token).
+/// SH calls this from one high-level operation and installs the returned
+/// text through its own staging path; the Worker re-reads the secret per
+/// request, so the grant converges on the next call with the same bearer.
+pub fn upsert_pairing_credential_fenced(
+    registry_json: &str,
+    intent: &CredentialEntry,
+    expected_revision_sha256: &str,
+) -> Result<(String, UpsertOutcome), CoreError> {
+    check_registry_revision(registry_json, expected_revision_sha256)?;
+    upsert_pairing_credential(registry_json, intent)
+}
+
+/// Revision-fenced retire: same fencing contract as the fenced upsert.
+/// Retiring an already-absent pair still returns `AlreadyAbsent`, so a
+/// retried retire after a crash converges instead of failing.
+pub fn retire_pairing_credential_fenced(
+    registry_json: &str,
+    token_sha256: &str,
+    principal: &str,
+    expected_revision_sha256: &str,
+) -> Result<(String, RetireOutcome), CoreError> {
+    check_registry_revision(registry_json, expected_revision_sha256)?;
+    retire_pairing_credential(registry_json, token_sha256, principal)
+}
+
 /// Serialise an intent to canonical registry JSON: lowercase digest, every
 /// struct field present. Identical intents always serialise identically,
 /// which is what makes upsert idempotency byte-exact.
@@ -685,6 +737,75 @@ mod tests {
             super::verify_pairing_credential(&flat, "not-the-bearer"),
             Err(CoreError::Auth)
         ));
+    }
+
+    #[test]
+    fn fenced_upsert_applies_on_fresh_revision() {
+        let seed = seed_registry();
+        let revision = super::registry_revision(&seed);
+        let (next, outcome) = super::upsert_pairing_credential_fenced(
+            &seed,
+            &intent(BEARER, vec![grant(LANTERN, &["read"])]),
+            &revision,
+        )
+        .expect("fenced upsert");
+        assert_eq!(outcome, UpsertOutcome::Applied);
+        let verified = super::verify_pairing_credential(&next, BEARER).expect("verify");
+        assert_eq!(verified.principal, PRINCIPAL);
+    }
+
+    #[test]
+    fn stale_revision_fails_closed_and_leaves_registry_untouched() {
+        let seed = seed_registry();
+        let (fresh, _) = super::upsert_pairing_credential(
+            &seed,
+            &intent(BEARER, vec![grant(LANTERN, &["read"])]),
+        )
+        .expect("setup");
+        // The fencing token was read before the concurrent write landed.
+        let stale = super::registry_revision(&seed);
+        let error = super::upsert_pairing_credential_fenced(
+            &fresh,
+            &intent("another-bearer", vec![grant(LANTERN, &["read"])]),
+            &stale,
+        )
+        .expect_err("stale fencing token must fail closed");
+        assert!(matches!(error, CoreError::RevisionConflict));
+        // Retrying the already-applied intent with a fresh token converges
+        // byte-identically instead of duplicating.
+        let (retry, outcome) = super::upsert_pairing_credential_fenced(
+            &fresh,
+            &intent(BEARER, vec![grant(LANTERN, &["read"])]),
+            &super::registry_revision(&fresh),
+        )
+        .expect("retry");
+        assert_eq!(outcome, UpsertOutcome::Unchanged);
+        assert_eq!(retry, fresh);
+    }
+
+    #[test]
+    fn fenced_retire_converges_on_retry() {
+        let seed = seed_registry();
+        let (paired, _) = super::upsert_pairing_credential(
+            &seed,
+            &intent(BEARER, vec![grant(LANTERN, &["read"])]),
+        )
+        .expect("setup");
+        let digest = hex_digest(BEARER.as_bytes());
+        let revision = super::registry_revision(&paired);
+        let (retired, outcome) =
+            super::retire_pairing_credential_fenced(&paired, &digest, PRINCIPAL, &revision)
+                .expect("retire");
+        assert_eq!(outcome, RetireOutcome::Removed);
+        // Crash after commit, retry with a fresh token: already absent.
+        let (_, outcome) = super::retire_pairing_credential_fenced(
+            &retired,
+            &digest,
+            PRINCIPAL,
+            &super::registry_revision(&retired),
+        )
+        .expect("retry");
+        assert_eq!(outcome, RetireOutcome::AlreadyAbsent);
     }
 
     #[test]

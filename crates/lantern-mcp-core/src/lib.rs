@@ -27,8 +27,9 @@ use lighting_store_d1::BatchRefusal;
 pub mod pairing;
 
 pub use pairing::{
-    RetireOutcome, ScopeGrant, UpsertOutcome, VerifiedPairing, retire_pairing_credential,
-    upsert_pairing_credential, verify_pairing_credential,
+    RetireOutcome, ScopeGrant, UpsertOutcome, VerifiedPairing, registry_revision,
+    retire_pairing_credential, retire_pairing_credential_fenced, upsert_pairing_credential,
+    upsert_pairing_credential_fenced, verify_pairing_credential,
 };
 
 /// Server-side MCP protocol version the worker speaks.
