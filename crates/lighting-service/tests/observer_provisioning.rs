@@ -6,17 +6,22 @@
 //! 2. direct source reads succeed inside the provisioned scope;
 //! 3. mutations are denied for observer credentials and non-read-only
 //!    provisioning is refused before any grant exists;
-//! 4. a revoked observer credential is denied.
+//! 4. a revoked observer credential is denied;
+//! 5. suspended/retired/expired Switchboard credentials are ineligible and
+//!    a grant can never outlive its credential's expiresAt.
 
 use std::{path::PathBuf, sync::Arc};
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use lighting_core::{
     AuthorityCheck, AuthorityDecision, AuthorityRequest, AuthorityScope, DenyReason, NewSource,
-    Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
+    PrincipalId, Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
 };
 use lighting_service::AuthorityService;
-use lighting_service::observer::{self, ObserverReadError, SwitchboardObserverClaim};
+use lighting_service::observer::{
+    self, ObserverReadError, SwitchboardAccountState, SwitchboardObserverClaim,
+    VerifiedObserverClaim,
+};
 use lighting_store_surreal::{StoreConfig, SurrealSourceRepository, SurrealStore};
 use uuid::Uuid;
 
@@ -56,7 +61,13 @@ fn nisaba_claim() -> SwitchboardObserverClaim {
         project_id: NISABA_PROJECT.to_owned(),
         role: "observer".to_owned(),
         scopes: vec!["read".to_owned()],
+        state: SwitchboardAccountState::Active,
+        expires_at: None,
     }
+}
+
+fn verified(claim: &SwitchboardObserverClaim) -> VerifiedObserverClaim {
+    claim.verify(Utc::now()).unwrap()
 }
 
 async fn provision(
@@ -64,7 +75,7 @@ async fn provision(
     claim: &SwitchboardObserverClaim,
 ) -> lighting_core::AuthorityGrant {
     let session = service
-        .open_control_session(lighting_core::PrincipalId::new("human:lucy-gate").unwrap())
+        .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
         .await;
     observer::provision_observer(
         service,
@@ -85,7 +96,7 @@ async fn ledger_read_decision(
     let check = AuthorityCheck {
         request: AuthorityRequest {
             action_id: format!("audit-{}", Uuid::new_v4().simple()),
-            principal_id: claim.principal_id().unwrap(),
+            principal_id: verified(claim).principal_id().unwrap(),
             capability_id: observer::OBSERVER_READ_CAPABILITY.to_owned(),
             capability_version: observer::OBSERVER_CAPABILITY_VERSION.to_owned(),
             scope: AuthorityScope::from_pairs([
@@ -124,7 +135,7 @@ async fn foreign_scope_read_is_denied_against_a_populated_ledger() {
         AuthorityDecision::Allow { .. }
     ));
     assert!(
-        observer::authorize_observer_read(&service, &claim, NISABA_PROJECT)
+        observer::authorize_observer_read(&service, &verified(&claim), NISABA_PROJECT)
             .await
             .is_ok()
     );
@@ -137,7 +148,7 @@ async fn foreign_scope_read_is_denied_against_a_populated_ledger() {
         }
     );
     assert!(matches!(
-        observer::authorize_observer_read(&service, &claim, FOREIGN_PROJECT).await,
+        observer::authorize_observer_read(&service, &verified(&claim), FOREIGN_PROJECT).await,
         Err(ObserverReadError::Denied(_))
     ));
 }
@@ -166,7 +177,7 @@ async fn direct_source_reads_succeed_inside_scope_and_fail_outside() {
 
     let gate = observer::ObserverSourceReadGate::new(Arc::new(service), sources);
     let read = gate
-        .read_source(&claim, NISABA_PROJECT, stored.id())
+        .read_source(&verified(&claim), NISABA_PROJECT, stored.id())
         .await
         .unwrap();
     assert_eq!(read.id(), stored.id());
@@ -177,7 +188,9 @@ async fn direct_source_reads_succeed_inside_scope_and_fail_outside() {
     );
 
     // The same direct read for a foreign project never touches the store.
-    let foreign = gate.read_source(&claim, FOREIGN_PROJECT, stored.id()).await;
+    let foreign = gate
+        .read_source(&verified(&claim), FOREIGN_PROJECT, stored.id())
+        .await;
     assert!(matches!(foreign, Err(ObserverReadError::Denied(_))));
 }
 
@@ -192,7 +205,7 @@ async fn mutations_are_denied_and_non_read_only_provisioning_is_refused() {
     let mutation_check = AuthorityCheck {
         request: AuthorityRequest {
             action_id: format!("audit-{}", Uuid::new_v4().simple()),
-            principal_id: claim.principal_id().unwrap(),
+            principal_id: verified(&claim).principal_id().unwrap(),
             capability_id: "lantern.remember".to_owned(),
             capability_version: "1".to_owned(),
             scope: AuthorityScope::from_pairs([
@@ -214,7 +227,7 @@ async fn mutations_are_denied_and_non_read_only_provisioning_is_refused() {
     // The HTTP mutation surface accepts only grant/revocation intent; the
     // control-plane issue path validates the rest. Fail-closed issuance:
     let session = service
-        .open_control_session(lighting_core::PrincipalId::new("human:lucy-gate").unwrap())
+        .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
         .await;
     let mut widened = claim.clone();
     widened.role = "agent".to_owned();
@@ -254,7 +267,7 @@ async fn revoked_observer_credential_is_denied() {
     let claim = nisaba_claim();
     let grant = provision(&service, &claim).await;
     assert!(
-        observer::authorize_observer_read(&service, &claim, NISABA_PROJECT)
+        observer::authorize_observer_read(&service, &verified(&claim), NISABA_PROJECT)
             .await
             .is_ok()
     );
@@ -262,7 +275,7 @@ async fn revoked_observer_credential_is_denied() {
     // LK-side deprovisioning is independent of any Switchboard suspension:
     // the issuer revokes through the existing control-plane path.
     let session = service
-        .open_control_session(lighting_core::PrincipalId::new("human:lucy-gate").unwrap())
+        .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
         .await;
     let revocation = observer::revoke_observer(
         &service,
@@ -282,7 +295,7 @@ async fn revoked_observer_credential_is_denied() {
         }
     );
     assert!(matches!(
-        observer::authorize_observer_read(&service, &claim, NISABA_PROJECT).await,
+        observer::authorize_observer_read(&service, &verified(&claim), NISABA_PROJECT).await,
         Err(ObserverReadError::Denied(_))
     ));
 
@@ -307,7 +320,84 @@ async fn revoked_observer_credential_is_denied() {
     let gate = observer::ObserverSourceReadGate::new(Arc::new(service), sources);
     let any_id = stored.id().clone();
     assert!(matches!(
-        gate.read_source(&claim, NISABA_PROJECT, &any_id).await,
+        gate.read_source(&verified(&claim), NISABA_PROJECT, &any_id)
+            .await,
         Err(ObserverReadError::Denied(_))
     ));
+}
+
+#[tokio::test]
+async fn ineligible_states_and_expired_claims_are_refused_and_expiry_is_capped() {
+    let (service, _store) = service_with_store().await;
+    let now: DateTime<Utc> = Utc::now();
+
+    // Suspended and retired credentials are ineligible regardless of scopes,
+    // and no grant may exist for them.
+    for state in [
+        SwitchboardAccountState::Suspended,
+        SwitchboardAccountState::Retired,
+    ] {
+        let mut claim = nisaba_claim();
+        claim.state = state;
+        let session = service
+            .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
+            .await;
+        assert!(
+            observer::provision_observer(
+                &service,
+                &session.session_id,
+                &session.csrf_token,
+                &claim,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // An expired claim is refused, even though its role and scopes are good.
+    let mut expired = nisaba_claim();
+    expired.expires_at = Some(now - Duration::minutes(1));
+    let session = service
+        .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
+        .await;
+    assert!(
+        observer::provision_observer(
+            &service,
+            &session.session_id,
+            &session.csrf_token,
+            &expired,
+            None
+        )
+        .await
+        .is_err()
+    );
+
+    // All refusals left the ledger empty.
+    assert_eq!(service.list_grants().await.unwrap().len(), 0);
+
+    // A live credential with its own expiresAt cannot receive a grant that
+    // outlives it, even when a longer expiry is requested.
+    let mut bounded = nisaba_claim();
+    bounded.expires_at = Some(now + Duration::minutes(10));
+    let _grant = provision(&service, &bounded).await;
+    let requested = now + Duration::hours(6);
+    let session = service
+        .open_control_session(PrincipalId::new("human:lucy-gate").unwrap())
+        .await;
+    let capped = observer::provision_observer(
+        &service,
+        &session.session_id,
+        &session.csrf_token,
+        &bounded,
+        Some(requested),
+    )
+    .await
+    .unwrap();
+    assert!(capped.expires_at <= Some(bounded.expires_at.unwrap()));
+    assert_eq!(
+        service.list_grants().await.unwrap().len(),
+        2,
+        "one default-TTL grant plus one claim-capped grant"
+    );
 }
