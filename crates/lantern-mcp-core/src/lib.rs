@@ -11,13 +11,25 @@
 //!   never enters the partition key, so two principals granted the same
 //!   scope share one namespace (shared workshop visibility);
 //! * principal enters only receipt attribution and idempotency identity;
-//! * read/write policy comes from the credential's permission list.
+//! * read/write policy comes from the credential's permission list, either
+//!   flat (one set for every granted scope) or per-scope `grants` pairs
+//!   (agent pairing provider seam; see `pairing`);
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use lighting_store_d1::BatchRefusal;
+
+/// Agent pairing provider seam over the credential registry (agent pairing
+/// provider integration; contract frozen with the Secret Hatch owner,
+/// 2026-12-04).
+pub mod pairing;
+
+pub use pairing::{
+    RetireOutcome, ScopeGrant, UpsertOutcome, VerifiedPairing, retire_pairing_credential,
+    upsert_pairing_credential, verify_pairing_credential,
+};
 
 /// Server-side MCP protocol version the worker speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -36,17 +48,30 @@ pub struct CredentialsFile {
     pub credentials: Vec<CredentialEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CredentialEntry {
     /// Lower- or upper-case hex SHA-256 of the bearer token. The raw token
     /// is never stored, echoed, or logged.
     pub token_sha256: String,
     pub principal: String,
     /// Scope objects (e.g. `{"project":"smoke"}`), normalised at load.
+    /// Flat-form entries list their scopes here; per-scope `grants` entries
+    /// must not list `scopes` separately — the grants carry the scope set.
+    #[serde(default)]
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub workshop_steward: bool,
+    /// Entry-level permission set applying to every scope of the entry.
+    /// Mutually exclusive with `grants`.
+    #[serde(default)]
     pub permissions: Vec<String>,
+    /// Per-scope permission sets. Each grant names its exact LK-normalised
+    /// scope and a non-empty read/write set; the effective scope set of the
+    /// credential is exactly the granted scopes. Mutually exclusive with
+    /// `permissions`. Grant changes take effect for the next request under
+    /// the same bearer: no credential change, no reconnect.
+    #[serde(default)]
+    pub grants: Vec<ScopeGrant>,
 }
 
 /// An authenticated caller. Scope authorisation uses `scopes` alone;
@@ -58,6 +83,9 @@ pub struct Principal {
     pub workshop_steward: bool,
     pub can_read: bool,
     pub can_write: bool,
+    /// Normalised per-scope permission sets, non-empty only for credentials
+    /// using the per-scope grants form.
+    pub grants: Vec<ScopeGrant>,
 }
 
 /// Parse the credential secret. Strict: an entry with an unknown permission
@@ -70,28 +98,109 @@ pub fn load_credentials(json_text: &str) -> Result<Vec<CredentialEntry>, CoreErr
         return Err(CoreError::Unconfigured("no credentials configured".into()));
     }
     for entry in &file.credentials {
-        if entry.token_sha256.len() != 64
-            || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        validate_entry(entry)?;
+    }
+    Ok(file.credentials)
+}
+
+/// Strict per-entry validation. A malformed credential invalidates the whole
+/// configuration (fail closed), so a typo can never silently widen or
+/// narrow access.
+pub(crate) fn validate_entry(entry: &CredentialEntry) -> Result<(), CoreError> {
+    if entry.token_sha256.len() != 64 || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CoreError::Unconfigured(
+            "token_sha256 must be 64 hex chars".into(),
+        ));
+    }
+    if entry.principal.trim().is_empty() {
+        return Err(CoreError::Unconfigured(
+            "credential needs a principal".into(),
+        ));
+    }
+    let per_scope = !entry.grants.is_empty();
+    if per_scope {
+        if !entry.permissions.is_empty() {
             return Err(CoreError::Unconfigured(
-                "token_sha256 must be 64 hex chars".into(),
+                "credential must use either flat permissions or per-scope grants, not both".into(),
             ));
         }
-        if entry.principal.trim().is_empty() || (entry.scopes.is_empty() && !entry.workshop_steward)
-        {
+        if entry.workshop_steward {
             return Err(CoreError::Unconfigured(
-                "credential needs principal and at least one scope".into(),
+                "workshop steward credentials use flat permissions only".into(),
             ));
         }
-        for permission in &entry.permissions {
+    } else if entry.scopes.is_empty() && !entry.workshop_steward {
+        return Err(CoreError::Unconfigured(
+            "credential needs principal and at least one scope".into(),
+        ));
+    }
+    for permission in &entry.permissions {
+        if permission != "read" && permission != "write" {
+            return Err(CoreError::Unconfigured(format!(
+                "unknown permission '{permission}'"
+            )));
+        }
+    }
+    if !per_scope {
+        return Ok(());
+    }
+    if !entry.scopes.is_empty() {
+        return Err(CoreError::Unconfigured(
+            "grant-form credentials must not also list scopes; the grants carry them".into(),
+        ));
+    }
+    let mut seen: Vec<Scope> = Vec::new();
+    for (index, grant) in entry.grants.iter().enumerate() {
+        if grant.permissions.is_empty() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} needs at least one permission"
+            )));
+        }
+        for permission in &grant.permissions {
             if permission != "read" && permission != "write" {
                 return Err(CoreError::Unconfigured(format!(
                     "unknown permission '{permission}'"
                 )));
             }
         }
+        let mut unique = grant.permissions.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != grant.permissions.len() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} repeats a permission"
+            )));
+        }
+        let normalised = lighting_core::normalize_scope(&grant.scope).map_err(|error| {
+            CoreError::Unconfigured(format!("credential grant {index} scope: {error}"))
+        })?;
+        if seen.contains(&normalised) {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} duplicates an earlier grant scope"
+            )));
+        }
+        seen.push(normalised);
     }
-    Ok(file.credentials)
+    Ok(())
+}
+
+/// Normalised per-scope grants of an entry: scope canonicalised, permission
+/// order preserved, duplicates removed.
+pub(crate) fn normalised_grants(entry: &CredentialEntry) -> Vec<ScopeGrant> {
+    entry
+        .grants
+        .iter()
+        .map(|grant| {
+            let mut permissions = grant.permissions.clone();
+            permissions.dedup();
+            ScopeGrant {
+                scope: lighting_core::normalize_scope(&grant.scope)
+                    .unwrap_or_else(|_| grant.scope.clone()),
+                permissions,
+            }
+        })
+        .collect()
 }
 
 /// Authenticate a presented bearer token against loaded credentials.
@@ -117,6 +226,20 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         }
     }
     let entry = matched.ok_or(CoreError::Auth)?;
+    if !entry.grants.is_empty() {
+        let grants = normalised_grants(entry);
+        let scopes = grants.iter().map(|grant| grant.scope.clone()).collect();
+        return Ok(Principal {
+            principal: entry.principal.clone(),
+            scopes,
+            workshop_steward: false,
+            // Entry-level bits stay false for per-scope credentials: an
+            // unscoped authorisation must never borrow a scope's permission.
+            can_read: false,
+            can_write: false,
+            grants,
+        });
+    }
     Ok(Principal {
         principal: entry.principal.clone(),
         scopes: entry
@@ -127,6 +250,7 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         workshop_steward: entry.workshop_steward,
         can_read: entry.permissions.iter().any(|p| p == "read"),
         can_write: entry.permissions.iter().any(|p| p == "write"),
+        grants: Vec::new(),
     })
 }
 
@@ -148,6 +272,7 @@ pub fn authenticate_deploy_proof(
             )])],
             workshop_steward: false,
             permissions: vec!["read".to_owned(), "write".to_owned()],
+            grants: Vec::new(),
         }],
         presented,
     )
@@ -318,8 +443,13 @@ pub fn tool_catalog() -> Value {
 // Authorisation
 // ---------------------------------------------------------------------------
 
-/// Authorise a tool call: permission bit first, then exact normalised scope
-/// membership. A scope the credential does not list fails closed (403).
+/// Authorise a tool call: scope membership first (exact normalised scope),
+/// then the permission that scope actually carries. A scope the credential
+/// does not list fails closed (403).
+///
+/// Per-scope credentials decide the permission from the grant matching the
+/// requested scope, and from it alone; flat credentials decide from the
+/// entry-level permission bits, exactly as before the pairing seam existed.
 pub fn authorize(
     principal: &Principal,
     tool: Tool,
@@ -339,6 +469,20 @@ pub fn authorize(
             return Err(CoreError::Forbidden(
                 "scope not granted to this credential".into(),
             ));
+        }
+        if !principal.grants.is_empty() {
+            let needed = if tool.is_write() { "write" } else { "read" };
+            let granted = principal.grants.iter().any(|grant| {
+                grant.scope == normalised && grant.permissions.iter().any(|p| p == needed)
+            });
+            if !granted {
+                return Err(CoreError::Forbidden(if tool.is_write() {
+                    "credential lacks write permission for this scope".into()
+                } else {
+                    "credential lacks read permission for this scope".into()
+                }));
+            }
+            return Ok(());
         }
     }
     if tool.is_write() && !principal.can_write {

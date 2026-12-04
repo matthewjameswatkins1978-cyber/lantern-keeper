@@ -114,8 +114,36 @@ async fn ledger_read_decision(
     service.check(&check).await.unwrap()
 }
 
-#[tokio::test]
-async fn foreign_scope_read_is_denied_against_a_populated_ledger() {
+/// Name the observed constraint: real embedded SurrealKV futures in these
+/// tests poll through call chains deeper than the default 2 MiB test-thread
+/// stack can hold (observed as STATUS_STACK_OVERFLOW on Windows). Encode the
+/// stack requirement here instead of relying on ambient RUST_MIN_STACK.
+fn with_deep_stack<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let thread = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("observer provisioning test runtime")
+                .block_on(future)
+        })
+        .expect("spawn deep-stack observer provisioning test thread");
+    match thread.join() {
+        Ok(()) => {}
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+#[test]
+fn foreign_scope_read_is_denied_against_a_populated_ledger() {
+    with_deep_stack(foreign_scope_read_is_denied_against_a_populated_ledger_inner());
+}
+
+async fn foreign_scope_read_is_denied_against_a_populated_ledger_inner() {
     let (service, _store) = service_with_store().await;
     let claim = nisaba_claim();
     let grant = provision(&service, &claim).await;
@@ -153,8 +181,12 @@ async fn foreign_scope_read_is_denied_against_a_populated_ledger() {
     ));
 }
 
-#[tokio::test]
-async fn direct_source_reads_succeed_inside_scope_and_fail_outside() {
+#[test]
+fn direct_source_reads_succeed_inside_scope_and_fail_outside() {
+    with_deep_stack(direct_source_reads_succeed_inside_scope_and_fail_outside_inner());
+}
+
+async fn direct_source_reads_succeed_inside_scope_and_fail_outside_inner() {
     let (service, store) = service_with_store().await;
     let claim = nisaba_claim();
     let _grant = provision(&service, &claim).await;
@@ -194,8 +226,12 @@ async fn direct_source_reads_succeed_inside_scope_and_fail_outside() {
     assert!(matches!(foreign, Err(ObserverReadError::Denied(_))));
 }
 
-#[tokio::test]
-async fn mutations_are_denied_and_non_read_only_provisioning_is_refused() {
+#[test]
+fn mutations_are_denied_and_non_read_only_provisioning_is_refused() {
+    with_deep_stack(mutations_are_denied_and_non_read_only_provisioning_is_refused_inner());
+}
+
+async fn mutations_are_denied_and_non_read_only_provisioning_is_refused_inner() {
     let (service, _store) = service_with_store().await;
     let claim = nisaba_claim();
     let _grant = provision(&service, &claim).await;
@@ -261,8 +297,12 @@ async fn mutations_are_denied_and_non_read_only_provisioning_is_refused() {
     assert_eq!(service.list_grants().await.unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn revoked_observer_credential_is_denied() {
+#[test]
+fn revoked_observer_credential_is_denied() {
+    with_deep_stack(revoked_observer_credential_is_denied_inner());
+}
+
+async fn revoked_observer_credential_is_denied_inner() {
     let (service, store) = service_with_store().await;
     let claim = nisaba_claim();
     let grant = provision(&service, &claim).await;
@@ -326,8 +366,12 @@ async fn revoked_observer_credential_is_denied() {
     ));
 }
 
-#[tokio::test]
-async fn ineligible_states_and_expired_claims_are_refused_and_expiry_is_capped() {
+#[test]
+fn ineligible_states_and_expired_claims_are_refused_and_expiry_is_capped() {
+    with_deep_stack(ineligible_states_and_expired_claims_are_refused_and_expiry_is_capped_inner());
+}
+
+async fn ineligible_states_and_expired_claims_are_refused_and_expiry_is_capped_inner() {
     let (service, _store) = service_with_store().await;
     let now: DateTime<Utc> = Utc::now();
 
