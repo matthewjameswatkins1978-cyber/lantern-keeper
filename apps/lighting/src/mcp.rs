@@ -146,29 +146,27 @@ pub(crate) fn call_tool(
             {
                 return Err("lantern_context intent exceeds 256 characters".to_owned());
             }
-            if let Some(hints) = arguments.get("project_hints").and_then(Value::as_array) {
-                if hints.len() > 8
+            if let Some(hints) = arguments.get("project_hints").and_then(Value::as_array)
+                && (hints.len() > 8
                     || hints
                         .iter()
-                        .any(|v| v.as_str().is_none_or(|s| s.chars().count() > 128))
-                {
-                    return Err(
-                        "lantern_context accepts at most 8 project hints of 128 characters each"
-                            .to_owned(),
-                    );
-                }
+                        .any(|v| v.as_str().is_none_or(|s| s.chars().count() > 128)))
+            {
+                return Err(
+                    "lantern_context accepts at most 8 project hints of 128 characters each"
+                        .to_owned(),
+                );
             }
-            if let Some(scope) = arguments.get("scope").and_then(Value::as_object) {
-                if scope.len() > 16
+            if let Some(scope) = arguments.get("scope").and_then(Value::as_object)
+                && (scope.len() > 16
                     || scope
                         .iter()
-                        .any(|(k, v)| k.len() > 64 || v.as_str().is_none_or(|s| s.len() > 64))
-                {
-                    return Err(
-                        "lantern_context scope accepts at most 16 string entries of 64 bytes each"
-                            .to_owned(),
-                    );
-                }
+                        .any(|(k, v)| k.len() > 64 || v.as_str().is_none_or(|s| s.len() > 64)))
+            {
+                return Err(
+                    "lantern_context scope accepts at most 16 string entries of 64 bytes each"
+                        .to_owned(),
+                );
             }
             let body = json!({
                 "query": query,
