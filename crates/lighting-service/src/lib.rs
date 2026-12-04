@@ -65,7 +65,10 @@ pub use ledger_ops::LedgerService;
 pub use marker_ops::MarkerService;
 pub use marker_retrieval_ops::MarkerRetrievalService;
 pub use memory_ops::MemoryService;
-pub use observer::{ObserverReadError, ObserverSourceReadGate, SwitchboardObserverClaim};
+pub use observer::{
+    ObserverReadError, ObserverSourceReadGate, SwitchboardAccountState, SwitchboardObserverClaim,
+    VerifiedObserverClaim,
+};
 pub use project_ops::ProjectService;
 pub use project_retrieval_ops::ProjectRetrievalService;
 pub use state::AppState;
