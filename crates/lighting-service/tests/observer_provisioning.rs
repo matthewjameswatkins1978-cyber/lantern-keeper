@@ -67,7 +67,7 @@ fn nisaba_claim() -> SwitchboardObserverClaim {
 }
 
 fn verified(claim: &SwitchboardObserverClaim) -> VerifiedObserverClaim {
-    claim.verify(Utc::now()).unwrap()
+    claim.verify_now().unwrap()
 }
 
 async fn provision(

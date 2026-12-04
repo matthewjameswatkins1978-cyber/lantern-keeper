@@ -15,7 +15,14 @@
 //! Reads consult only the local authority ledger. The Switchboard
 //! identity endpoint is consulted at provisioning time by the caller,
 //! never per read: there is deliberately no per-read cross-service
-//! dependency. A Switchboard `endpointId` is never used as a Lantern
+//! dependency.
+//!
+//! Exposure window: a Switchboard-side suspension or retirement after
+//! provisioning does not stop LK reads by itself — LK-side revocation or
+//! grant expiry is what stops them. The window is bounded by the grant
+//! expiry, which is at most min(default 1h TTL, claim expiresAt).
+//!
+//! A Switchboard `endpointId` is never used as a Lantern
 //! principal directly; it is namespaced under the `swb:` prefix, and
 //! principal minting and scope construction are only reachable on
 //! [`VerifiedObserverClaim`], which is constructible exclusively through
@@ -55,6 +62,9 @@ const OBSERVER_SCOPES: [&str; 1] = ["read"];
 /// Switchboard account lifecycle state carried on an identity claim.
 /// Matches the Switchboard lifecycle vocabulary; anything but [`Self::Active`]
 /// is ineligible for provisioning or reads, regardless of role or scopes.
+// Note: `Default` is Active for ergonomic construction only; serde
+// deserialisation requires the field to be present. Never add
+// `#[serde(default)]` here — that would fail open on a missing state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SwitchboardAccountState {
@@ -130,10 +140,18 @@ impl SwitchboardObserverClaim {
         Ok(())
     }
 
-    /// The only path from a raw claim to the authority surface. A claim
-    /// accepted here yields a [`VerifiedObserverClaim`]; every other
-    /// construction is impossible.
-    pub fn verify(
+    /// The only production path from a raw claim to the authority surface.
+    /// The verification time is computed here, never taken from the caller.
+    /// A claim accepted here yields a [`VerifiedObserverClaim`]; every
+    /// other construction is impossible.
+    pub fn verify_now(&self) -> Result<VerifiedObserverClaim, AuthorityOperationError> {
+        self.verify_at(Utc::now())
+    }
+
+    /// Explicit-time variant for tests and deliberate re-checks. Hidden
+    /// from ordinary docs so new callers reach for [`Self::verify_now`].
+    #[doc(hidden)]
+    pub fn verify_at(
         &self,
         at: DateTime<Utc>,
     ) -> Result<VerifiedObserverClaim, AuthorityOperationError> {
@@ -224,7 +242,7 @@ pub async fn provision_observer(
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<lighting_core::AuthorityGrant, AuthorityOperationError> {
     let issued_at = Utc::now();
-    let verified = claim.verify(issued_at)?;
+    let verified = claim.verify_at(issued_at)?;
     let mut effective = expires_at.unwrap_or(issued_at + default_observer_grant_ttl());
     if let Some(claim_expiry) = verified.claim().expires_at {
         effective = effective.min(claim_expiry);
@@ -242,9 +260,13 @@ pub async fn provision_observer(
         .await
 }
 
-/// Revokes a provisioned observer grant through the existing authenticated
-/// control-plane path. LK-side deprovisioning is independent of any
-/// Switchboard suspension; both sides must act.
+/// Revokes a grant through the existing authenticated control-plane path.
+/// This is deliberately the generic control-plane revoke: it accepts any
+/// grant id the authenticated session is permitted to revoke, and does not
+/// itself check that the delegate principal is `swb:`-namespaced (the
+/// operation is deny-only and requires an authenticated control-plane
+/// session). LK-side deprovisioning is independent of any Switchboard
+/// suspension; both sides must act.
 pub async fn revoke_observer(
     service: &AuthorityService,
     session_id: &str,
@@ -350,42 +372,42 @@ mod tests {
         let now = at();
         let mut mutated = claim();
         mutated.role = "agent".to_owned();
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         let mut mutated = claim();
         mutated.scopes = vec!["read".to_owned(), "write".to_owned()];
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         let mut mutated = claim();
         mutated.scopes = vec!["write".to_owned()];
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         let mut mutated = claim();
         mutated.endpoint_id = "  ".to_owned();
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         // Suspended and retired credentials are ineligible regardless of
         // role or scopes.
         let mut mutated = claim();
         mutated.state = SwitchboardAccountState::Suspended;
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         let mut mutated = claim();
         mutated.state = SwitchboardAccountState::Retired;
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         let mut mutated = claim();
         mutated.state = SwitchboardAccountState::Suspended;
         mutated.role = "agent".to_owned();
         mutated.scopes = vec!["read".to_owned(), "write".to_owned()];
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
         // An expired claim is ineligible from its expiresAt onward.
         let mut mutated = claim();
         mutated.expires_at = Some(now - Duration::seconds(1));
-        assert!(mutated.verify(now).is_err());
+        assert!(mutated.verify_at(now).is_err());
 
-        assert!(claim().verify(now).is_ok());
+        assert!(claim().verify_at(now).is_ok());
     }
 
     #[test]
@@ -393,7 +415,7 @@ mod tests {
         // principal_id and scope exist only on VerifiedObserverClaim, which
         // is constructible only through verify. Compile-time enforcement is
         // the point; this asserts the verified path works and namespaces.
-        let verified = claim().verify(at()).unwrap();
+        let verified = claim().verify_at(at()).unwrap();
         let principal = verified.principal_id().unwrap();
         assert_eq!(principal.to_string(), "swb:pip");
         let scope = verified.scope().unwrap();
