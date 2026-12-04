@@ -137,3 +137,19 @@ That proves the bridge itself with a real MCP client. Other clients can use the 
 The MCP bridge is designed for local use. Do not expose the local write service as unauthenticated remote infrastructure.
 
 MCP memory access also does not create authority to execute arbitrary external effects. Lantern's authority/grant path remains a separate boundary.
+
+## Switchboard observer identity
+
+A Switchboard identity may observe Lantern memory, but only through a narrow mapping that issues one read-only Lantern authority grant. Nothing in this section adds an MCP tool: the observer gate is a service-level primitive that composes with existing source reads.
+
+A caller presents a Switchboard identity claim containing `endpointId`, `projectId`, `role`, `scopes`, `state`, and `expiresAt`. Lantern accepts it only when `role` is exactly `observer`, `scopes` is exactly `["read"]`, `state` is `active`, and the claim has not expired. Any other role, any wider scope set, a `suspended` or `retired` credential, and an expired credential are all refused before a grant exists, so a refused claim leaves the authority ledger unchanged.
+
+An accepted claim yields a verified claim object, and only that type can name a principal or a grant scope. A raw claim confers nothing, and a Switchboard `endpointId` is never a Lantern principal by itself: the delegated principal is always namespaced as `swb:<endpointId>`, and project labels are not treated as proof of membership.
+
+Provisioning issues one grant for capability `lantern.observer.source_read` version `1` with the exact scope `{project: <projectId>, access: read}`. The grant's expiry is the earlier of the requested expiry, the default one-hour bound, and the claim's own `expiresAt`, so a Lantern grant never outlives the Switchboard credential it came from. Provisioning and revocation both go through the existing authenticated control-plane path and require a control-plane session and CSRF token.
+
+Reads consult the local authority ledger only. There is no per-read call to Switchboard, and a denied observer never reaches stored content. The consequence is an explicit exposure window: a Switchboard-side suspension or retirement after provisioning does not by itself stop Lantern reads. Lantern-side revocation or grant expiry stops them, bounded by the grant expiry above. The two sides are independent, so an operator removing an observer revokes the Lantern grant as well as acting at Switchboard.
+
+The scope comparison itself is the ledger primitive's superset-tolerant match; the observer gate always requests exactly the `{project, access: read}` scope shape, so no extra key can ride along on an observer read.
+
+`crates/lighting-service/src/observer.rs` holds the mapping; `crates/lighting-service/tests/observer_provisioning.rs` proves the four contract cases — in-scope reads allowed, foreign-scope reads denied against a populated ledger, mutations and non-read-only provisioning refused, and a revoked credential denied — plus state and expiry refusal with expiry capping. No live observer is enrolled by this code, and it changes no existing permission.
