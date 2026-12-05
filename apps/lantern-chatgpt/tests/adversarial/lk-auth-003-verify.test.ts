@@ -955,3 +955,103 @@ it('never resurrects an expired or revoked grant during migration', async () => 
     await revoked.dispose();
   }
 });
+
+// ------------------------- 10. gate-4 reconnection scope (LK-AUTH-001)
+
+// A connector manifest minted before remember mode keeps asking for the
+// historic read-only name, and refusing it broke legitimate reconnection.
+// Accepting it must not become a widening path: the grant keeps exactly the
+// name that was requested, shown and approved.
+it('accepts the historic read-only scope for reconnection without widening the grant', async () => {
+  const mf = await startAt('now', { remember: true, credential: writeCredential });
+  try {
+    // Full flow with the historic name against a remember-enabled gateway.
+    const minted = await mint(mf, 'lantern:read');
+    expect(minted.scope, 'grant keeps the requested read-only scope').toBe('lantern:read');
+    expect(await toolNames(mf, minted.accessToken)).not.toContain('lantern_remember');
+    const before = upstreamCalls.length;
+    const denied = await callTool(mf, minted.accessToken, 'lantern_remember', { scope: { project: 'workshop' }, note: 'x' });
+    expect((await denied.json() as { error?: { code: number } }).error?.code).toBe(-32601);
+    expect(upstreamCalls.length, 'upstream never contacted for a remember call').toBe(before);
+    // Reads still serve, and refresh keeps the read-only scope.
+    expect((await callTool(mf, minted.accessToken, 'lantern_search', { scope: { project: 'workshop' }, query: 'q' })).status).toBe(200);
+    const renewed = await refresh(mf, { client_id: minted.clientId, refresh_token: minted.refreshToken });
+    expect(renewed.status).toBe(200);
+    expect((await renewed.json() as { scope: string }).scope).toBe('lantern:read');
+
+    // The consent page must not promise remember to a read-only request.
+    const clientId = await register(mf);
+    const { challenge } = pkce();
+    const readConsent = await on(mf, authorizeUrl({
+      client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: 'lantern:read',
+      resource, state: 's', code_challenge_method: 'S256', code_challenge: challenge,
+    }));
+    expect(readConsent.status).toBe(200);
+    const readHtml = await readConsent.text();
+    expect(readHtml).toContain('read-only memory access');
+    expect(readHtml).not.toContain('read and save memories');
+
+    // A remember request is still described as such.
+    const rememberConsent = await on(mf, authorizeUrl({
+      client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: 'lantern:read-and-remember',
+      resource, state: 's', code_challenge_method: 'S256', code_challenge: challenge,
+    }));
+    expect(rememberConsent.status).toBe(200);
+    expect(await rememberConsent.text()).toContain('read and save memories');
+
+    // Unknown scopes stay refused even with remember enabled.
+    const garbage = await on(mf, authorizeUrl({
+      client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: 'admin',
+      resource, state: 's', code_challenge_method: 'S256', code_challenge: challenge,
+    }));
+    expect(garbage.status).toBe(400);
+    expect(garbage.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
+  } finally {
+    await mf.dispose();
+  }
+});
+
+it('refuses a mixed scope request instead of granting the union', async () => {
+  // The advertised scopes_supported is a single name. A request carrying both
+  // names must be refused rather than silently approved as a union grant,
+  // otherwise one authorize request yields a grant broader than the metadata
+  // says is available.
+  const mf = await startAt('now', { remember: true, credential: writeCredential });
+  try {
+    const clientId = await register(mf);
+    const { verifier, challenge } = pkce();
+    const mixed = await on(mf, authorizeUrl({
+      client_id: clientId, redirect_uri: redirect, response_type: 'code',
+      scope: 'lantern:read lantern:read-and-remember',
+      resource, state: 's', code_challenge_method: 'S256', code_challenge: challenge,
+    }));
+    // Observe the consequence before asserting, so the finding is
+    // characterised precisely rather than merely red.
+    let grantedScope: string | null = null;
+    let rememberAvailable: boolean | null = null;
+    if (mixed.status === 200) {
+      const html = await mixed.text();
+      const cookie = mixed.headers.get('set-cookie')!.split(';')[0];
+      const handle = decodeURIComponent(html.match(/name="handle" value="([^"]+)"/)![1]);
+      const approval = await on(mf, authorizePath, form({ handle, owner }, { Cookie: cookie, Origin: origin }));
+      if (approval.status === 303) {
+        const code = new URL(approval.headers.get('location')!).searchParams.get('code')!;
+        const exchange = await on(mf, tokenPath, form({
+          grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirect,
+          code, code_verifier: verifier, resource,
+        }));
+        if (exchange.status === 200) {
+          const tokens = await exchange.json() as { access_token: string; scope: string };
+          grantedScope = tokens.scope;
+          rememberAvailable = (await toolNames(mf, tokens.access_token)).includes('lantern_remember');
+        }
+      }
+    }
+    console.info('LK-AUTH-003 mixed-scope observation: authorize=' + mixed.status +
+      ' grantedScope=' + JSON.stringify(grantedScope) + ' rememberAvailable=' + rememberAvailable);
+    expect(mixed.status, 'mixed scope request must be refused').toBe(400);
+    expect(mixed.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
+  } finally {
+    await mf.dispose();
+  }
+});
