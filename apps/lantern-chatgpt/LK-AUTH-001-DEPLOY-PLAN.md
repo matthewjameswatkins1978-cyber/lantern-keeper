@@ -38,47 +38,66 @@ deployed as Worker version `101706ab-ca42-4799-a6cd-3e6ddbb37f40` of
 ## Standing-grant rescue (verified semantics, decision for Lucy)
 
 The deployed code stamps `expiresAt` **at approval time only**; neither the
-old nor the repaired refresh path ever clears a pre-existing stamp
-(`saveGrantWithTTL` re-puts with `expiration: max(expiresAt, …)` whenever the
-field exists — verified in `@cloudflare/workers-oauth-provider` 1.2.4,
-`saveGrantWithTTL` at dist/oauth-provider.js:4608 and the refresh flow at
-~3697/3778). Rotation therefore does NOT rescue the standing grant. The same
-holds for the 90-day `clientRegistrationTTL` stamps the old code wrote at
-registration, with one exception: the provider rewrites client records on
-active token exchange, and under the repaired (`clientRegistrationTTL:
-undefined`) configuration that rewrite drops the stamp — active connectors
-self-heal on first exchange after the repair is serving.
+old nor the repaired refresh path ever clears or re-creates a pre-existing
+stamp (`saveGrantWithTTL` re-puts with `expiration: max(expiresAt, …)`
+whenever the field exists — verified in `@cloudflare/workers-oauth-provider`
+1.2.4, dist/oauth-provider.js:4608, refresh flow ~3697/3778; independently
+re-verified by the LK-AUTH-003 suite: 27/27 green at 587db91, control run
+on pre-repair source fails 7/15). Rotation therefore does NOT rescue a
+stamped grant, and an old stamp survives a migration even under the
+pre-repair code (verified: the old refresh path never re-stamps), so a
+migration performed before the deploy is durable — but between migration
+and deploy the old code's lost-response replay dedup no longer works for
+that grant (it needs `expiresAt`). **Cleanest order: deploy first, then
+migrate, connector idle.**
+
+The **8 standing `client:` records also carry 90-day registration stamps,
+and the repair does NOT heal them**: with `clientRegistrationTTL: undefined`,
+`renewClientRegistrationIfDue` returns early and `putRegisteredClient` only
+runs at registration, so pre-repair client records keep their
+`registrationExpiresAt` and KV TTL and are deleted on their original stamp
+dates (≈90 days after registration), after which the connector fails with
+`invalid_client` and needs re-registration + re-consent. This is true under
+BOTH options below — migrating those 8 records is therefore required in
+either case to make this the last re-approval ever (mission constraint: no
+deletion of existing client grants).
 
 `grant:lantern-chat:YwsCUx0kP41srMsA` refreshes only until
 **2026-12-06T22:12:37Z** (expiry minus the 60 s KV minimum), and its KV
-record auto-deletes at 2026-12-06T22:13:37Z. Two rescue options; pick one
-with the deploy authorization:
+record auto-deletes at 2026-12-06T22:13:37Z.
 
 - **Option A — one-time operator migration** (protocol drafted and pinned
-  by the LK-AUTH-003 review suite): after the repaired code is serving and
-  before 2026-12-06T22:12:37Z, rewrite the still-valid stamped records:
-  strip `expiresAt` from `grant:` records, `registrationExpiresAt` from
-  `client:` records, re-put **without** a KV TTL; never recreate a record
-  that is already absent (revoked/expired); touch nothing else. This
-  preserves the CURRENT consent and the 8 standing client registrations
-  (mission constraint: no deletion of existing client grants). Residual
-  risks, disclosed by the review: production KV record values are read and
-  rewritten by the operator tool (encrypted payloads stay encrypted; the
-  tool must never log or emit values — summary output is key names and
-  rewritten/untouched counts only), and KV read-then-write is not atomic.
-  The migration script is written only after this option is chosen, and its
-  behavior is pinned by the LK-AUTH-003 migration tests.
-- **Option B — one final re-approval** (zero new tooling, already the
-  plan's default): let the standing grant expire; after that Lucy performs
-  one final interactive re-approval through the ChatGPT connector. The
-  dynamic client re-registers; the new grant and registration are immortal
-  under the repaired configuration. This violates no mission constraint
-  (repeated authentication is forbidden *during investigation*, which is
-  over), but it does discard the standing consent and adds ~24 h of
-  connector downtime for Lucy.
+  by the LK-AUTH-003 review suite, migration tests prove each property):
+  after the repaired code is serving and before 2026-12-06T22:12:37Z,
+  rewrite the still-valid stamped records — strip `expiresAt` from `grant:`
+  records, `registrationExpiresAt` from `client:` records (the ONE field
+  only; everything else byte-identical → no scope widening), re-put
+  **without** a KV TTL. Never create a record that is already absent
+  (expired/revoked records stay gone; no resurrection — asserted 400/401).
+  This preserves the CURRENT consent and all 8 standing client
+  registrations. Residual risks, disclosed: production KV record values are
+  read and rewritten by the operator tool (encrypted payloads stay
+  encrypted; the tool never logs or emits values — summary output is key
+  names and rewritten/untouched counts only), and KV read→put is not
+  atomic — a ~1-round-trip window per record in which a concurrent grant
+  deletion could be undone by the migration write. Mitigation: run it
+  connector-idle, one record at a time, re-verify after each, record
+  pre/post key lists. The migration tool is written only after this option
+  is chosen, and its behavior is pinned by the LK-AUTH-003 migration tests.
+- **Option B — one final re-approval** (zero migration of the grant): let
+  the standing grant expire; after the deploy Lucy performs one final
+  interactive re-approval through the ChatGPT connector. The new grant is
+  immortal under the repaired configuration. This violates no mission
+  constraint (repeated authentication is forbidden *during investigation*,
+  which is over), but it discards the standing consent and adds ~24 h of
+  connector downtime for Lucy. NOTE: Option B still requires migrating the
+  8 standing `client:` records (or accepting a fresh registration),
+  because the repaired code does not heal them — otherwise the same
+  re-auth cycle returns ≈90 days later.
 
 Either way, item 6 below (25-hour no-expiration confirmation) is the
 acceptance-critical durability evidence.
+
 
 ## Deployment sequence
 
