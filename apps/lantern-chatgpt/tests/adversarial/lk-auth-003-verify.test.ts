@@ -608,6 +608,11 @@ it('serialises concurrent refreshes onto at most one successor', async () => {
     const results = await Promise.all(Array.from({ length: 6 }, () =>
       refresh(mf, { client_id: minted.clientId, refresh_token: minted.refreshToken })));
     const statuses = results.map((result) => result.status);
+    console.info('LK-AUTH-003 concurrency statuses: ' + JSON.stringify(statuses) + ' bodies=' +
+      JSON.stringify(await Promise.all(results.map(async (result) => ({
+        status: result.status,
+        error: result.status === 200 ? null : (await result.clone().json() as { error?: string }).error,
+      })))));
     // No 5xx and no ambiguous success: every outcome is either the one
     // rotated successor or a clean invalid_grant refusal.
     expect(statuses.every((status) => status === 200 || status === 400)).toBe(true);
@@ -749,5 +754,170 @@ it('denies remember on a read-and-remember grant when the gateway disables captu
     expect(await toolNames(disabled, tokens.access_token)).toContain('lantern_status');
   } finally {
     await disabled.dispose();
+  }
+});
+
+// ------------------------------- 9. migration of still-valid records (draft)
+
+// A migration is an operator action on the namespace, not worker code:
+// rewrite a stamped record without its expiry field and re-put it without a
+// KV TTL. These tests pin the protocol's safety properties. KV has no
+// compare-and-set, so the read-then-write window is NOT atomic; that is
+// reported as a residual risk rather than asserted away.
+interface MigrationResult { rewritten: string[]; untouched: string[] }
+
+const migrateDurability = async (mf: Miniflare): Promise<MigrationResult> => {
+  const kv = await mf.getKVNamespace('OAUTH_KV');
+  const rewritten: string[] = [];
+  const untouched: string[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await kv.list({ cursor });
+    for (const key of page.keys) {
+      const record = await kv.get(key.name, 'json') as Record<string, unknown> | null;
+      if (key.name.startsWith('grant:')) {
+        // An absent record means revoked or already expired: never recreate it.
+        if (!record || typeof record['expiresAt'] !== 'number') { untouched.push(key.name); continue; }
+        delete record['expiresAt'];
+        await kv.put(key.name, JSON.stringify(record));
+        rewritten.push(key.name);
+      } else if (key.name.startsWith('client:')) {
+        if (!record || typeof record['registrationExpiresAt'] !== 'number') { untouched.push(key.name); continue; }
+        delete record['registrationExpiresAt'];
+        await kv.put(key.name, JSON.stringify(record));
+        rewritten.push(key.name);
+      } else {
+        untouched.push(key.name);
+      }
+    }
+    if (page.list_complete) break;
+    cursor = page.cursor;
+  }
+  return { rewritten, untouched };
+};
+
+it('migrates a still-valid stamped grant and client without changing anything else', async () => {
+  const legacy = await startAt('now', {}, undefined, 'base-0');
+  const old = await mint(legacy);
+  const store = await snapshot(legacy);
+  await legacy.dispose();
+  const grantKey = 'grant:lantern-chat:' + old.grantId;
+  const clientKey = 'client:' + old.clientId;
+  const grantBefore = JSON.parse(store.find((entry) => entry.name === grantKey)!.value) as Record<string, unknown>;
+  const clientBefore = JSON.parse(store.find((entry) => entry.name === clientKey)!.value) as Record<string, unknown>;
+  expect(typeof grantBefore['expiresAt']).toBe('number');
+  expect(typeof clientBefore['registrationExpiresAt']).toBe('number');
+
+  const target = await startAt('now', {}, store);
+  let migratedStore: KVEntry[] = [];
+  try {
+    const migrated = await migrateDurability(target);
+    expect(migrated.rewritten).toEqual(expect.arrayContaining([grantKey, clientKey]));
+    migratedStore = await snapshot(target);
+  } finally {
+    await target.dispose();
+  }
+
+  const grantAfterEntry = migratedStore.find((entry) => entry.name === grantKey)!;
+  const clientAfterEntry = migratedStore.find((entry) => entry.name === clientKey)!;
+  const grantAfter = JSON.parse(grantAfterEntry.value) as Record<string, unknown>;
+  const clientAfter = JSON.parse(clientAfterEntry.value) as Record<string, unknown>;
+  const grantRest = { ...grantBefore };
+  delete grantRest['expiresAt'];
+  const clientRest = { ...clientBefore };
+  delete clientRest['registrationExpiresAt'];
+  // Only the expiry fields are gone: identity, scope and consent are unchanged.
+  expect(grantAfterEntry.expiration).toBeNull();
+  expect(clientAfterEntry.expiration).toBeNull();
+  expect(grantAfter['expiresAt']).toBeUndefined();
+  expect(clientAfter['registrationExpiresAt']).toBeUndefined();
+  expect(grantAfter).toEqual(grantRest);
+  expect(clientAfter).toEqual(clientRest);
+  expect(grantAfter['scope']).toEqual(grantBefore['scope']);
+
+  // The migrated records then survive 80 idle days with the original scope
+  // and the original (read-only) capability.
+  const later = await startAt('idle80', {}, migratedStore);
+  try {
+    const renewed = await refresh(later, { client_id: old.clientId, refresh_token: old.refreshToken });
+    expect(renewed.status).toBe(200);
+    const tokens = await renewed.json() as { access_token: string; scope: string };
+    expect(tokens.scope).toBe('lantern:read');
+    expect(await toolNames(later, tokens.access_token)).not.toContain('lantern_remember');
+  } finally {
+    await later.dispose();
+  }
+});
+
+it('keeps a migrated grant durable under the pre-repair code', async () => {
+  // Ordering evidence: the old worker's refresh path only ever *reads*
+  // expiresAt (and only updates it from refreshTokenIdleTTL, which is unset),
+  // so a migration performed BEFORE the repaired code is served is not
+  // undone by a refresh. Trade-off to state honestly: the old code's
+  // lost-response dedup requires expiresAt, so a migrated grant loses retry
+  // replay until the repaired code is deployed — migrate after the deploy if
+  // that window matters.
+  const legacy = await startAt('now', {}, undefined, 'base-0');
+  const old = await mint(legacy);
+  const store = await snapshot(legacy);
+  await legacy.dispose();
+  const grantKey = 'grant:lantern-chat:' + old.grantId;
+  const target = await startAt('now', {}, store, 'base-0');
+  try {
+    await migrateDurability(target);
+    const kv = await target.getKVNamespace('OAUTH_KV');
+    expect((await kv.get(grantKey, 'json') as Record<string, unknown>)['expiresAt']).toBeUndefined();
+    const renewed = await refresh(target, { client_id: old.clientId, refresh_token: old.refreshToken });
+    expect(renewed.status).toBe(200);
+    // Not re-stamped by the old worker: the migrated record stays permanent.
+    expect((await kv.get(grantKey, 'json') as Record<string, unknown>)['expiresAt']).toBeUndefined();
+    const listed = (await kv.list({ prefix: grantKey })).keys;
+    expect(listed[0].expiration ?? null).toBeNull();
+  } finally {
+    await target.dispose();
+  }
+});
+
+it('never resurrects an expired or revoked grant during migration', async () => {
+  const legacy = await startAt('now', {}, undefined, 'base-0');
+  const old = await mint(legacy);
+  const store = await snapshot(legacy);
+  await legacy.dispose();
+  const grantKey = 'grant:lantern-chat:' + old.grantId;
+
+  // Expired: the namespace already dropped the record (modelled by deleting
+  // it); migration must not recreate it.
+  const expired = await startAt('now', {}, store);
+  let expiredStore: KVEntry[] = [];
+  try {
+    const kv = await expired.getKVNamespace('OAUTH_KV');
+    await kv.delete(grantKey);
+    const result = await migrateDurability(expired);
+    expect(result.rewritten).not.toContain(grantKey);
+    expiredStore = await snapshot(expired);
+    expect(expiredStore.some((entry) => entry.name === grantKey)).toBe(false);
+  } finally {
+    await expired.dispose();
+  }
+  const afterExpiry = await startAt('now', {}, expiredStore);
+  try {
+    const refused = await refresh(afterExpiry, { client_id: old.clientId, refresh_token: old.refreshToken });
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ error: 'invalid_grant' });
+  } finally {
+    await afterExpiry.dispose();
+  }
+
+  // Revoked: same for an explicitly deleted grant.
+  const revoked = await startAt('now', {}, store);
+  try {
+    const kv = await revoked.getKVNamespace('OAUTH_KV');
+    await kv.delete(grantKey);
+    await migrateDurability(revoked);
+    const tokens = await callTool(revoked, old.accessToken, 'lantern_status');
+    expect(tokens.status).toBe(401);
+    expect((await refresh(revoked, { client_id: old.clientId, refresh_token: old.refreshToken })).status).toBe(400);
+  } finally {
+    await revoked.dispose();
   }
 });
