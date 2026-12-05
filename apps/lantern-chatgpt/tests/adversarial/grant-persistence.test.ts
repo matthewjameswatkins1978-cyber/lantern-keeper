@@ -380,6 +380,15 @@ it('remember flip: legacy read-only grants never widen; new consents do', async 
   }));
   expect(garbageScope.status).toBe(400);
   expect(garbageScope.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
+  // A request carrying BOTH names must not mint a union grant: exactly one
+  // acceptable name may be requested per authorization (review tightening).
+  const mixedScope = await fetchOn(flipped, authorizePath + '?' + new URLSearchParams({
+    client_id: minted.clientId, redirect_uri: redirect, resource, response_type: 'code',
+    scope: 'lantern:read lantern:read-and-remember',
+    code_challenge_method: 'S256', code_challenge: digest('v').digest('base64url'), state: 's',
+  }));
+  expect(mixedScope.status).toBe(400);
+  expect(mixedScope.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
   await flipped.dispose();
   // Fresh consent under the new name DOES get the remember capability.
   const remembered = await mint({ credential: stubBearerReadWrite, remember: '1' }, 'lantern:read-and-remember');

@@ -87,12 +87,15 @@ export async function routeLanternChatGptOAuth(
   // the name actually requested, and serving derives capability from the
   // grant's own scope, so the read-only name never gains remember and
   // nothing widens. When remember is disabled, the remember name stays
-  // refused (it names a capability this deployment cannot serve).
+  // refused (it names a capability this deployment cannot serve). Exactly
+  // ONE acceptable name may be requested: a request carrying both names
+  // must not mint a union grant with write capability
+  // (LK-AUTH-001 review tightening).
   const acceptableNewScopes = canRemember
     ? ['lantern:read-and-remember', 'lantern:read']
     : ['lantern:read'];
   const validScopes = (scopes: string[]) =>
-    scopes.length > 0 && scopes.every((requested) => acceptableNewScopes.includes(requested));
+    scopes.length === 1 && scopes[0] !== undefined && acceptableNewScopes.includes(scopes[0]);
   // OAuth scope names this gateway has historically issued. Standing grants
   // keep honoring the name they were consented under — refresh successors
   // are down-scoped to the grant's own scope, never widened (a
