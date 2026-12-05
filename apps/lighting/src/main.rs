@@ -325,6 +325,21 @@ fn main() -> anyhow::Result<()> {
                 },
             )
         }
+        Command::PairingVerify {
+            registry,
+            bearer_stdin,
+            json,
+        } => {
+            let url = cli.service_url.unwrap_or_else(default_service_url);
+            run_cli_command(
+                &url,
+                CliCommand::PairingVerify {
+                    registry,
+                    bearer_stdin,
+                    json,
+                },
+            )
+        }
         Command::Bridge(bridge_github::BridgeSubcommand::Github(subcmd)) => {
             init_tracing();
             let url = cli.service_url.unwrap_or_else(default_service_url);
@@ -618,6 +633,22 @@ enum Command {
         /// Source kind (default: inferred from extension).
         #[arg(long, value_parser = ["markdown", "plain_text"])]
         kind: Option<String>,
+        /// Output JSON only.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a staged hosted pairing registry locally (no service needed):
+    /// load-validate every entry with the Worker's own loader, print the
+    /// registry revision, and optionally read back effective grants for one
+    /// bearer supplied on stdin.
+    PairingVerify {
+        /// Path to the staged credentials registry JSON file.
+        #[arg(long)]
+        registry: std::path::PathBuf,
+        /// Read one bearer token from stdin (one line) and read back its
+        /// effective grants. The raw token is never printed or logged.
+        #[arg(long)]
+        bearer_stdin: bool,
         /// Output JSON only.
         #[arg(long)]
         json: bool,

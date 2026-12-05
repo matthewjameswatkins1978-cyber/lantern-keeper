@@ -2462,6 +2462,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "lantern-mcp-core",
  "lighting-core",
  "lighting-service",
  "lighting-store-d1",

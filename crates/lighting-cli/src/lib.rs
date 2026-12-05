@@ -196,7 +196,156 @@ pub fn run_cli_command(service_url: &str, command: CliCommand) -> anyhow::Result
             kind,
             json,
         } => cmd_project_add_file(&client, &project_id, &path, title, kind, json),
+        CliCommand::PairingVerify {
+            registry,
+            bearer_stdin,
+            json,
+        } => cmd_pairing_verify(&registry, bearer_stdin, json),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hosted pairing registry verification (local; no service needed)
+// ---------------------------------------------------------------------------
+
+/// One inspected registry entry: identity and capability shape only. Bearer
+/// material never appears here; digests are shown exactly as stored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairingEntrySummary {
+    pub principal: String,
+    pub workshop_steward: bool,
+    pub token_sha256: String,
+    /// Entry-level flat permission set (empty for per-scope `grants` entries).
+    pub permissions: Vec<String>,
+    /// Normalised scope count for flat entries (0 for `grants` entries).
+    pub scopes: usize,
+    /// Per-scope grants (empty for flat entries).
+    pub grants: Vec<lantern_mcp_core::ScopeGrant>,
+}
+
+/// Registry summary for `pairing-verify`, with an optional bearer read-back.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PairingVerifyOutput {
+    pub registry_revision: String,
+    pub entry_count: usize,
+    pub entries: Vec<PairingEntrySummary>,
+    /// Effective read-back when a bearer was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<lantern_mcp_core::VerifiedPairing>,
+}
+
+/// Validate a staged pairing registry and optionally read back one bearer's
+/// effective grants.
+///
+/// Reuses the hosted Worker's own loaders (`load_credentials`,
+/// `verify_pairing_credential` in crates/lantern-mcp-core), so the invariants
+/// the Worker enforces per request are exactly what decides validity here —
+/// no second validation implementation. The raw bearer is consumed in memory
+/// only: hashed for the lookup, never stored, echoed or logged.
+pub fn pairing_verify(
+    registry_json: &str,
+    bearer: Option<&str>,
+) -> anyhow::Result<PairingVerifyOutput> {
+    let entries = lantern_mcp_core::load_credentials(registry_json)
+        .map_err(|error| anyhow::anyhow!("registry failed ({}): {error:?}", error.typed()))?;
+    let mut summary = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        summary.push(PairingEntrySummary {
+            principal: entry.principal.clone(),
+            workshop_steward: entry.workshop_steward,
+            token_sha256: entry.token_sha256.to_ascii_lowercase(),
+            permissions: entry.permissions.clone(),
+            scopes: entry.scopes.len(),
+            grants: entry.grants.clone(),
+        });
+    }
+    let verified = match bearer {
+        Some(token) => Some(
+            lantern_mcp_core::verify_pairing_credential(registry_json, token).map_err(|error| {
+                anyhow::anyhow!("bearer read-back failed ({}): {error:?}", error.typed())
+            })?,
+        ),
+        None => None,
+    };
+    Ok(PairingVerifyOutput {
+        registry_revision: lantern_mcp_core::registry_revision(registry_json),
+        entry_count: entries.len(),
+        entries: summary,
+        verified,
+    })
+}
+
+/// `lighting-cli pairing-verify`: the local pre-install gate for the
+/// delegated installation path (see docs/mcp.md). Fails closed on any
+/// registry invalidity so an invalid registry is never installed over a
+/// live Worker credential.
+fn cmd_pairing_verify(registry: &Path, bearer_stdin: bool, json: bool) -> anyhow::Result<()> {
+    let registry_text = fs::read_to_string(registry)
+        .with_context(|| format!("reading registry {}", registry.display()))?;
+    let bearer = if bearer_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("reading bearer from stdin")?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            bail!("--bearer-stdin: stdin was empty; pipe one bearer token and nothing else");
+        }
+        Some(line.to_owned())
+    } else {
+        None
+    };
+    let output = pairing_verify(&registry_text, bearer.as_deref())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).context("serialising pairing-verify output")?
+        );
+    } else {
+        println!("registry revision {}", output.registry_revision);
+        println!("entries {}", output.entry_count);
+        for entry in &output.entries {
+            let steward = if entry.workshop_steward {
+                " [steward]"
+            } else {
+                ""
+            };
+            println!(
+                "  {}{} digest {}",
+                entry.principal, steward, entry.token_sha256
+            );
+            for grant in &entry.grants {
+                println!(
+                    "    grant {} -> {}",
+                    serde_json::to_string(&grant.scope).unwrap_or_else(|_| "?".to_owned()),
+                    grant.permissions.join(",")
+                );
+            }
+            if entry.grants.is_empty() {
+                println!(
+                    "    scopes {} permissions {}",
+                    entry.scopes,
+                    entry.permissions.join(",")
+                );
+            }
+        }
+        if let Some(verified) = &output.verified {
+            println!(
+                "bearer principal {} steward {} grants {}",
+                verified.principal,
+                verified.workshop_steward,
+                verified.grants.len()
+            );
+            for grant in &verified.grants {
+                println!(
+                    "  {} -> {}",
+                    serde_json::to_string(&grant.scope).unwrap_or_else(|_| "?".to_owned()),
+                    grant.permissions.join(",")
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// CLI commands that talk to the Lighting HTTP API.
@@ -461,6 +610,22 @@ pub enum CliCommand {
         /// Source kind (default: inferred from extension; "markdown" or "plain_text").
         #[arg(long, value_parser = ["markdown", "plain_text"])]
         kind: Option<String>,
+        /// Output JSON only.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a staged hosted pairing registry locally (no service needed):
+    /// load-validate every entry with the Worker's own loader, print the
+    /// registry revision, and optionally read back effective grants for one
+    /// bearer supplied on stdin.
+    PairingVerify {
+        /// Path to the staged credentials registry JSON file.
+        #[arg(long)]
+        registry: PathBuf,
+        /// Read one bearer token from stdin (one line) and read back its
+        /// effective grants. The raw token is never printed or logged.
+        #[arg(long)]
+        bearer_stdin: bool,
         /// Output JSON only.
         #[arg(long)]
         json: bool,
