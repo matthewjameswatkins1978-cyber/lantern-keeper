@@ -25,3 +25,6 @@ Desktop.ini
 node_modules/
 apps/lantern-chatgpt/dist/
 
+# Private deploy configs for apps/lantern-chatgpt (never commit;
+# LK-AUTH-001: deploy from a private copy, never from the examples).
+apps/lantern-chatgpt/*.deploy.local.jsonc

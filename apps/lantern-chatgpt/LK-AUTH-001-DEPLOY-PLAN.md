@@ -51,23 +51,39 @@ deployed as Worker version `101706ab-ca42-4799-a6cd-3e6ddbb37f40` of
    this is not required: if the grant has expired, one final interactive
    re-approval mints a durable grant (and after this deployment that
    re-approval is the last one this repair ever requires).
-3. **Build a private deploy config** as a copy of
-   `wrangler.staging.example.jsonc` extended with the production
-   bindings (verified earlier):
-   - `OAUTH_KV` namespace id `81a38d7e530e4e9e82589548fcb126aa`
-   - `CHATGPT_ENABLE_REMEMBER=1`, `CHATGPT_WORKSHOP_STEWARD=1`
-   - scope JSON, redirects, `LANTERN_MCP_UPSTREAM`/credential
-     (credential must not be written to any file; use
-     `wrangler secret` or reuse the existing secret binding)
-   - `observability.enabled = true`, `triggers.crons = ["0 * * * *"]`
-   The private config is never committed (`.gitignore`d name such as
-   `wrangler.lk-auth-001.deploy.jsonc` in the private lane directory).
-4. **Deploy** from the `apps/lantern-chatgpt` directory:
+3. **Private deploy config**: already created and locally present at
+   `apps/lantern-chatgpt/wrangler.lk-auth-001.deploy.local.jsonc`
+   (gitignored via `apps/lantern-chatgpt/*.deploy.local.jsonc`). All
+   non-secret values were recovered *from the live worker version* with
+   `npx wrangler versions view 101706ab-ca42-4799-a6cd-3e6ddbb37f40 --name lantern-keeper-chatgpt --json`
+   so the redeploy changes exactly two things and nothing else:
+   - adds `observability.enabled = true` and `triggers.crons = ["0 * * * *"]`
+   - ships the repaired source
+   Everything else matches the currently deployed version verbatim:
+   `OAUTH_KV` id `81a38d7e530e4e9e82589548fcb126aa`, ratelimit
+   `CHATGPT_OAUTH_LIMIT` namespace `2711260137` (60/60s), vars
+   `CHATGPT_OAUTH_ORIGIN=https://lantern-keeper-chatgpt.matthewjameswatkins1978.workers.dev`,
+   `CHATGPT_OAUTH_REDIRECTS=https://chatgpt.com/connector_platform_oauth_redirect`,
+   `CHATGPT_OAUTH_SCOPE_JSON={"project":"lantern"}`,
+   `CHATGPT_OAUTH_DISABLED=0`, `CHATGPT_ENABLE_REMEMBER=1`,
+   `CHATGPT_WORKSHOP_STEWARD=1`,
+   `LANTERN_MCP_UPSTREAM=https://lantern-keeper-mcp.matthewjameswatkins1978.workers.dev/mcp`,
+   compatibility date `2026-11-01`, flags `nodejs_compat` +
+   `global_fetch_strictly_public`. The two secrets
+   (`CHATGPT_OAUTH_OWNER_HASH`, `LANTERN_MCP_CREDENTIAL`) remain bound
+   on the worker and persist across this deployment; no credential is
+   written to any file. `wrangler deploy --dry-run` against this config
+   was verified locally on 2026-12-05: bindings list matches, bundle
+   builds.
+4. **Deploy** from the repaired revision:
    ```
    git checkout 9c6f6dca04a2bb9e08553e93fbff5a1e69f0c5a7
-   npx wrangler deploy --config wrangler.lk-auth-001.deploy.jsonc
+   cd apps/lantern-chatgpt
+   npx wrangler deploy --config wrangler.lk-auth-001.deploy.local.jsonc
    ```
-   (never the base `wrangler.jsonc`, which has no bindings).
+   (never the base `wrangler.jsonc`, which carries no bindings; the
+   deploy config adds an announcement message such as
+   `--message "LK-AUTH-001 durable grants 9c6f6dc"`).
    Record the new Worker version id:
    ```
    wrangler deployments list --name lantern-keeper-chatgpt
