@@ -190,9 +190,21 @@ const snapshotKV = async (mf: Miniflare) => {
   return entries;
 };
 
-const reseedKV = async (mf: Miniflare, entries: Array<{ name: string; value: string }>) => {
+// A redeployment must inherit the SAME durability properties as the source:
+// an expiring record stays expiring, an already-lapsed record stays gone
+// (KV auto-delete), a permanent record stays permanent. Re-putting without
+// expiration would silently clear TTLs and hide exactly the client-registration
+// expiry class the LK-AUTH-003 review exposed, so expiration history is replayed.
+const reseedKV = async (mf: Miniflare, entries: Array<{ name: string; value: string; expiration?: number | null }>) => {
   const kv = await mf.getKVNamespace('OAUTH_KV');
-  for (const entry of entries) await kv.put(entry.name, entry.value);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  for (const entry of entries) {
+    const expiration = entry.expiration ?? null;
+    if (expiration !== null && expiration <= nowSeconds) continue; // auto-deleted
+    if (expiration === null) await kv.put(entry.name, entry.value);
+    else if (expiration - nowSeconds > 60) await kv.put(entry.name, entry.value, { expiration });
+    else await kv.put(entry.name, entry.value); // too close to the minimum window to model
+  }
 };
 
 const refresh = (mf: Miniflare, fields: Record<string, string>) =>
@@ -249,6 +261,15 @@ it('mints immortal grants: no KV expiry, rotation and idle survival', async () =
     const list = await kv.list({ prefix: 'grant:' });
     expect(list.keys).toHaveLength(1);
     expect(list.keys[0].expiration ?? null).toBeNull();
+    // LK-AUTH-003 GAP (independent review): the client registration must
+    // outlive 90-day connector inactivity too. The provider used to stamp
+    // the client: record with the 90-day default clientRegistrationTTL;
+    // the repair pins clientRegistrationTTL: undefined so the KV client
+    // record carries no auto-delete expiration either.
+    const clients = await kv.list({ prefix: 'client:' });
+    expect(clients.keys).toHaveLength(1);
+    expect(clients.keys[0].expiration ?? null).toBeNull();
+    expect(((await kv.get(clients.keys[0].name, 'json')) as Record<string, unknown>)['registrationExpiresAt']).toBeUndefined();
     // Access tokens stay short-lived with rotation available twice in a row.
     const first = await refresh(minted.instance, { client_id: minted.clientId, refresh_token: minted.refreshToken });
     expect(first.status).toBe(200);

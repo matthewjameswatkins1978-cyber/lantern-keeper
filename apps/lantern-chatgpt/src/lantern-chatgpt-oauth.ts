@@ -153,6 +153,14 @@ export async function routeLanternChatGptOAuth(
     // the provider's 30-day default). Access tokens stay short-lived and
     // renew automatically via refresh.
     refreshTokenTTL: undefined,
+    // Same failure class as refreshTokenTTL (LK-AUTH-003 GAP, found in
+    // independent review): the provider defaults clientRegistrationTTL to
+    // 90 days and stamps the KV client record with an auto-delete TTL, so a
+    // connector idle past 90 days lost its registration and needed both
+    // re-registration and re-consent even though the grant was immortal.
+    // Explicitly undefined writes registrations to last and drops any TTL
+    // stamp an earlier configuration wrote.
+    clientRegistrationTTL: undefined,
     clientRegistrationCallback({ clientMetadata }) {
       const uris = clientMetadata.redirect_uris;
       if (!Array.isArray(uris) || !uris.length || !uris.every(allowsRedirect)) {
