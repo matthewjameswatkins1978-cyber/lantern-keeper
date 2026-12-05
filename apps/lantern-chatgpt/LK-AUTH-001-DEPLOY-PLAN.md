@@ -84,6 +84,22 @@ record auto-deletes at 2026-12-06T22:13:37Z.
   connector-idle, one record at a time, re-verify after each, record
   pre/post key lists. The migration tool is written only after this option
   is chosen, and its behavior is pinned by the LK-AUTH-003 migration tests.
+
+  **Migration acceptance gates (witness evidence chain, per the
+  independent reviewer — evidence not in this shape is unverified):**
+  1. Pre-migration key list: every `grant:`/`client:` key with its KV
+     expiration (null vs timestamp) — key names only, never values.
+  2. Per record: JSON before/after as hashes plus a diff showing exactly
+     one field removed (`expiresAt` for grants, `registrationExpiresAt`
+     for clients) and no other change.
+  3. Post-write re-read per record showing no KV expiration.
+  4. A post-migration refresh returning 200 that serves a read, with the
+     rotated access token's scope identical to before.
+  5. The negative: any record that was already absent (or deleted as a
+     control) stays absent and its refresh still returns 400
+     invalid_grant — proving the tool did not recreate it.
+  6. Timing: start/end timestamps and confirmation the connector was idle
+     throughout.
 - **Option B — one final re-approval** (zero migration of the grant): let
   the standing grant expire; after the deploy Lucy performs one final
   interactive re-approval through the ChatGPT connector. The new grant is
