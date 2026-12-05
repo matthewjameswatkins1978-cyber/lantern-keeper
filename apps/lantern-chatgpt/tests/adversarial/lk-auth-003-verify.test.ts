@@ -232,7 +232,11 @@ const reseed = async (mf: Miniflare, entries: KVEntry[], afterSeconds = 0) => {
   const horizon = Math.floor(Date.now() / 1000) + afterSeconds;
   for (const entry of entries) {
     if (entry.expiration !== null && entry.expiration <= horizon) continue;
-    await kv.put(entry.name, entry.value);
+    // Preserve a surviving TTL. Re-putting a key without its expiry would
+    // silently make every record permanent and hide exactly the class of bug
+    // this suite exists to catch.
+    if (entry.expiration === null) await kv.put(entry.name, entry.value);
+    else await kv.put(entry.name, entry.value, { expiration: entry.expiration });
   }
 };
 
@@ -489,26 +493,30 @@ it('refreshes a grant after 80 simulated idle days and refuses the stale access 
   }
 });
 
-it('characterises the 90-day client-registration TTL as the 92-day blocker', async () => {
+it('keeps client registrations durable alongside the grant', async () => {
   const mf = await startAt('now');
   const minted = await mint(mf);
   const store = await snapshot(mf);
   await mf.dispose();
-  // The provider stamps dynamically registered clients with its 90-day
-  // default and the namespace deletes them; nothing renews a client that is
-  // never used. The grant itself carries no expiry, so the registration is
-  // the only thing left that can make an idle connector fail.
-  const client = store.find((entry) => entry.name === 'client:' + minted.clientId)!;
+  // Before the LK-AUTH-003 review fix the provider stamped dynamically
+  // registered clients with its 90-day default (2160 h) and the namespace
+  // deleted them, so a connector idle past 90 days failed with invalid_client
+  // even though the grant was permanent. Now neither the record field nor the
+  // KV TTL may be present.
+  const clientKey = 'client:' + minted.clientId;
+  const client = store.find((entry) => entry.name === clientKey)!;
   expect(client, 'client registration record exists').toBeDefined();
-  expect(client.expiration, 'client registration KV expiration is stamped').not.toBeNull();
-  const remainingDays = (client.expiration! - Math.floor(Date.now() / 1000)) / DAY;
-  expect(remainingDays).toBeGreaterThan(89.9);
-  expect(remainingDays).toBeLessThan(90.1);
+  expect(client.expiration, 'client registration KV key has no TTL').toBeNull();
+  expect((JSON.parse(client.value) as { registrationExpiresAt?: number }).registrationExpiresAt)
+    .toBeUndefined();
+  // And a token exchange renews nothing because there is nothing to renew.
   const later = await startAt('idle92', {}, store);
   try {
     const renewed = await refresh(later, { client_id: minted.clientId, refresh_token: minted.refreshToken });
-    expect(renewed.status).toBe(401);
-    expect(await renewed.json()).toMatchObject({ error: 'invalid_client' });
+    expect(renewed.status).toBe(200);
+    const kv = await later.getKVNamespace('OAUTH_KV');
+    expect((await kv.get(clientKey, 'json') as Record<string, unknown>)['registrationExpiresAt'])
+      .toBeUndefined();
   } finally {
     await later.dispose();
   }
@@ -846,6 +854,32 @@ it('migrates a still-valid stamped grant and client without changing anything el
     expect(await toolNames(later, tokens.access_token)).not.toContain('lantern_remember');
   } finally {
     await later.dispose();
+  }
+});
+
+it('leaves already-stamped client records on their original 90-day schedule', async () => {
+  // Consequence of clientRegistrationTTL: undefined. renewClientRegistration-
+  // IfDue returns early when the TTL is unset (oauth-provider.js), and
+  // putRegisteredClient only runs at registration, so a client record created
+  // BEFORE the repair keeps its registrationExpiresAt and its KV TTL and will
+  // still be deleted on its original schedule. The repair makes new
+  // registrations permanent; it does not heal existing ones.
+  const legacy = await startAt('now', {}, undefined, 'base-0');
+  const old = await mint(legacy);
+  const store = await snapshot(legacy);
+  await legacy.dispose();
+  const candidate = await startAt('now', {}, store);
+  try {
+    const renewed = await refresh(candidate, { client_id: old.clientId, refresh_token: old.refreshToken });
+    expect(renewed.status).toBe(200);
+    const clientKey = 'client:' + old.clientId;
+    const kv = await candidate.getKVNamespace('OAUTH_KV');
+    const record = await kv.get(clientKey, 'json') as Record<string, unknown>;
+    const listed = (await kv.list({ prefix: clientKey })).keys;
+    expect(record['registrationExpiresAt'], 'old stamp survives the repair').toBeDefined();
+    expect(listed[0].expiration ?? null, 'old KV TTL survives the repair').not.toBeNull();
+  } finally {
+    await candidate.dispose();
   }
 });
 
