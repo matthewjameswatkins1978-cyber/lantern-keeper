@@ -1,0 +1,220 @@
+{
+  "job": "LK-AUTH-001 Option A one-time durability migration",
+  "namespace": "81a38d7e530e4e9e82589548fcb126aa",
+  "startedAtUtc": "2026-12-05T12:18:36.809Z",
+  "endedAtUtc": "2026-12-05T12:28:00.397Z",
+  "preList": [
+    {
+      "name": "client:3f24cCgtQarKT09m",
+      "expiration": 1803765957,
+      "metadata": null
+    },
+    {
+      "name": "client:8rBbPYy1xnCyKdoE",
+      "expiration": 1803553315,
+      "metadata": null
+    },
+    {
+      "name": "client:Wc3pCYwIc4tvOceZ",
+      "expiration": 1803525668,
+      "metadata": null
+    },
+    {
+      "name": "client:WoYeEdRUbuZhd58h",
+      "expiration": 1803519237,
+      "metadata": null
+    },
+    {
+      "name": "client:m08NG5xK17N2Vi0O",
+      "expiration": 1803519210,
+      "metadata": null
+    },
+    {
+      "name": "client:s9fKcP9dFBcEwyaV",
+      "expiration": 1803519527,
+      "metadata": null
+    },
+    {
+      "name": "client:vi-dvYaO4EbKtlIG",
+      "expiration": 1803832960,
+      "metadata": null
+    },
+    {
+      "name": "client:x4GZ-Woo1rAJKCs3",
+      "expiration": 1803519179,
+      "metadata": null
+    },
+    {
+      "name": "grant:lantern-chat:YwsCUx0kP41srMsA",
+      "expiration": null,
+      "metadata": {
+        "clientId": "3f24cCgtQarKT09m",
+        "resource": "https://lantern-keeper-chatgpt.matthewjameswatkins1978.workers.dev/mcp/chatgpt",
+        "redirectUri": "https://chatgpt.com/connector_platform_oauth_redirect"
+      }
+    }
+  ],
+  "postList": [
+    {
+      "name": "client:3f24cCgtQarKT09m",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:8rBbPYy1xnCyKdoE",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:Wc3pCYwIc4tvOceZ",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:WoYeEdRUbuZhd58h",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:m08NG5xK17N2Vi0O",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:s9fKcP9dFBcEwyaV",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:vi-dvYaO4EbKtlIG",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "client:x4GZ-Woo1rAJKCs3",
+      "expiration": null,
+      "metadata": null
+    },
+    {
+      "name": "grant:lantern-chat:YwsCUx0kP41srMsA",
+      "expiration": null,
+      "metadata": {
+        "clientId": "3f24cCgtQarKT09m",
+        "resource": "https://lantern-keeper-chatgpt.matthewjameswatkins1978.workers.dev/mcp/chatgpt",
+        "redirectUri": "https://chatgpt.com/connector_platform_oauth_redirect"
+      }
+    }
+  ],
+  "keySetIdentity": true,
+  "keySetChanged": false,
+  "keysStillExpiring": [],
+  "counts": {
+    "listed": 9,
+    "targets": 9,
+    "rewritten": 8,
+    "untouched": 1
+  },
+  "perRecord": [
+    {
+      "key": "grant:lantern-chat:YwsCUx0kP41srMsA",
+      "result": "verified-already-migrated",
+      "fieldRemoved": "expiresAt",
+      "sha256Before": null,
+      "sha256After": "d3225e6a517673956e82362ccc5c4b94aeb1ad391ad1d8dfad5990b6e4e4faec",
+      "deepVerification": "field already absent in the stored record; canonical hash of current record recorded",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": true
+    },
+    {
+      "key": "client:3f24cCgtQarKT09m",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "b79e8f282d698a246157813c804b2e14e77ef8d3f7e00a4e5d264fd3d72fe5a1",
+      "sha256After": "7924e00e4ad4da1eeebf2ffb0e1df1045d3ae44a12d37fae553ec8c7eae4c304",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:8rBbPYy1xnCyKdoE",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "dcd70ab416af15296e6d7e29fee4103f77e72934c6d31925ab2398568b053b76",
+      "sha256After": "40ed4e313fb2c810429c62825e9288d8152e7c07b8af1952105a00ecec940c54",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:m08NG5xK17N2Vi0O",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "a908309e23feb580a1210078fee6d131fde9e0dabb83781a41346f915a70cec5",
+      "sha256After": "42a2d84d44d20a5676943b47358346d993649c67e6b09685bceffcfa41526ece",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:s9fKcP9dFBcEwyaV",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "a8fdf4220f8e4c7d78cb22e9813ec57bea3ce7168662a7d03c58589b0c0c9e50",
+      "sha256After": "03d3c05e3002a54e70e325c65bf102857be32b9536eb5dfa0288ef7912aa0905",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:vi-dvYaO4EbKtlIG",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "24d0953b2c1ce253f6c1ec94ec543b6ff53a4a813a8e88cea64694ae70a9aeda",
+      "sha256After": "bbf6e74c842d4966994032ef044c93c981b20c375ebe74b49e134913c1294a96",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:Wc3pCYwIc4tvOceZ",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "619d5087a7adfb3fb7ed6b73b2ac1f081026f55a4c48233643cdc48dddf252a4",
+      "sha256After": "b6aa30b11970503c88a395a400b57f58ef78270d79130cda5db8b3bcace37b2f",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:WoYeEdRUbuZhd58h",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "b522bbf35ba266096eada80283ebd7b2b5041da7f036624ce67f0e75011a2d3d",
+      "sha256After": "1f15459fbb0aae79f37328b42e2a2b1822e6482d57d1944819cce77629ebc9b2",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    },
+    {
+      "key": "client:x4GZ-Woo1rAJKCs3",
+      "fieldRemoved": "registrationExpiresAt",
+      "sha256Before": "31970dab713b651340288b582905c2c04c0e4e84a91c7b90e7c7f213cd2aa595",
+      "sha256After": "5e6bd641cf52a1e7724464ac09ef395d05268371f52b902489a459822f363c52",
+      "deepVerification": "parsed(record after) === parsed(record before) minus fieldRemoved",
+      "reReadEqualsAfter": true,
+      "reReadExpirationAbsent": true,
+      "grantMetadataPreserved": true,
+      "untouched": false
+    }
+  ],
+  "residualDisclosure": "KV has no compare-and-set; per record the get->put window is ~one KV round trip against a concurrent administrative deletion. Serialize by running connector-idle."
+}

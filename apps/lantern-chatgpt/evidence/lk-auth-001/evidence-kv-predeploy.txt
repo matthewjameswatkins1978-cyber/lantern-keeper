@@ -1,0 +1,44 @@
+[
+  {
+    "name": "client:3f24cCgtQarKT09m",
+    "expiration": 1803765957
+  },
+  {
+    "name": "client:8rBbPYy1xnCyKdoE",
+    "expiration": 1803553315
+  },
+  {
+    "name": "client:Wc3pCYwIc4tvOceZ",
+    "expiration": 1803525668
+  },
+  {
+    "name": "client:WoYeEdRUbuZhd58h",
+    "expiration": 1803519237
+  },
+  {
+    "name": "client:m08NG5xK17N2Vi0O",
+    "expiration": 1803519210
+  },
+  {
+    "name": "client:s9fKcP9dFBcEwyaV",
+    "expiration": 1803519527
+  },
+  {
+    "name": "client:vi-dvYaO4EbKtlIG",
+    "expiration": 1803832960
+  },
+  {
+    "name": "client:x4GZ-Woo1rAJKCs3",
+    "expiration": 1803519179
+  },
+  {
+    "name": "grant:lantern-chat:YwsCUx0kP41srMsA",
+    "expiration": 1796595217,
+    "metadata": {
+      "clientId": "3f24cCgtQarKT09m",
+      "resource": "https://lantern-keeper-chatgpt.matthewjameswatkins1978.workers.dev/mcp/chatgpt",
+      "redirectUri": "https://chatgpt.com/connector_platform_oauth_redirect"
+    }
+  }
+]
+
