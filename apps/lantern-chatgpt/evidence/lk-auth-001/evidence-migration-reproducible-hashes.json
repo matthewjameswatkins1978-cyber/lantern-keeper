@@ -1,0 +1,103 @@
+{
+  "subject": "LK-AUTH-001 Option A migration — reproducible hash evidence (current state)",
+  "namespace": "81a38d7e530e4e9e82589548fcb126aa",
+  "generatedAtUtc": "2026-12-05T12:35:31.669Z",
+  "keyCount": 9,
+  "keys": [
+    "client:3f24cCgtQarKT09m",
+    "client:8rBbPYy1xnCyKdoE",
+    "client:Wc3pCYwIc4tvOceZ",
+    "client:WoYeEdRUbuZhd58h",
+    "client:m08NG5xK17N2Vi0O",
+    "client:s9fKcP9dFBcEwyaV",
+    "client:vi-dvYaO4EbKtlIG",
+    "client:x4GZ-Woo1rAJKCs3",
+    "grant:lantern-chat:YwsCUx0kP41srMsA"
+  ],
+  "canonicalForm": {
+    "description": "JSON.stringify(sortDeep(JSON.parse(storedBytes))); sortDeep sorts object keys by JS code-unit order, recurses arrays/objects; integer-only numbers",
+    "claimOfStandard": "documented deterministic form, not full RFC 8785 JCS"
+  },
+  "originalMigrationHashBasis": {
+    "description": "sha256(Buffer.from(JSON.stringify(JSON.parse(storedBytes)))) — key-order-preserving parse+restringify; reproducible in JavaScript from the same stored bytes; not cross-implementation canonical",
+    "appliesTo": "evidence-migration.json fields sha256Before/sha256After"
+  },
+  "perKey": [
+    {
+      "key": "client:3f24cCgtQarKT09m",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "729a32b4d75c6fe50462d53da5e8cf7a71d8d051e04eeffd7be2604c0e000d27",
+      "sha256OrderPreservingBasis": "7924e00e4ad4da1eeebf2ffb0e1df1045d3ae44a12d37fae553ec8c7eae4c304"
+    },
+    {
+      "key": "client:8rBbPYy1xnCyKdoE",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "ff6f8c24d9c7321d1e5946be30749936872bc7b88a466bad71f66f8e7a34c223",
+      "sha256OrderPreservingBasis": "40ed4e313fb2c810429c62825e9288d8152e7c07b8af1952105a00ecec940c54"
+    },
+    {
+      "key": "client:Wc3pCYwIc4tvOceZ",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "630fd909300a76f89e87ff24b2fab9ed74820ad8b2afcc256c86cc940e170888",
+      "sha256OrderPreservingBasis": "b6aa30b11970503c88a395a400b57f58ef78270d79130cda5db8b3bcace37b2f"
+    },
+    {
+      "key": "client:WoYeEdRUbuZhd58h",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "630fed5adba09ca1d99801eed659f465299335c0e9e482b7e01933497939da1e",
+      "sha256OrderPreservingBasis": "1f15459fbb0aae79f37328b42e2a2b1822e6482d57d1944819cce77629ebc9b2"
+    },
+    {
+      "key": "client:m08NG5xK17N2Vi0O",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "e0ad4d3c9c9790a53a8a60c375a6b23af6b30ee0b4028d884aca839fec3eaab0",
+      "sha256OrderPreservingBasis": "42a2d84d44d20a5676943b47358346d993649c67e6b09685bceffcfa41526ece"
+    },
+    {
+      "key": "client:s9fKcP9dFBcEwyaV",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "ea0d904d626ade4d7084d362b496d29b70f34d65f84a90c02b2c767e36ff310b",
+      "sha256OrderPreservingBasis": "03d3c05e3002a54e70e325c65bf102857be32b9536eb5dfa0288ef7912aa0905"
+    },
+    {
+      "key": "client:vi-dvYaO4EbKtlIG",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "93e2cbb8d23bb26364268215df08b9e477ad5fcc894fb548600f10cc4c68e073",
+      "sha256OrderPreservingBasis": "bbf6e74c842d4966994032ef044c93c981b20c375ebe74b49e134913c1294a96"
+    },
+    {
+      "key": "client:x4GZ-Woo1rAJKCs3",
+      "fieldRemoved": "registrationExpiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "9f25843881ac1e2a5525195cb14d736dc9225289f1640dd2585c0e851ae9f070",
+      "sha256OrderPreservingBasis": "5e6bd641cf52a1e7724464ac09ef395d05268371f52b902489a459822f363c52"
+    },
+    {
+      "key": "grant:lantern-chat:YwsCUx0kP41srMsA",
+      "fieldRemoved": "expiresAt",
+      "fieldAbsentNow": true,
+      "ttlAbsent": true,
+      "sha256CanonicalSortedKeys": "5a2e92501b990a14e098e1121dde25526ee042a8af4e337ce1b806f638a87954",
+      "sha256OrderPreservingBasis": "d3225e6a517673956e82362ccc5c4b94aeb1ad391ad1d8dfad5990b6e4e4faec"
+    }
+  ],
+  "notes": [
+    "sha256Before for the standing grant record is recorded as null in evidence-migration.json: the pre-put bytes were not saved before the first run aborted; the pre-put field set was the current field set plus expiresAt=1796595217 (its value is already public in the pre-deploy key list), attested by the first run in memory deep-verification; the transcript of that verification lives in the operator session only and is not restorable from source bytes.",
+    "production KV is eventually consistent: immediately-after-write reads can serve stale replicas; both hashes above are read AFTER propagation was confirmed (no expirations anywhere in the list)."
+  ]
+}

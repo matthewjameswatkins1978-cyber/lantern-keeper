@@ -78,13 +78,25 @@ export async function routeLanternChatGptOAuth(
   const ownerHash = env.CHATGPT_OAUTH_OWNER_HASH;
   const canRemember = env.CHATGPT_ENABLE_REMEMBER === '1';
   const scope = canRemember ? 'lantern:read-and-remember' : 'lantern:read';
+  // Scope names a brand-new authorization may request. The currently
+  // configured name is always acceptable. When remember is enabled, the
+  // historic read-only name this gateway itself issued before remember
+  // existed is also acceptable: connector manifests created back then keep
+  // requesting it, and refusing it regressed legitimate reconnection
+  // (connector_scope_mismatch, LK-AUTH-001 gate-4 witness). Consent stores
+  // the name actually requested, and serving derives capability from the
+  // grant's own scope, so the read-only name never gains remember and
+  // nothing widens. When remember is disabled, the remember name stays
+  // refused (it names a capability this deployment cannot serve).
+  const acceptableNewScopes = canRemember
+    ? ['lantern:read-and-remember', 'lantern:read']
+    : ['lantern:read'];
   const validScopes = (scopes: string[]) =>
-    scopes.length > 0 && scopes.every((requested) => requested === scope);
+    scopes.length > 0 && scopes.every((requested) => acceptableNewScopes.includes(requested));
   // OAuth scope names this gateway has historically issued. Standing grants
   // keep honoring the name they were consented under — refresh successors
   // are down-scoped to the grant's own scope, never widened (a
-  // 'lantern:read' consent stays read-only) — while brand-new authorization
-  // must request the currently configured name exactly (LK-AUTH-001).
+  // 'lantern:read' consent stays read-only).
   const issuedScopeNames = ['lantern:read', 'lantern:read-and-remember'];
   const validIssuedScopes = (scopes: string[]) =>
     scopes.length > 0 && scopes.every((requested) => issuedScopeNames.includes(requested));
@@ -171,7 +183,9 @@ export async function routeLanternChatGptOAuth(
     tokenExchangeCallback(options) {
       // Refresh keeps honoring the scope name the grant was consented under
       // (down-scoped to that scope, never widened); brand-new authorization
-      // codes must request the currently configured name exactly.
+      // codes must request an acceptable new-authorization scope: the
+      // currently configured name, or — with remember enabled — the
+      // historic read-only name (LK-AUTH-001 gate-4).
       const scopeAccepted = options.grantType === 'refresh_token'
         ? validIssuedScopes(options.requestedScope)
         : validScopes(options.requestedScope);
@@ -255,8 +269,8 @@ export async function routeLanternChatGptOAuth(
             if (!validScopes(parsed.scope)) {
               return diagnostic('connector_scope_mismatch',
                 'connector_scope_mismatch: the connector requested scope "' + clipping(parsed.scope.join(' ')) +
-                '" but this gateway currently requires "' + scope +
-                '". Update the connector OAuth scope to the required value and reconnect.');
+                '" but this gateway authorizes "' + acceptableNewScopes.join('" or "') +
+                '" for new authorizations. Recreate the connector with an authorized scope.');
             }
             const consent = await oauth.beginConsent(parsed);
             for (const [name, value] of Object.entries(headers)) consent.headers.set(name, value);
@@ -270,7 +284,8 @@ export async function routeLanternChatGptOAuth(
             return new Response(
               '<!doctype html><html lang="en"><meta charset="utf-8"><title>Lantern Keeper approval</title>' +
               '<h1>Approve Lantern Keeper access</h1><p>Grant ' + redirect.hostname +
-              (canRemember ? ' permission to read and save memories' : ' read-only memory access') +
+              (canRemember && parsed.scope.includes('lantern:read-and-remember')
+                ? ' permission to read and save memories' : ' read-only memory access') +
               ' as lantern-chat. Approved memory scopes: ' +
               (env.CHATGPT_WORKSHOP_STEWARD === '1'
                 ? 'projects in Matthew’s private workshop'
@@ -310,13 +325,17 @@ export async function routeLanternChatGptOAuth(
           if (!timingSafeEqual(Buffer.from(supplied), Buffer.from(ownerHash))) {
             return new Response('Owner verification failed', { status: 403, headers });
           }
-          const approved = await oauth.approveConsent(authRequest, form.get('handle') ?? '', { scope: [scope] });
+          // Approve exactly the scope the authorize gate already validated
+          // and the user saw on the consent page: a read-only request stays
+          // read-only, a remember request keeps remember (LK-AUTH-001
+          // no-widening).
+          const approved = await oauth.approveConsent(authRequest, form.get('handle') ?? '', {});
           const { redirectTo } = await oauth.completeAuthorization({
             request: approved.request,
             userId: endpointId,
             revokeExistingGrants: false,
             metadata: {},
-            scope: [scope],
+            scope: approved.request.scope,
             props: { ownerHash, allowedScope, additionalScope: additionalScopeSetting, redirectUri: approved.request.redirectUri },
           });
           for (const [name, value] of Object.entries(headers)) approved.headers.set(name, value);

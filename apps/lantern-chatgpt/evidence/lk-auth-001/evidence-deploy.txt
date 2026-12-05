@@ -1,0 +1,22 @@
+
+ ⛅️ wrangler 4.168.0 (update available 4.171.0)
+───────────────────────────────────────────────
+Total Upload: 297.20 KiB / gzip: 64.62 KiB
+Worker Startup Time: 3 ms
+Your Worker has access to the following bindings:
+Binding                                                                        Resource                  
+env.OAUTH_KV (81a38d7e530e4e9e82589548fcb126aa)                                KV Namespace              
+env.CHATGPT_OAUTH_LIMIT (60 requests/60s)                                      Rate Limit                
+env.CHATGPT_OAUTH_ORIGIN ("https://lantern-keeper-chatgpt.matthe...")          Environment Variable      
+env.CHATGPT_OAUTH_REDIRECTS ("https://chatgpt.com/connector_platfor...")       Environment Variable      
+env.CHATGPT_OAUTH_SCOPE_JSON ("{"project":"lantern"}")                         Environment Variable      
+env.CHATGPT_OAUTH_DISABLED ("0")                                               Environment Variable      
+env.CHATGPT_ENABLE_REMEMBER ("1")                                              Environment Variable      
+env.CHATGPT_WORKSHOP_STEWARD ("1")                                             Environment Variable      
+env.LANTERN_MCP_UPSTREAM ("https://lantern-keeper-mcp.matthewjam...")          Environment Variable      
+
+Uploaded lantern-keeper-chatgpt (6.44 sec)
+Deployed lantern-keeper-chatgpt triggers (2.50 sec)
+  https://lantern-keeper-chatgpt.matthewjameswatkins1978.workers.dev
+  schedule: 0 * * * *
+Current Version ID: 02b3403a-bc10-4447-be56-e9dbc4820ddd

@@ -354,14 +354,32 @@ it('remember flip: legacy read-only grants never widen; new consents do', async 
   const denied = await callTool(flipped, successor.access_token, 'lantern_remember', { scope: { project: 'workshop' }, note: 'x' });
   expect((await denied.json()).error?.code).toBe(-32601);
   expect(stubCalls.length).toBe(before);
-  // A brand-new authorization under the current name is required for the
-  // remember capability; the old name is rejected with the typed code.
-  const legacyAuthorize = await fetchOn(flipped, authorizePath + '?' + new URLSearchParams({
-    client_id: minted.clientId, redirect_uri: redirect, resource, response_type: 'code', scope: 'lantern:read',
+  // Gate-4 regression (live connector): with remember enabled, a connector
+  // manifest still carrying the historic read-only name completes a
+  // brand-new authorization. The resulting grant stays read-only: no
+  // remember tool, no widening, and refresh keeps honouring the same name.
+  const legacyReconnect = await mint({ credential: stubBearerReadWrite, remember: '1' }, 'lantern:read');
+  expect(legacyReconnect.scope).toBe('lantern:read');
+  const legacyCatalogue = await (await listTools(legacyReconnect.instance, legacyReconnect.accessToken)).json() as
+    { result?: { tools?: Array<{ name: string }> } };
+  expect(legacyCatalogue.result?.tools?.map((t) => t.name)).not.toContain('lantern_remember');
+  const legacyRemember = await callTool(legacyReconnect.instance, legacyReconnect.accessToken, 'lantern_remember', { scope: { project: 'workshop' }, note: 'x' });
+  expect((await legacyRemember.json()).error?.code).toBe(-32601);
+  const legacySearch = await callTool(legacyReconnect.instance, legacyReconnect.accessToken, 'lantern_search', { scope: { project: 'workshop' }, query: 'x' });
+  expect(legacySearch.status).toBe(200);
+  const legacyRefresh = await refresh(legacyReconnect.instance, { client_id: legacyReconnect.clientId, refresh_token: legacyReconnect.refreshToken });
+  expect(legacyRefresh.status).toBe(200);
+  expect(((await legacyRefresh.json()) as { scope: string }).scope).toBe('lantern:read');
+  await legacyReconnect.instance.dispose();
+  // Garbage scopes are still refused with the typed code under the remember
+  // configuration; the remember capability itself still requires the
+  // current name (only a consent under 'lantern:read-and-remember' widens).
+  const garbageScope = await fetchOn(flipped, authorizePath + '?' + new URLSearchParams({
+    client_id: minted.clientId, redirect_uri: redirect, resource, response_type: 'code', scope: 'lantern:elephant',
     code_challenge_method: 'S256', code_challenge: digest('v').digest('base64url'), state: 's',
   }));
-  expect(legacyAuthorize.status).toBe(400);
-  expect(legacyAuthorize.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
+  expect(garbageScope.status).toBe(400);
+  expect(garbageScope.headers.get('x-lantern-oauth-diagnostic')).toBe('connector_scope_mismatch');
   await flipped.dispose();
   // Fresh consent under the new name DOES get the remember capability.
   const remembered = await mint({ credential: stubBearerReadWrite, remember: '1' }, 'lantern:read-and-remember');
