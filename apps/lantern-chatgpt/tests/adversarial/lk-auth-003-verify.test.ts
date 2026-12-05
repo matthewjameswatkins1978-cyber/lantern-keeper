@@ -751,6 +751,10 @@ it('denies remember on a read-and-remember grant when the gateway disables captu
   const disabled = await startAt('now', { credential: writeCredential }, store);
   try {
     const renewed = await refresh(disabled, { client_id: minted.clientId, refresh_token: minted.refreshToken });
+    if (renewed.status !== 200) {
+      console.info('LK-AUTH-003 disable-capture refresh: status=' + renewed.status +
+        ' body=' + (await renewed.clone().text()).slice(0, 200));
+    }
     expect(renewed.status).toBe(200);
     const tokens = await renewed.json() as { access_token: string };
     expect(await toolNames(disabled, tokens.access_token)).not.toContain('lantern_remember');
