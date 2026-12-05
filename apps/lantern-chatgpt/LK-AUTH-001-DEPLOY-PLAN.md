@@ -35,6 +35,51 @@ deployed as Worker version `101706ab-ca42-4799-a6cd-3e6ddbb37f40` of
 - [ ] LK-AUTH-003 staging verification pass (Pi 2, test-only additions
       against `9c6f6dc`, no shared-file edits, separate worktree).
 
+## Standing-grant rescue (verified semantics, decision for Lucy)
+
+The deployed code stamps `expiresAt` **at approval time only**; neither the
+old nor the repaired refresh path ever clears a pre-existing stamp
+(`saveGrantWithTTL` re-puts with `expiration: max(expiresAt, …)` whenever the
+field exists — verified in `@cloudflare/workers-oauth-provider` 1.2.4,
+`saveGrantWithTTL` at dist/oauth-provider.js:4608 and the refresh flow at
+~3697/3778). Rotation therefore does NOT rescue the standing grant. The same
+holds for the 90-day `clientRegistrationTTL` stamps the old code wrote at
+registration, with one exception: the provider rewrites client records on
+active token exchange, and under the repaired (`clientRegistrationTTL:
+undefined`) configuration that rewrite drops the stamp — active connectors
+self-heal on first exchange after the repair is serving.
+
+`grant:lantern-chat:YwsCUx0kP41srMsA` refreshes only until
+**2026-12-06T22:12:37Z** (expiry minus the 60 s KV minimum), and its KV
+record auto-deletes at 2026-12-06T22:13:37Z. Two rescue options; pick one
+with the deploy authorization:
+
+- **Option A — one-time operator migration** (protocol drafted and pinned
+  by the LK-AUTH-003 review suite): after the repaired code is serving and
+  before 2026-12-06T22:12:37Z, rewrite the still-valid stamped records:
+  strip `expiresAt` from `grant:` records, `registrationExpiresAt` from
+  `client:` records, re-put **without** a KV TTL; never recreate a record
+  that is already absent (revoked/expired); touch nothing else. This
+  preserves the CURRENT consent and the 8 standing client registrations
+  (mission constraint: no deletion of existing client grants). Residual
+  risks, disclosed by the review: production KV record values are read and
+  rewritten by the operator tool (encrypted payloads stay encrypted; the
+  tool must never log or emit values — summary output is key names and
+  rewritten/untouched counts only), and KV read-then-write is not atomic.
+  The migration script is written only after this option is chosen, and its
+  behavior is pinned by the LK-AUTH-003 migration tests.
+- **Option B — one final re-approval** (zero new tooling, already the
+  plan's default): let the standing grant expire; after that Lucy performs
+  one final interactive re-approval through the ChatGPT connector. The
+  dynamic client re-registers; the new grant and registration are immortal
+  under the repaired configuration. This violates no mission constraint
+  (repeated authentication is forbidden *during investigation*, which is
+  over), but it does discard the standing consent and adds ~24 h of
+  connector downtime for Lucy.
+
+Either way, item 6 below (25-hour no-expiration confirmation) is the
+acceptance-critical durability evidence.
+
 ## Deployment sequence
 
 1. **Snapshot the live grant inventory** (names + expirations only,
@@ -45,12 +90,13 @@ deployed as Worker version `101706ab-ca42-4799-a6cd-3e6ddbb37f40` of
    Effectively there should be 8 `client:` keys and 1 `grant:` key.
    Record the list in the mission evidence.
 2. **Wait for the serving window**: the live grant
-   `grant:lantern-chat:YwsCUx0kP41srMsA` expires **2026-12-06T22:13:37Z**.
-   Deploy after Lucy's latest usage attempt, ideally before 21:00Z on
-   Dec 6 so the repair lands while the standing grant is still alive — but
-   this is not required: if the grant has expired, one final interactive
-   re-approval mints a durable grant (and after this deployment that
-   re-approval is the last one this repair ever requires).
+`grant:lantern-chat:YwsCUx0kP41srMsA` expires **2026-12-06T22:12:37Z** for
+refresh purposes (KV auto-delete at 2026-12-06T22:13:37Z). Deploy early
+enough to leave a decision-and-action window for the standing-grant rescue
+(see the previous section: Option A migration, or Option B's one final
+re-approval). If neither rescue is performed before expiry, Option B
+applies by default and the re-approval after this deployment is the last
+one this repair ever requires.
 3. **Private deploy config**: already created and locally present at
    `apps/lantern-chatgpt/wrangler.lk-auth-001.deploy.local.jsonc`
    (gitignored via `apps/lantern-chatgpt/*.deploy.local.jsonc`). All
