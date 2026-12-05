@@ -27,7 +27,10 @@ primary live connector witness on 2026-12-05:
 In `apps/lantern-chatgpt/src/lantern-chatgpt-oauth.ts`:
 
 1. Brand-new authorization accepts the currently configured name **or**, when
-   remember is enabled, the historic read-only name `lantern:read`. When
+   remember is enabled, the historic read-only name `lantern:read`. Exactly
+   ONE acceptable name may be requested per authorization (independent-review
+   tightening): a request carrying both names is refused rather than minting
+   a union grant with write capability. When
    remember is disabled, the remember name remains refused (it names a
    capability the deployment cannot serve). Advertised metadata
    (`scopes_supported`, `requiredScopes`) is unchanged: new clients should
@@ -55,8 +58,10 @@ Serving is unchanged and already derives capability from the grant's own scope
   legacy `lantern:read` request and asserts: exchange scope `lantern:read`,
   no `lantern_remember` in the catalogue, direct remember call refused at the
   gateway with `-32601`, read tool call 200, refresh 200 returning scope
-  `lantern:read`; and garbage scopes still refused with the typed
-  `connector_scope_mismatch` code. The remember-disabled refusal of the
+  `lantern:read`; garbage scopes still refused with the typed
+  `connector_scope_mismatch` code; and — added at independent review — a
+  request carrying BOTH names is refused instead of minting a union grant.
+  The remember-disabled refusal of the
   remember name (typed code) remains pinned.
 
 ## Deployment state
