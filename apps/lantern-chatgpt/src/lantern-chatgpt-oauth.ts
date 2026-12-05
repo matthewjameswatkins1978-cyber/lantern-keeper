@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { OAuthProvider, OAuthProviderOptions } from '@cloudflare/workers-oauth-provider';
-import { configuredScope, type ScopeObject } from './scope.js';
+import { configuredScope, scopeEquals, type ScopeObject } from './scope.js';
 import { sha256Hex } from './hash.js';
 
 // The OAuth identity this entry point mints. It is a Lantern-internal
@@ -52,6 +52,9 @@ export interface LanternPrincipal {
   scope: string[];
   memoryScopes: ScopeObject[];
   workshopSteward: boolean;
+  // The grant's own consented remember capability. Scope isolation: a
+  // read-only consent never widens to lantern_remember.
+  grantRemember: boolean;
 }
 
 type OAuthContext = Parameters<OAuthProvider<LanternChatGptOAuthEnv>['fetch']>[2];
@@ -77,6 +80,14 @@ export async function routeLanternChatGptOAuth(
   const scope = canRemember ? 'lantern:read-and-remember' : 'lantern:read';
   const validScopes = (scopes: string[]) =>
     scopes.length > 0 && scopes.every((requested) => requested === scope);
+  // OAuth scope names this gateway has historically issued. Standing grants
+  // keep honoring the name they were consented under — refresh successors
+  // are down-scoped to the grant's own scope, never widened (a
+  // 'lantern:read' consent stays read-only) — while brand-new authorization
+  // must request the currently configured name exactly (LK-AUTH-001).
+  const issuedScopeNames = ['lantern:read', 'lantern:read-and-remember'];
+  const validIssuedScopes = (scopes: string[]) =>
+    scopes.length > 0 && scopes.every((requested) => issuedScopeNames.includes(requested));
   const redirects = (env.CHATGPT_OAUTH_REDIRECTS ?? '').split(',').map((value) => value.trim()).filter(Boolean);
   if (!ctx || !env.OAUTH_KV || !env.CHATGPT_OAUTH_LIMIT || !origin || url.origin !== origin || url.protocol !== 'https:' ||
       !allowedScope || (additionalScopeSetting !== undefined && !additionalScope) ||
@@ -95,8 +106,24 @@ export async function routeLanternChatGptOAuth(
   const resource = origin + routes.mcp;
   const allowsRedirect = (uri: string) => redirects.includes(uri);
   type Approval = { ownerHash: string; allowedScope: string; additionalScope?: string; redirectUri: string };
+  // Consent is compared semantically (parsed scope objects), not as raw
+  // configuration strings: reformatting CHATGPT_OAUTH_SCOPE_JSON must not
+  // revoke standing grants, while a genuine semantic change still requires
+  // fresh consent (LK-AUTH-001).
+  // Exception: when the LIVE configuration is itself malformed, no access can
+  // ever be served (the API layer fail-closes with 503, and no token can
+  // exercise anything). There, keep the legacy byte-identity comparison so a
+  // broken-config deployment does not churn grants recorded under the same
+  // broken string; any later semantic repair (or any different string) still
+  // requires fresh approval. This never widens a grant's capability.
+  const consentMatches = (stored: string | undefined, live: ScopeObject | null, liveRaw: string | undefined) => {
+    const consented = configuredScope(stored);
+    if (live === null) return stored !== undefined && stored === liveRaw;
+    return consented !== null && scopeEquals(consented, live);
+  };
   const hasApproval = (props: Approval | undefined) =>
-    props?.ownerHash === ownerHash && props.allowedScope === allowedScope && allowsRedirect(props.redirectUri ?? '');
+    props?.ownerHash === ownerHash && consentMatches(props.allowedScope, primaryScope, allowedScope) &&
+    allowsRedirect(props.redirectUri ?? '');
 
   const options: OAuthProviderOptions<LanternChatGptOAuthEnv> = {
     apiRoute: routes.mcp,
@@ -116,7 +143,16 @@ export async function routeLanternChatGptOAuth(
     tokenEndpoint: routes.token,
     clientRegistrationEndpoint: routes.register,
     accessTokenTTL: 3600,
-    refreshTokenTTL: 604800,
+    // Refresh grants must be durable: never expiring, revocable at any time
+    // by grant deletion or redirect removal. An absolute refresh TTL is
+    // harmful here: the provider sets grantData.expiresAt = now + TTL and
+    // writes the whole grant record to KV with that expiration, so every
+    // authorization died exactly 7 days after consent regardless of use and
+    // forced a manual re-approval cycle (LK-AUTH-001). Explicitly undefined
+    // means no expiry and no KV auto-deletion (omission would fall back to
+    // the provider's 30-day default). Access tokens stay short-lived and
+    // renew automatically via refresh.
+    refreshTokenTTL: undefined,
     clientRegistrationCallback({ clientMetadata }) {
       const uris = clientMetadata.redirect_uris;
       if (!Array.isArray(uris) || !uris.length || !uris.every(allowsRedirect)) {
@@ -125,35 +161,49 @@ export async function routeLanternChatGptOAuth(
       return undefined;
     },
     tokenExchangeCallback(options) {
+      // Refresh keeps honoring the scope name the grant was consented under
+      // (down-scoped to that scope, never widened); brand-new authorization
+      // codes must request the currently configured name exactly.
+      const scopeAccepted = options.grantType === 'refresh_token'
+        ? validIssuedScopes(options.requestedScope)
+        : validScopes(options.requestedScope);
       if (!hasApproval(options.props) || options.userId !== endpointId ||
-          options.resource !== resource || !validScopes(options.requestedScope)) {
+          options.resource !== resource || !scopeAccepted) {
         console.warn(JSON.stringify({
           event: 'lantern.oauth.token_policy_rejected',
           grantType: options.grantType,
           ownerApproval: !!hasApproval(options.props),
           identity: options.userId === endpointId,
           audience: options.resource === resource,
-          scope: validScopes(options.requestedScope),
+          scope: scopeAccepted,
         }));
-        throw new OAuthError('invalid_grant', { description: 'Grant is no longer authorized' });
+        throw new OAuthError('invalid_grant', {
+          description: 'Grant is no longer authorized: gateway configuration changed since consent; re-approve the connector',
+        });
       }
     },
     apiHandler: {
       async fetch(apiRequest: Request, _env: LanternChatGptOAuthEnv, context: OAuthContext & { props?: Approval; auth?: { scope: string[]; userId: string } }) {
-        if (!hasApproval(context.props) || context.auth?.userId !== endpointId || !validScopes(context.auth?.scope ?? [])) {
+        const grantedScopes = context.auth?.scope ?? [];
+        if (!hasApproval(context.props) || context.auth?.userId !== endpointId || !validIssuedScopes(grantedScopes)) {
           return new Response(null, {
             status: 401,
             headers: { 'WWW-Authenticate': 'Bearer error="invalid_token", resource_metadata="' +
               origin + routes.resourceMetadata + '"' },
           });
         }
+        // Capability derives from the grant's own consented scope, never
+        // from current configuration: a read-only consent stays read-only
+        // (LK-AUTH-001 scope isolation).
+        const grantRemember = grantedScopes.includes('lantern:read-and-remember');
         const memoryScopes = primaryScope ? [primaryScope] : [];
-        if (primaryScope && additionalScope && context.props?.additionalScope === additionalScopeSetting) {
+        if (primaryScope && additionalScope && consentMatches(context.props?.additionalScope, additionalScope, additionalScopeSetting)) {
           memoryScopes.push(additionalScope);
         }
         return serve(apiRequest, {
-          userId: endpointId, scope: [scope], memoryScopes,
+          userId: endpointId, scope: grantedScopes, memoryScopes,
           workshopSteward: env.CHATGPT_WORKSHOP_STEWARD === '1',
+          grantRemember,
         });
       },
     },
@@ -169,9 +219,36 @@ export async function routeLanternChatGptOAuth(
         try {
           if (authRequest.method === 'GET') {
             const parsed = await oauth.parseAuthRequest(authRequest);
-            if (!allowsRedirect(parsed.redirectUri) || parsed.resource !== resource ||
-                parsed.codeChallengeMethod !== 'S256' || !validScopes(parsed.scope)) {
-              return new Response('Invalid authorization request', { status: 400, headers });
+            // One machine-readable diagnostic code per failure cause, so a
+            // blocked reconnection is actionable instead of ambiguous
+            // (LK-AUTH-001). Bodies are plain text and client-supplied
+            // values are clipped; nothing is reflected into HTML.
+            const diagnostic = (code: string, message: string) => new Response(message, {
+              status: 400,
+              headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8',
+                'X-Lantern-OAuth-Diagnostic': code },
+            });
+            const clipping = (value: string | undefined) => (value ?? '').slice(0, 160);
+            if (!allowsRedirect(parsed.redirectUri)) {
+              return diagnostic('connector_redirect_not_approved',
+                'connector_redirect_not_approved: the callback URI is not on the approved list (' +
+                redirects.join(', ') + '). Recreate the connector with an approved callback.');
+            }
+            if (parsed.resource !== resource) {
+              return diagnostic('connector_resource_mismatch',
+                'connector_resource_mismatch: the connector targets resource "' + clipping(parsed.resource) +
+                '" but this gateway serves ' + resource +
+                '. Recreate the connector against the served resource.');
+            }
+            if (parsed.codeChallengeMethod !== 'S256') {
+              return diagnostic('pkce_s256_required',
+                'pkce_s256_required: PKCE code_challenge_method must be S256.');
+            }
+            if (!validScopes(parsed.scope)) {
+              return diagnostic('connector_scope_mismatch',
+                'connector_scope_mismatch: the connector requested scope "' + clipping(parsed.scope.join(' ')) +
+                '" but this gateway currently requires "' + scope +
+                '". Update the connector OAuth scope to the required value and reconnect.');
             }
             const consent = await oauth.beginConsent(parsed);
             for (const [name, value] of Object.entries(headers)) consent.headers.set(name, value);
@@ -239,7 +316,13 @@ export async function routeLanternChatGptOAuth(
           return new Response(null, { status: 303, headers: approved.headers });
         } catch (err) {
           if (!(err instanceof AuthorizationError)) throw err;
-          return new Response('Invalid or expired authorization request', { status: 400, headers });
+          return new Response(
+            'authorization_request_invalid_or_expired: the authorization request is not recognized ' +
+            '(unknown or expired client registration, or expired approval state). Recreate the ' +
+            'connector and approve access; if it persists, check gateway configuration.',
+            { status: 400,
+              headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8',
+                'X-Lantern-OAuth-Diagnostic': 'authorization_request_invalid_or_expired' } });
         }
       },
     },

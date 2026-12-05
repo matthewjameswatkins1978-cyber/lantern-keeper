@@ -22,8 +22,11 @@ export interface Env extends LanternChatGptOAuthEnv {
 
 const READ_METHODS = new Set(['initialize', 'ping', 'tools/list', 'tools/call']);
 
-function allowsTool(env: Env, name: string): boolean {
-  return isReadTool(name) || (env.CHATGPT_ENABLE_REMEMBER === '1' && name === 'lantern_remember');
+function allowsTool(env: Env, name: string, grantRemember: boolean): boolean {
+  // Remember capability requires both a remember-enabled gateway and a grant
+  // that consented to read-and-remember: a read-only consent never widens.
+  return isReadTool(name) ||
+    (env.CHATGPT_ENABLE_REMEMBER === '1' && grantRemember && name === 'lantern_remember');
 }
 
 function rpcError(id: unknown, code: number, message: string) {
@@ -129,7 +132,7 @@ async function serveChatGpt(request: Request, env: Env, auth: LanternPrincipal):
   }
   if (method === 'tools/call') {
     const name = params?.name ?? '';
-    if (!allowsTool(env, name)) {
+    if (!allowsTool(env, name, auth.grantRemember)) {
       // Tools outside the configured allowlist never reach the upstream.
       console.info(JSON.stringify({
         event: 'lantern.oauth.tool', tool: name, outcome: 'denied_tool_not_allowed',
@@ -201,7 +204,7 @@ async function serveChatGpt(request: Request, env: Env, auth: LanternPrincipal):
     }
     if (Array.isArray(payload?.result?.tools)) {
       payload.result.tools = payload.result.tools
-        .filter((tool) => allowsTool(env, tool?.name ?? ''))
+        .filter((tool) => allowsTool(env, tool?.name ?? '', auth.grantRemember))
         .map((tool) => ({ ...tool, annotations: { ...tool.annotations, readOnlyHint: isReadTool(tool.name ?? '') } }));
     }
     const receiptId = crypto.randomUUID();
@@ -228,7 +231,37 @@ async function serveChatGpt(request: Request, env: Env, auth: LanternPrincipal):
   return proxied;
 }
 
+// Automated authorization-health inventory (LK-AUTH-001): counts only —
+// key names, secrets and token material never appear. Scheduled hourly by
+// the deployment cron; observability retains the events as queryable
+// evidence (hungry drops in grant counts become visible).
+async function authorizationHealth(env: Env): Promise<void> {
+  const kv = env.OAUTH_KV;
+  if (!kv) return;
+  let grants = 0;
+  let clients = 0;
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await kv.list({ cursor });
+    for (const key of page.keys) {
+      if (key.name.startsWith('grant:')) grants += 1;
+      else if (key.name.startsWith('client:')) clients += 1;
+    }
+    if (page.list_complete) break;
+    cursor = page.cursor;
+  }
+  console.info(JSON.stringify({ event: 'lantern.oauth.health', grants, clients }));
+}
+
 export default {
+  async scheduled(_controller: unknown, env: Env): Promise<void> {
+    // Health must never throw: a broken inventory is silence, not an outage.
+    try {
+      await authorizationHealth(env);
+    } catch {
+      return;
+    }
+  },
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     // The provider sees grant-fenced KV: deleting a grant revokes its
     // outstanding access tokens immediately (not just at expiry).

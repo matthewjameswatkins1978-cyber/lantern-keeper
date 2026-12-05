@@ -97,8 +97,13 @@ and rollback stays a single-worker operation.
    (run the local suite: `npm test` in `apps/lantern-chatgpt`).
 
 The OAuth token grants read-only memory access in the configured scope only.
-Access tokens expire after one hour; refresh grants after seven days. OAuth
-grants cannot mint static bearer credentials. Existing bearer clients
+Access tokens expire after one hour and renew automatically via refresh.
+Refresh grants are durable: they never expire by themselves and survive
+gateway deployments, configuration reformatting and inactivity; they are
+revoked by explicit grant deletion or callback-list removal. Grants consented
+under a historical scope name keep their original capability on refresh and
+API calls (a `lantern:read` consent stays read-only; nothing ever widens).
+OAuth grants cannot mint static bearer credentials. Existing bearer clients
 continue to use the untouched `/mcp` Worker.
 
 Keep request/invocation logging off to avoid retaining OAuth URLs. A live log
@@ -123,7 +128,12 @@ token material and OAuth URLs out of the evidence. A receipt on a read
 confirms the Worker handled that call.
 
 Local runtime coverage is in
-`apps/lantern-chatgpt/tests/adversarial/lantern-chatgpt-oauth.test.ts`.
+`apps/lantern-chatgpt/tests/adversarial/lantern-chatgpt-oauth.test.ts` and
+grant-persistence/deployment-continuity coverage in
+`apps/lantern-chatgpt/tests/adversarial/grant-persistence.test.ts`.
+Authorization health is monitorable through the hourly scheduled inventory
+(the `lantern.oauth.health` event reports grant and client counts) when the
+cron trigger and observability are enabled in the deployment config.
 The test builds the bundled Worker and exercises the real MCP SDK over
 Streamable HTTP against a stub backend. Native Chat and Work acceptance are
 separate from this test.

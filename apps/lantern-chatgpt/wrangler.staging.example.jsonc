@@ -9,8 +9,13 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
+  // LK-AUTH-001: observability retains the authorization receipts and the
+  // hourly scheduled health inventory as queryable evidence.
   "observability": {
-    "enabled": false
+    "enabled": true
+  },
+  "triggers": {
+    "crons": ["0 * * * *"]
   },
   "kv_namespaces": [
     {

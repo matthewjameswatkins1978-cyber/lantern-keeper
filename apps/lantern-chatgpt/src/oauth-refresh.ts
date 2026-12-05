@@ -83,7 +83,10 @@ export async function rotateLanternOAuthToken(
   const retryKey = 'retry:' + digest;
   const retry = await records.get(retryKey, 'json') as RetryRecord | null;
   const grant = await records.get(grantKey, 'json') as Grant | null;
-  if (retry && retry.expiresAt > clock() && grant && (grant.expiresAt ?? 0) > clock()) {
+  // An immortal grant (no expiresAt) is alive by definition; the only
+  // revocation signal for it is deletion of the grant record itself.
+  if (retry && retry.expiresAt > clock() && grant &&
+      (grant.expiresAt === undefined || grant.expiresAt > clock())) {
     const plaintext = await crypto.subtle.decrypt({
       name: 'AES-GCM', iv: Buffer.from(retry.iv, 'base64url'), additionalData: encoder.encode(digest),
     }, await encryptionKey(incoming), Buffer.from(retry.body, 'base64url'));
