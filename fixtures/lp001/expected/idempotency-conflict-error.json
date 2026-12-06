@@ -1,0 +1,14 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "apps/lighting-worker/src/lib.rs tools/call error mapping (documented typed JSON-RPC transport contract; smoke doc: invalid→400, idempotency_conflict/revision_conflict→409)",
+    "note": "Shape returned when the same idempotency key is replayed with a CHANGED payload: JSON-RPC error object with typed marker in error.data. Nothing is written. Not yet observed live (needs a write-capable credential); proven at the store layer by crates/lighting-store-d1/tests/atomic_semantics.rs."
+  },
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": {
+    "code": -32000,
+    "message": "idempotency conflict: key already used with a different payload",
+    "data": { "typed": "idempotency_conflict" }
+  }
+}

@@ -21,3 +21,7 @@ Desktop.ini
 
 # Cloudflare deployment cache (per-machine, never commit).
 .wrangler/
+
+# Python bytecode (generated, never commit).
+__pycache__/
+*.pyc

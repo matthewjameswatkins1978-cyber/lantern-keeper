@@ -2388,6 +2388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lantern-plug"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

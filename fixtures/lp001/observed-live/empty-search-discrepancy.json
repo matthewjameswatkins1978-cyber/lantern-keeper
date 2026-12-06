@@ -1,0 +1,27 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_search {query:'zzqx-empty-check-0a1-nomatch', scope:{project:'lantern'}, limit:3} (results trimmed to first)",
+    "note": "COMPATIBILITY DISCREPANCY, not a contract fixture: a nonsense query still returned 3 unrelated candidates with match_kind 'exact' and reasons ['lexical-match:2']. Hosted 0.2.1 search does not return a clean zero-hit response for no-match queries. Plug consumers must therefore never treat non-empty results as proof of relevance, and must not treat empty as transport failure (the reverse rule). Recorded so LP-002 can decide the intended semantics."
+  },
+  "candidate_count": 127,
+  "count": 3,
+  "query": "zzqx-empty-check-0a1-nomatch",
+  "results": [
+    {
+      "belief_id": null,
+      "kind": "note",
+      "match_kind": "exact",
+      "note_id": "91f024f7515cd075fb5191595b80eff2",
+      "payload": "LP-SPEC-001 revision 0.1, Lantern Plug Road to 1.0. ... [trimmed; unrelated to query]",
+      "payload_truncated": true,
+      "reasons": ["lexical-match:2"],
+      "score": 2,
+      "source_id": "9ccf928bd07cb894607f3a9b0766a0df"
+    }
+  ],
+  "scope_hash": "f1e000eb6d7503e608db8beb13929716207be2fd11dd0ca9e83589d347433730",
+  "truncated": true
+}

@@ -1,0 +1,11 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_search {query:'Lantern', scope:{project:'other-scope'}, limit:3} with the read-only project=lantern credential",
+    "note": "Cross-scope denial: exact normalised scope membership, fails closed. Surfaced as HTTP 200 + result.isError=true with the typed payload verbatim."
+  },
+  "typed": "forbidden",
+  "message": "forbidden: scope not granted to this credential"
+}

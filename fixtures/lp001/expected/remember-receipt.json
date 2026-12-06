@@ -1,0 +1,14 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "apps/lighting-worker/src/lib.rs remember() + crates/lighting-store-d1 remember_m1.rs",
+    "note": "Exact receipt shape returned by a fresh (non-replayed) keyed remember. Replay returns the identical receipt with replayed=true. Proven deterministically by lighting-store-d1 tests; live hosted write pending a write-capable credential (documented gap)."
+  },
+  "receipt_id": "receipt-00000000000000000000000000000000",
+  "source_id": "0123456789abcdef0123456789abcdef",
+  "memory_id": "memory-00000000000000000000000000000000",
+  "envelope_version": "lantern-keeper-write-envelope-v1",
+  "accepted_at": "2026-01-01T00:00:00.000000000Z",
+  "scope_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "replayed": false
+}

@@ -1,0 +1,22 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_get_source {source_id:'16ec8ae45a60ce6bfcf95d91e8bfb8d9', scope:{project:'lantern'}} (content trimmed)",
+    "note": "Exact source readback. source_id equals the first 32 hex chars of fingerprint (sha256). Full content is returned byte-identical when truncated=false; callers must compare content equality, never payload previews."
+  },
+  "scope_hash": "f1e000eb6d7503e608db8beb13929716207be2fd11dd0ca9e83589d347433730",
+  "source": {
+    "content": "Owner direction — universal Lantern Keeper plug, 2026-12-06. ... [trimmed]",
+    "content_bytes": 1846,
+    "created_at": "2026-12-06T04:55:19.731000000Z",
+    "fingerprint": "16ec8ae45a60ce6bfcf95d91e8bfb8d9d61f6bed231e7e4c437f49874522d8a0",
+    "kind": "note",
+    "next_offset": null,
+    "source_id": "16ec8ae45a60ce6bfcf95d91e8bfb8d9",
+    "span_end": null,
+    "span_start": null,
+    "truncated": false
+  }
+}

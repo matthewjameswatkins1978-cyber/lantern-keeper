@@ -1,0 +1,11 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_remember with a read-only credential (actor: lantern-shared principal, project=lantern scope)",
+    "note": "Domain refusal surfaced as HTTP 200 + result.isError=true with the typed payload verbatim (LK-021-B). Nothing was written."
+  },
+  "typed": "forbidden",
+  "message": "forbidden: credential lacks write permission"
+}

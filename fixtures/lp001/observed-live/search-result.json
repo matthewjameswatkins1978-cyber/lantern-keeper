@@ -1,0 +1,32 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_search {query:'Lantern Plug', scope:{project:'lantern'}, limit:3} (first result kept, payload trimmed)",
+    "note": "Read-only credential; candidate_count 128, lanes_capped true, truncated true."
+  },
+  "candidate_count": 128,
+  "count": 3,
+  "fuzzy_fallback": false,
+  "lanes": ["typed-belief", "ordinary-note"],
+  "lanes_capped": true,
+  "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
+  "results": [
+    {
+      "belief_id": null,
+      "content_chars": 1057,
+      "current_revision": "2026-12-06T04:56:30.444000000Z",
+      "kind": "note",
+      "match_kind": "exact",
+      "note_id": "226f86dbcaf7762ae356d1f2f06162e1",
+      "payload": "Matthew approves Lantern Plug as official open-source component ... [trimmed]",
+      "payload_truncated": true,
+      "reasons": ["lexical-match:2"],
+      "score": 2,
+      "source_id": "20cf9cf4e22135cb5944341e816ae0b9"
+    }
+  ],
+  "scope_hash": "f1e000eb6d7503e608db8beb13929716207be2fd11dd0ca9e83589d347433730",
+  "truncated": true
+}

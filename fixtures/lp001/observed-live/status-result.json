@@ -1,0 +1,14 @@
+{
+  "_provenance": {
+    "origin": "observed-live",
+    "surface": "lantern-keeper-mcp hosted worker 0.2.1, protocol 2026-07-28",
+    "date": "2026-12-06",
+    "call": "tools/call lantern_status {}"
+  },
+  "legacy_native_write_path": false,
+  "protocol": "2026-07-28",
+  "schema_version": "hosted-2",
+  "server": "lantern-keeper-mcp",
+  "version": "0.2.1",
+  "writer": "lighting-worker (D1 batch)"
+}
