@@ -242,9 +242,9 @@ fn mixed_scope_principals_enforce_grants_per_scope() {
     authorize(&mixed, Tool::Remember, Some(&lantern)).expect("write on read-write scope");
     match authorize(&mixed, Tool::Remember, Some(&other)) {
         Err(CoreError::Forbidden(_)) => {}
-        result => panic!(
-            "per-scope enforcement broken: write allowed on a read-only scope: {result:?}"
-        ),
+        result => {
+            panic!("per-scope enforcement broken: write allowed on a read-only scope: {result:?}")
+        }
     }
 
     // Unlisted scopes stay closed regardless of the union bits.
