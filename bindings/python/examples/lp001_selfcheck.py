@@ -58,6 +58,44 @@ def main() -> int:
     empty = lp.SearchResults.from_payload(load("observed-live/empty-search-discrepancy.json"))
     assert empty.count == 3  # pinned discrepancy: nonsense query, unrelated hits
 
+    # Negative wire-boundary fixtures (shared with the Rust tests).
+    wrong_id = load("expected/negative/wrong-rpc-id.json")
+    try:
+        lp.check_envelope(wrong_id, 1)
+        raise AssertionError("envelope with mismatched id was accepted")
+    except lp.ProtocolError:
+        pass
+
+    malformed = load("expected/negative/malformed-envelope.json")
+    try:
+        lp.check_envelope(malformed, 1)
+        raise AssertionError("malformed envelope was accepted")
+    except lp.ProtocolError:
+        pass
+
+    is_err_fixture = load("expected/negative/is-error-not-boolean.json")
+    try:
+        lp.tool_is_error(is_err_fixture)
+        raise AssertionError("string isError was coerced")
+    except lp.ProtocolError:
+        pass
+
+    bad_search = load("expected/negative/search-wrong-field-types.json")
+    try:
+        lp.SearchResults.from_payload(bad_search)
+        raise AssertionError("string counts were coerced into integers")
+    except lp.ProtocolError:
+        pass
+
+    redirect_doc = load("expected/negative/refuse-redirect.json")
+    assert str(redirect_doc["expected_client_behaviour"]).startswith("refuse")
+
+    # Scope immutability: caller mutation after construction must not leak.
+    mutable_scope = {"project": "lantern"}
+    scoped_client = lp.PlugClient("http://127.0.0.1:1/mcp", "t", mutable_scope)
+    mutable_scope["project"] = "evil"
+    assert scoped_client.scope["project"] == "lantern", "scope was aliased, not copied"
+
     client = lp.PlugClient("http://127.0.0.1:1/mcp", "test-token", {"project": "lantern"})
     for content, key in [("x", "k" * 129), ("x", "a|b"), ("   ", "ok")]:
         try:

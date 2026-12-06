@@ -1,0 +1,10 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "Plug client wire boundary (both bindings/python/lantern_plug.py and crates/lantern-plug/src/lib.rs)",
+    "note": "Negative fixture: a non-success HTTP response (302 redirect) that a lenient HTTP client might follow, leaking the bearer credential cross-origin. The Plug contract requires refusing redirects rather than following them. Recorded as expected behaviour for both implementations; the fixture documents the refusal contract, it is not a response body to parse as data."
+  },
+  "http_status": 302,
+  "location": "https://other-origin.example/mcp",
+  "expected_client_behaviour": "refuse (typed protocol error), never follow, never re-send the bearer credential to the redirect target"
+}

@@ -1,0 +1,22 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "Plug client wire boundary (both bindings/python/lantern_plug.py and crates/lantern-plug/src/lib.rs)",
+    "note": "Negative fixture: lantern_search payload with candidate_count and count as STRINGS instead of integers, and truncated as the integer 0 instead of a boolean. Coercion would silently accept it; a strict client must fail the parse as a protocol violation. Shape mirrors the observed live search response (search-result.json); field values are synthesised negatives."
+  },
+  "candidate_count": "127",
+  "count": "3",
+  "truncated": 0,
+  "scope_hash": "f1e000eb6d7503e608db8beb13929716207be2fd11dd0ca9e83589d347433730",
+  "results": [
+    {
+      "source_id": "16ec8ae45a60ce6bfcf95d91e8bfb8d9",
+      "note_id": "note_synthetic",
+      "kind": "note",
+      "match_kind": "exact",
+      "score": 2,
+      "payload": "synthetic negative candidate",
+      "payload_truncated": false
+    }
+  ]
+}

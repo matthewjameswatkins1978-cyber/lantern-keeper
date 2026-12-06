@@ -177,3 +177,58 @@ fn live_read_only_status_and_search() {
     let results = client.search("Lantern Plug", 3).expect("search");
     assert!(results.count >= 1);
 }
+
+// ---- negative wire-boundary fixtures (shared with the Python client) ----
+
+#[test]
+fn rejects_wrong_rpc_id_envelope() {
+    let fixture = fixture("expected/negative/wrong-rpc-id.json");
+    strip_provenance(&fixture);
+    let error = lantern_plug::check_envelope_for_tests(&fixture, 1)
+        .expect_err("an envelope whose id does not match the request must be rejected");
+    assert!(matches!(error, PlugError::Protocol(_)), "{error}");
+}
+
+#[test]
+fn rejects_malformed_envelope() {
+    let fixture = fixture("expected/negative/malformed-envelope.json");
+    strip_provenance(&fixture);
+    let error = lantern_plug::check_envelope_for_tests(&fixture, 1)
+        .expect_err("a non-2.0 envelope without a result must be rejected");
+    assert!(matches!(error, PlugError::Protocol(_)), "{error}");
+}
+
+#[test]
+fn rejects_is_error_that_is_not_a_boolean() {
+    let fixture = fixture("expected/negative/is-error-not-boolean.json");
+    strip_provenance(&fixture);
+    let error = lantern_plug::tool_is_error_for_tests(&fixture)
+        .expect_err("a string isError must never be coerced into success");
+    assert!(matches!(error, PlugError::Protocol(_)), "{error}");
+}
+
+#[test]
+fn search_fixture_with_wrong_field_types_fails_strict_parse() {
+    let fixture = fixture("expected/negative/search-wrong-field-types.json");
+    strip_provenance(&fixture);
+    let parse: Result<SearchResults, _> = serde_json::from_value(fixture);
+    assert!(
+        parse.is_err(),
+        "string counts and integer truncated flags must not coerce into typed results"
+    );
+}
+
+#[test]
+fn redirect_fixture_documents_refusal_contract() {
+    let fixture = fixture("expected/negative/refuse-redirect.json");
+    strip_provenance(&fixture);
+    assert_eq!(fixture["http_status"], 302);
+    assert!(
+        fixture["expected_client_behaviour"]
+            .as_str()
+            .expect("behaviour documented")
+            .starts_with("refuse")
+    );
+    // The Rust client is built with reqwest redirect Policy::none(); the
+    // Python client refuses via an HTTPRedirectHandler that returns None.
+}

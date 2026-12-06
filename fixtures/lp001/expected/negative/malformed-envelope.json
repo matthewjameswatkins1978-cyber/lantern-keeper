@@ -1,0 +1,10 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "Plug client wire boundary (both bindings/python/lantern_plug.py and crates/lantern-plug/src/lib.rs)",
+    "note": "Negative fixture: response envelope with the wrong protocol marker and no result field. A strict client must reject it as a protocol violation. Synthesised; not yet observed live from the hosted worker."
+  },
+  "jsonrpc": "1.0",
+  "id": 1,
+  "outcome": "success"
+}

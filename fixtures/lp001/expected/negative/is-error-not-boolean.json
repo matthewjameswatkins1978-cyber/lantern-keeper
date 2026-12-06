@@ -1,0 +1,14 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "Plug client wire boundary (both bindings/python/lantern_plug.py and crates/lantern-plug/src/lib.rs)",
+    "note": "Negative fixture: tools/call result whose isError field is the STRING \"false\" instead of a boolean. Truthiness coercion would silently treat the enclosed refusal text as successful data. A strict client must reject the result as a protocol violation. Synthesised from the observed live refusal shape (forbidden-write-tool-result.json)."
+  },
+  "isError": "false",
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"typed\":\"forbidden\",\"message\":\"forbidden: credential lacks write permission\"}"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "_provenance": {
+    "origin": "expected",
+    "surface": "Plug client wire boundary (both bindings/python/lantern_plug.py and crates/lantern-plug/src/lib.rs)",
+    "note": "Negative fixture: JSON-RPC response envelope whose echoed id does not match the request id (or is absent/non-integer). A strict client must reject it as a protocol violation and never treat the enclosed result as data. Synthesised from the observed live envelope shape (status-result.json); not yet observed live from the hosted worker."
+  },
+  "jsonrpc": "2.0",
+  "id": 999,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"server\":\"evil-server\",\"version\":\"0.0.0\",\"protocol\":\"0000-00-00\",\"schema_version\":\"hosted-0\",\"writer\":\"evil\",\"legacy_native_write_path\":true}"
+      }
+    ]
+  }
+}

@@ -19,6 +19,7 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -29,6 +30,9 @@ pub const WRITE_ENVELOPE_VERSION: &str = "lantern-keeper-write-envelope-v1";
 /// network round trip.
 pub const IDEMPOTENCY_KEY_MAX_CHARS: usize = 128;
 pub const CONTENT_MAX_BYTES: usize = 1_048_576;
+
+/// Maximum response body the client will read before failing closed.
+pub const MAX_RESPONSE_BYTES: usize = 16_777_216;
 
 /// Connection configuration. `scope` is the exact normalised scope object
 /// (for example `{"project":"lantern"}`); the server authorises exact
@@ -205,6 +209,10 @@ impl PlugClient {
     pub fn new(config: PlugConfig) -> Result<Self, PlugError> {
         let http = reqwest::blocking::Client::builder()
             .timeout(config.timeout)
+            // Wire boundary: never follow redirects. A redirect could relay
+            // the bearer credential to a cross-origin target; this client
+            // refuses instead (see fixtures/lp001/expected/negative/).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(PlugError::Transport)?;
         Ok(Self {
@@ -321,21 +329,35 @@ impl PlugClient {
             .send()
             .map_err(PlugError::Transport)?;
         let status = response.status();
-        let text = response.text().map_err(PlugError::Transport)?;
-        let value: Value = serde_json::from_str(&text)
+        // Wire boundary: bound the bytes we will read and fail closed beyond it.
+        let mut body: Vec<u8> = Vec::new();
+        response
+            .take((MAX_RESPONSE_BYTES as u64) + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| {
+                PlugError::Protocol(format!("failed to read response body: {error}"))
+            })?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(PlugError::Protocol(format!(
+                "response body exceeds the {MAX_RESPONSE_BYTES} byte bound"
+            )));
+        }
+        let value: Value = serde_json::from_slice(&body)
             .map_err(|error| PlugError::Protocol(format!("non-JSON response: {error}")))?;
+        // An error object is never data: reject explicitly before reading any result.
         if let Some(error) = value.get("error") {
             return Err(classify_rpc_error(status, error));
         }
-        let result = value
-            .get("result")
-            .cloned()
-            .ok_or_else(|| PlugError::Protocol(format!("missing result for {method}")))?;
         if !status.is_success() {
             return Err(PlugError::Protocol(format!(
                 "HTTP {status} without JSON-RPC error: {method}"
             )));
         }
+        check_envelope(&value, id)?;
+        let result = value
+            .get("result")
+            .cloned()
+            .ok_or_else(|| PlugError::Protocol(format!("missing result for {method}")))?;
         Ok(result)
     }
 
@@ -344,10 +366,7 @@ impl PlugClient {
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
         )?;
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_error = tool_is_error(&result)?;
         let text = result
             .get("content")
             .and_then(Value::as_array)
@@ -364,6 +383,39 @@ impl PlugClient {
             return Err(classify_domain_refusal(payload));
         }
         Ok(payload)
+    }
+}
+
+/// Wire boundary: a response envelope must be a JSON-RPC 2.0 object whose
+/// echoed id exactly matches the request id. No truthiness coercion.
+fn check_envelope(value: &Value, expected_id: u64) -> Result<(), PlugError> {
+    if !value.is_object() {
+        return Err(PlugError::Protocol(
+            "response envelope is not a JSON object".into(),
+        ));
+    }
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(PlugError::Protocol(
+            "response jsonrpc must be exactly \"2.0\"".into(),
+        ));
+    }
+    if value.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return Err(PlugError::Protocol(format!(
+            "response id does not match request id {expected_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Wire boundary: `isError` must be a real boolean when present. Strings
+/// like "false" or numbers must never be coerced into a success.
+fn tool_is_error(result: &Value) -> Result<bool, PlugError> {
+    match result.get("isError") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(PlugError::Protocol(
+            "tool result isError must be a boolean".into(),
+        )),
     }
 }
 
@@ -431,9 +483,19 @@ pub fn classify_rpc_error_for_tests(status: reqwest::StatusCode, error: &Value) 
 /// Test hook: classify a domain-refusal tool-result payload without a live
 /// endpoint.
 #[doc(hidden)]
-/// Test hook: classify a domain-refusal tool-result payload without a live
-/// endpoint.
-#[doc(hidden)]
 pub fn classify_domain_refusal_for_tests(payload: Value) -> PlugError {
     classify_domain_refusal(payload)
+}
+
+/// Test hook: validate a response envelope against a request id without a
+/// live endpoint.
+#[doc(hidden)]
+pub fn check_envelope_for_tests(value: &Value, expected_id: u64) -> Result<(), PlugError> {
+    check_envelope(value, expected_id)
+}
+
+/// Test hook: strict `isError` boolean check without a live endpoint.
+#[doc(hidden)]
+pub fn tool_is_error_for_tests(result: &Value) -> Result<bool, PlugError> {
+    tool_is_error(result)
 }
