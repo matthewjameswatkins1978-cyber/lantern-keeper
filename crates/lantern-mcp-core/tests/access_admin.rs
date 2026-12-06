@@ -270,6 +270,40 @@ fn access_tools_are_named_classified_and_write_gated() {
 }
 
 #[test]
+fn steward_flag_is_never_narrowed_by_grants() {
+    // Lucy finding 1 (steward authorization): the workshop-steward flag is
+    // operator authority and an explicit grant set must never demote a
+    // designated steward. Ordinary principals with the same grants stay
+    // narrowed — the contrast pins both directions.
+    let steward = principal_from_managed_grants(
+        "steward",
+        true,
+        &[(
+            r#"{"project":"lantern"}"#.to_owned(),
+            true,
+            false, // read-only grant: must not demote the steward
+        )],
+    )
+    .expect("valid steward grants");
+    let ungranted: Scope = BTreeMap::from([("project".to_owned(), "other".to_owned())]);
+    authorize(&steward, Tool::Remember, Some(&ungranted))
+        .expect("steward write on an ungranted project must pass");
+    authorize(&steward, Tool::Remember, Some(&lantern_scope()))
+        .expect("steward write on the granted project must pass");
+
+    let ordinary = principal_from_managed_grants(
+        "agent",
+        false,
+        &[(r#"{"project":"lantern"}"#.to_owned(), true, false)],
+    )
+    .expect("valid ordinary grants");
+    match authorize(&ordinary, Tool::Remember, Some(&ungranted)) {
+        Err(CoreError::Forbidden(_)) => {}
+        result => panic!("ordinary principal must stay narrowed: {result:?}"),
+    }
+}
+
+#[test]
 fn mixed_scope_principals_enforce_grants_per_scope() {
     // Regression: a principal holding `lantern: read+write` AND `other:
     // read only` must be denied writes on `other` even though its union

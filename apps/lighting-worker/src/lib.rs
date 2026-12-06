@@ -191,8 +191,22 @@ async fn authenticate_request(
     if let Some(principal) = managed_principal(env, &digest).await? {
         return Ok(principal);
     }
+    // The dedicated deployment-proof credential stays reachable ACROSS the
+    // cutover (contract §6: it remains isolated and cannot manage access —
+    // fixed synthetic scope, workshop_steward=false, so the steward guard
+    // keeps it off the management surface). It is checked before the
+    // cutover deny so the deploy pipeline's proof keeps working after the
+    // ordinary registry retires.
+    if let Ok(proof_hash) = env.secret(DEPLOY_PROOF_HASH_SECRET)
+        && let Ok(principal) = authenticate_deploy_proof(&proof_hash.to_string(), token)
+    {
+        return Ok(principal);
+    }
     if cutover_active(env).await? {
-        // Post-cutover the secret registry is retired: unmanaged denies.
+        // Post-cutover the ordinary secret registry is retired: an
+        // unmanaged ordinary bearer denies with no fallthrough — including
+        // the enrollment secret (new identities bind through the managed
+        // path or the owner migration, not the bootstrap registry).
         return Err(CoreError::Auth);
     }
     // Secret is a StringBinding: Display yields the value synchronously.
@@ -210,11 +224,6 @@ async fn authenticate_request(
         .to_string();
     let project_entries = load_credentials(&project_secret).map_err(|_| CoreError::Auth)?;
     if let Ok(principal) = authenticate(&project_entries, token) {
-        return Ok(principal);
-    }
-    if let Ok(proof_hash) = env.secret(DEPLOY_PROOF_HASH_SECRET)
-        && let Ok(principal) = authenticate_deploy_proof(&proof_hash.to_string(), token)
-    {
         return Ok(principal);
     }
     let enrollment = env

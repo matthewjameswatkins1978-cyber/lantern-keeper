@@ -674,7 +674,13 @@ pub fn authorize(
                 "scope not granted to this credential".into(),
             ));
         }
-        if !principal.grants.is_empty() {
+        // Per-scope grants constrain ORDINARY principals only. The
+        // workshop-steward flag is the operator authority the scope rule
+        // above already honours ("a steward may choose any project") and
+        // never narrows: an explicit grant set must not silently demote a
+        // designated steward (steward authorization resolution, Lucy
+        // finding 1).
+        if !principal.grants.is_empty() && !principal.workshop_steward {
             let needed = if tool.is_write() { "write" } else { "read" };
             let granted = principal.grants.iter().any(|grant| {
                 grant.scope == normalised && grant.permissions.iter().any(|p| p == needed)
