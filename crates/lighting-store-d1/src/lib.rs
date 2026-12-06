@@ -678,6 +678,10 @@ pub fn access_cutover_flag() -> SqlStatement {
 pub struct AccessMutationInput {
     /// Idempotency composite key (principal|request_kind|caller key).
     pub receipt_key: String,
+    /// Receipt kind labelling: "access_set" (grants/state) or
+    /// "access_bind" (dedicated credential binding). Must match the kind
+    /// embedded in `receipt_key`.
+    pub request_kind: String,
     /// Envelope digest of the mutation arguments; replay detection.
     pub payload_hash: String,
     pub receipt_id: String,
@@ -775,10 +779,11 @@ pub fn build_access_mutation_batch(
     // Receipt guarded on the exact CAS above: revision AND nonce must both
     // match this request, so a missed CAS writes no receipt.
     batch.push(SqlStatement::new(
-        "INSERT INTO access_idempotency (key, principal, request_kind, payload_hash, result_json, created_at) SELECT ?, ?, 'access_set', ?, ?, ? WHERE (SELECT revision FROM access_principal WHERE principal = ?) = ? AND (SELECT cas_nonce FROM access_principal WHERE principal = ?) = ?",
+        "INSERT INTO access_idempotency (key, principal, request_kind, payload_hash, result_json, created_at) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT revision FROM access_principal WHERE principal = ?) = ? AND (SELECT cas_nonce FROM access_principal WHERE principal = ?) = ?",
         vec![
             input.receipt_key.clone().into(),
             input.principal.clone().into(),
+            input.request_kind.clone().into(),
             input.payload_hash.clone().into(),
             input.result_json.clone().into(),
             input.accepted_at.clone().into(),

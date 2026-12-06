@@ -115,6 +115,7 @@ fn mutation(principal: &str, caller_key: &str, revision: i64) -> AccessMutationI
     let composite = access_idempotency_composite_key("pi", "access_set", caller_key);
     AccessMutationInput {
         receipt_key: composite.clone(),
+        request_kind: "access_set".to_owned(),
         payload_hash: format!("payload-{caller_key}"),
         receipt_id: format!("rcpt-{caller_key}"),
         accepted_at: T0.to_owned(),

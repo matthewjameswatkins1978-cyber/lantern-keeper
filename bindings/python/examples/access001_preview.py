@@ -103,17 +103,17 @@ def main():
     names = [t.get("name") for t in (envelope.get("result") or {}).get("tools", [])]
     access_names = [n for n in names if n and n.startswith("lantern_access_")]
     check(
-        "S2 steward sees all three access tools (11 total)",
-        status == 200 and len(access_names) == 3 and len(names) == 11,
+        "S2 steward sees all four access tools (12 total)",
+        status == 200 and len(access_names) == 4 and len(names) == 12,
         f"http={status} total={len(names)} access={sorted(access_names)}",
     )
 
-    # S3: create the managed principal; digest binding hashed server-side.
+    # S3: create the managed principal — conversational surface only:
+    # grants and state, NO credential material, NO digest outputs, NO role
+    # (binding split, Lucy HOLD 2026-12-06).
     set_args = {
         "principal": "preview-agent",
-        "workshop_steward": False,
         "grants": [{"scope": {"project": "lantern"}, "can_read": True, "can_write": True}],
-        "bind_tokens": [agent],
         "revision": 0,
         "idempotency_key": "preview-key-1",
     }
@@ -121,12 +121,37 @@ def main():
     rid += 1
     receipt = tool_text(envelope)
     first_receipt_id = receipt.get("receipt_id")
+    leak_keys = [
+        key for key in ("bind_tokens", "bound_credential_digests",
+                        "revoked_credential_digests", "workshop_steward")
+        if key in receipt
+    ]
     check(
-        "S3 access_set creates managed principal, revision 1, digest bound",
+        "S3 access_set creates principal rev 1 with grant-only receipt (no credential/role keys)",
         status == 200 and not (envelope.get("result") or {}).get("isError")
         and receipt.get("revision") == 1 and receipt.get("replayed") is False
-        and receipt.get("bound_credential_digests") == [agent_digest],
-        f"http={status} revision={receipt.get('revision')} replayed={receipt.get('replayed')}",
+        and leak_keys == [],
+        f"http={status} revision={receipt.get('revision')} leaked_keys={leak_keys}",
+    )
+
+    # S3b: dedicated binding surface — DIGEST only, raw bearer never sent.
+    bind_args = {
+        "principal": "preview-agent",
+        "bind_digests": [agent_digest],
+        "revision": 1,
+        "idempotency_key": "preview-bind-1",
+    }
+    status, envelope = call_tool(
+        args.endpoint, steward, "lantern_access_bind_credential", bind_args, rid
+    )
+    rid += 1
+    bind_receipt = tool_text(envelope)
+    check(
+        "S3b bind_credential binds digest at revision 2 (digest-only args)",
+        status == 200 and not (envelope.get("result") or {}).get("isError")
+        and bind_receipt.get("revision") == 2
+        and bind_receipt.get("bound_digests") == [agent_digest],
+        f"http={status} revision={bind_receipt.get('revision')}",
     )
 
     # S4: byte-identical replay of the same key + payload.
@@ -149,9 +174,9 @@ def main():
     credentials = readback.get("credentials") or []
     grants = readback.get("grants") or []
     check(
-        "S5 access_get readback: active, rev 1, grant r/w, digest bound",
+        "S5 access_get readback: active, rev 2, grant r/w, digest bound",
         status == 200 and readback.get("state") == "active"
-        and readback.get("revision") == 1
+        and readback.get("revision") == 2
         and len(credentials) == 1
         and credentials[0].get("token_sha256") == agent_digest
         and credentials[0].get("state") == "active"
@@ -184,16 +209,16 @@ def main():
         "principal": "preview-agent",
         "state": "revoked",
         "grants": [],
-        "revision": 1,
+        "revision": 2,
         "idempotency_key": "preview-key-2",
     }
     status, envelope = call_tool(args.endpoint, steward, "lantern_access_set", revoke_args, rid)
     rid += 1
     revoked = tool_text(envelope)
     check(
-        "S7 revoke applies at revision 2 (identity preserved)",
+        "S7 revoke applies at revision 3 (identity preserved)",
         status == 200 and revoked.get("state") == "revoked"
-        and revoked.get("revision") == 2,
+        and revoked.get("revision") == 3,
         f"http={status} state={revoked.get('state')} revision={revoked.get('revision')}",
     )
 
@@ -212,18 +237,22 @@ def main():
         "principal": "preview-agent",
         "state": "active",
         "grants": [{"scope": {"project": "lantern"}, "can_read": True, "can_write": True}],
-        "revision": 2,
+        "revision": 3,
         "idempotency_key": "preview-key-3",
     }
     status, envelope = call_tool(args.endpoint, steward, "lantern_access_set", regrant_args, rid)
     rid += 1
     regranted = tool_text(envelope)
+    digest_keys = [
+        key for key in ("bound_credential_digests", "revoked_credential_digests")
+        if key in regranted
+    ]
     check(
-        "S9 regrant applies at revision 3 without rebinding any credential",
+        "S9 regrant applies at revision 4 with no credential keys on the receipt",
         status == 200 and regranted.get("state") == "active"
-        and regranted.get("revision") == 3
-        and regranted.get("bound_credential_digests") == [],
-        f"http={status} state={regranted.get('state')} revision={regranted.get('revision')}",
+        and regranted.get("revision") == 4
+        and digest_keys == [],
+        f"http={status} state={regranted.get('state')} revision={regranted.get('revision')} leaked={digest_keys}",
     )
     status, envelope = call_tool(args.endpoint, agent, "lantern_status", {}, rid)
     rid += 1
@@ -289,6 +318,53 @@ def main():
         "S12 same key + different payload rejected typed idempotency_conflict",
         status == 409 and typed == "idempotency_conflict",
         f"http={status} typed={typed}",
+    )
+
+    # S13: credential-level revocation via the dedicated surface — the
+    # principal stays active, its binding dies (digest-only args).
+    cred_revoke_args = {
+        "principal": "preview-agent",
+        "revoke_digests": [agent_digest],
+        "revision": 4,
+        "idempotency_key": "preview-revoke-1",
+    }
+    status, envelope = call_tool(
+        args.endpoint, steward, "lantern_access_bind_credential", cred_revoke_args, rid
+    )
+    rid += 1
+    cred_revoked = tool_text(envelope)
+    check(
+        "S13 credential digest revoked at revision 5 (principal untouched)",
+        status == 200 and cred_revoked.get("revision") == 5
+        and cred_revoked.get("revoked_digests") == [agent_digest],
+        f"http={status} revision={cred_revoked.get('revision')}",
+    )
+
+    # S14: the SAME bearer is now denied although the principal is active.
+    status, envelope = call_tool(args.endpoint, agent, "lantern_status", {}, rid)
+    rid += 1
+    typed = ((envelope.get("error") or {}).get("data") or {}).get("typed")
+    check(
+        "S14 revoked credential denies the bearer with typed 401 (principal still active)",
+        status == 401 and typed == "unauthenticated",
+        f"http={status} typed={typed}",
+    )
+
+    # S15: readback shows the truth: active principal, revoked credential,
+    # grants preserved across bind and revoke.
+    status, envelope = call_tool(
+        args.endpoint, steward, "lantern_access_get", {"principal": "preview-agent"}, rid
+    )
+    rid += 1
+    final_state = tool_text(envelope)
+    final_creds = final_state.get("credentials") or []
+    check(
+        "S15 access_get: principal active, credential revoked, grants preserved",
+        status == 200 and final_state.get("state") == "active"
+        and len(final_creds) == 1
+        and final_creds[0].get("state") == "revoked"
+        and (final_state.get("grants") or []) != [],
+        f"http={status} principal={final_state.get('state')} credential={final_creds and final_creds[0].get('state')}",
     )
 
     with open(args.out, "w", encoding="utf-8") as handle:

@@ -98,25 +98,42 @@ pub struct AccessGrantInput {
     pub can_write: bool,
 }
 
-/// ACCESS-001 §6 `lantern_access_set`: steward-only managed mutation.
-/// `revision` is the CAS guard against the stored revision (fresh
-/// principals are created at revision 0).
+/// ACCESS-001 §6 `lantern_access_set` (binding split, Lucy HOLD
+/// 2026-12-06): steward-only CONVERSATIONAL grant mutation only — state
+/// and per-scope grants, revision-CAS guarded, idempotent on (caller
+/// principal, "access_set", idempotency key). No credential material, no
+/// digest outputs, and no role mutation live here; credential lifecycle
+/// is the dedicated `lantern_access_bind_credential` surface, and
+/// vault-held raw bearers never travel at all (bindings are digest-only).
+/// The receipt is byte-stable for replay and verified against a live
+/// readback before the result is claimed.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessSetArgs {
     pub principal: String,
-    #[serde(default)]
-    pub workshop_steward: bool,
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
     pub grants: Vec<AccessGrantInput>,
-    /// Raw bearer tokens to bind. Hashed to digests server-side; the raw
-    /// values are never stored, logged, or echoed.
+    pub revision: i64,
+    pub idempotency_key: String,
+}
+
+/// Dedicated, authenticated, steward-only credential binding surface.
+/// Arguments carry DIGESTS only (64-hex SHA-256 of the bearer): the raw
+/// vault-held material never enters model arguments, the wire, or storage.
+/// One binding per digest (primary key); a revoked digest can never be
+/// rebound. Carries no role mutation and no grant changes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialBindArgs {
+    pub principal: String,
+    /// Digests to bind as active credentials for this principal.
     #[serde(default)]
-    pub bind_tokens: Vec<String>,
-    /// Credential digests to revoke permanently.
+    pub bind_digests: Vec<String>,
+    /// Digests to revoke permanently (never rebindable).
     #[serde(default)]
-    pub revoke_credential_digests: Vec<String>,
+    pub revoke_digests: Vec<String>,
     pub revision: i64,
     pub idempotency_key: String,
 }
@@ -339,6 +356,7 @@ pub enum Tool {
     AccessSet,
     AccessGet,
     AccessList,
+    CredentialBind,
 }
 
 impl Tool {
@@ -355,6 +373,7 @@ impl Tool {
             "lantern_access_set" => Some(Self::AccessSet),
             "lantern_access_get" => Some(Self::AccessGet),
             "lantern_access_list" => Some(Self::AccessList),
+            "lantern_access_bind_credential" => Some(Self::CredentialBind),
             _ => None,
         }
     }
@@ -364,6 +383,7 @@ impl Tool {
             Self::AccessSet => "lantern_access_set",
             Self::AccessGet => "lantern_access_get",
             Self::AccessList => "lantern_access_list",
+            Self::CredentialBind => "lantern_access_bind_credential",
             Self::Status => "lantern_status",
             Self::Search => "lantern_search",
             Self::Context => "lantern_context",
@@ -377,13 +397,19 @@ impl Tool {
 
     /// Writes are keyed mutations (correction, remember); reads persist nothing.
     pub fn is_write(self) -> bool {
-        matches!(self, Self::Correct | Self::Remember | Self::AccessSet)
+        matches!(
+            self,
+            Self::Correct | Self::Remember | Self::AccessSet | Self::CredentialBind
+        )
     }
 
     /// ACCESS-001 §6: access management is steward-only by construction.
     /// No grant set, scope, or OAuth ceiling confers it.
     pub fn is_access_admin(self) -> bool {
-        matches!(self, Self::AccessSet | Self::AccessGet | Self::AccessList)
+        matches!(
+            self,
+            Self::AccessSet | Self::AccessGet | Self::AccessList | Self::CredentialBind
+        )
     }
 }
 
@@ -399,12 +425,11 @@ pub fn tool_catalog() -> Value {
         "tools": [
             {
                 "name": "lantern_access_set",
-                "description": "Workshop steward only. Create or update a managed principal: per-scope read/write grants, active/revoked state, credential digest bindings (bearer tokens are hashed server-side, never stored raw), guarded by the stored revision for concurrent-safety. Regrant never revives a revoked credential binding.",
+                "description": "Workshop steward only. Create or update a managed principal: per-scope read/write grants and active/revoked state, guarded by the stored revision for concurrent-safety. Conversational surface: carries no credential material, no digest outputs and no role mutation — credential binding lives on lantern_access_bind_credential. Regrant never revives a revoked credential binding.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "workshop_steward": { "type": "boolean" },
                         "state": { "type": "string", "enum": ["active", "revoked"] },
                         "grants": {
                             "type": "array",
@@ -418,14 +443,26 @@ pub fn tool_catalog() -> Value {
                                 "required": ["scope", "can_read", "can_write"]
                             }
                         },
-                        "bind_tokens": {
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal", "revision", "idempotency_key"]
+                }
+            },
+            {
+                "name": "lantern_access_bind_credential",
+                "description": "Workshop steward only, dedicated credential-binding surface. Arguments carry SHA-256 DIGESTS only (64-hex) — raw bearer material never travels on this or any MCP call; one binding per digest, revoked digests are never rebindable. Idempotent, revision-CAS guarded. No grant changes and no role mutation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "bind_digests": {
                             "type": "array",
-                            "items": { "type": "string", "minLength": 1, "maxLength": 256 },
-                            "description": "Raw bearer tokens to bind; transmitted over TLS, hashed to digests server-side, never stored or echoed raw."
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
                         },
-                        "revoke_credential_digests": {
+                        "revoke_digests": {
                             "type": "array",
-                            "items": { "type": "string" }
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
                         },
                         "revision": { "type": "integer", "minimum": 0 },
                         "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
@@ -2114,8 +2151,9 @@ mod tests {
     fn catalog_lists_every_declared_tool() {
         let catalog = tool_catalog();
         let tools = catalog["tools"].as_array().expect("tools array");
-        // 8 memory tools + 3 ACCESS-001 §6 access-administration tools.
-        assert_eq!(tools.len(), 11);
+        // 8 memory tools + 4 ACCESS-001 §6 access-administration tools
+        // (set/get/list + the dedicated credential-binding surface).
+        assert_eq!(tools.len(), 12);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(Tool::from_name(name).is_some(), "unknown tool {name}");

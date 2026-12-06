@@ -326,6 +326,10 @@ async fn call_tool(
             lantern_mcp_core::authorize(principal, tool, None)?;
             access_list(env, arguments).await
         }
+        Tool::CredentialBind => {
+            lantern_mcp_core::authorize(principal, tool, None)?;
+            access_bind_credential(env, principal, arguments).await
+        }
         Tool::Status => {
             // Scope-free, but still requires the read bit.
             lantern_mcp_core::authorize(principal, tool, None)?;
@@ -953,12 +957,14 @@ fn replay_response(row: Value, hash: &str) -> std::result::Result<Value, CoreErr
     Ok(stored)
 }
 
-/// ACCESS-001 §6 `lantern_access_set`: steward-only managed mutation.
-/// Revision-CAS guarded, credential digests bound from raw tokens
-/// server-side (raw bearer never stored, logged, or echoed), idempotent on
+/// ACCESS-001 §6 `lantern_access_set` (binding split, Lucy HOLD
+/// 2026-12-06): steward-only CONVERSATIONAL grant mutation — state and
+/// per-scope grants only. No credential material, no digest outputs and
+/// no role mutation; credential lifecycle lives on
+/// `lantern_access_bind_credential`. Revision-CAS guarded, idempotent on
 /// (caller principal, "access_set", idempotency key). The receipt is
-/// byte-stable for replay and verified against a live readback before the
-/// result is claimed.
+/// byte-stable for replay and verified against a live readback before
+/// the result is claimed.
 async fn access_set(
     env: &Env,
     caller: &Principal,
@@ -1015,31 +1021,15 @@ async fn access_set(
     }
     grants.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut bind_digests: Vec<String> = Vec::new();
-    for token in &args.bind_tokens {
-        if token.trim().is_empty() || token.len() > 256 {
-            return Err(CoreError::Invalid(
-                "bind_tokens entries must be 1..=256 chars".into(),
-            ));
-        }
-        bind_digests.push(lantern_mcp_core::hex_digest(token.as_bytes()));
-    }
-    bind_digests.sort();
-    bind_digests.dedup();
-    let mut revoke_digests = args.revoke_credential_digests.clone();
-    revoke_digests.sort();
-    revoke_digests.dedup();
-
     let composite = store::access_idempotency_composite_key(
         &caller.principal,
         "access_set",
         &args.idempotency_key,
     );
-    // Payload hash covers digests, never raw tokens: nothing stored or
-    // logged contains raw bearer material.
+    // Payload hash covers only the conversational facts: principal, state,
+    // grant set, revision. No credential material of any kind.
     let digest_binding = format!(
-        "{name}|{}|{}|{}|{}|{}|{}",
-        args.workshop_steward,
+        "{name}|{}|{}|{}",
         args.state.as_deref().unwrap_or(""),
         args.revision,
         grants
@@ -1047,8 +1037,6 @@ async fn access_set(
             .map(|(scope, read, write)| format!("{scope}:{read}{write}"))
             .collect::<Vec<_>>()
             .join(","),
-        bind_digests.join(","),
-        revoke_digests.join(","),
     );
     let hash = remember_payload_hash(
         ACCESS_ENVELOPE_VERSION,
@@ -1078,13 +1066,19 @@ async fn access_set(
 
     // 2. CAS pre-check against current state (fresh principals are created
     //    at revision 0); a stale revision is a typed 409 before any SQL.
+    //    Role is never mutated here: the stored flag is passed through so
+    //    the CAS update leaves it unchanged.
     let current = first_row(&d1, &store::access_principal_state(name)).await?;
-    let (create, stored_revision, stored_state) = match &current {
-        None => (true, 0_i64, "active"),
+    let (create, stored_revision, stored_state, stored_steward) = match &current {
+        None => (true, 0_i64, "active", false),
         Some(row) => {
             let revision = row.get("revision").and_then(Value::as_i64).unwrap_or(-1);
             let state = row.get("state").and_then(Value::as_str).unwrap_or("");
-            (false, revision, state)
+            let steward = row
+                .get("workshop_steward")
+                .and_then(Value::as_i64)
+                .is_some_and(|flag| flag != 0);
+            (false, revision, state, steward)
         }
     };
     if stored_revision != args.revision {
@@ -1097,7 +1091,7 @@ async fn access_set(
     }
 
     // 3. Deterministic receipt: the batch applies exactly these facts or
-    //    nothing at all.
+    //    nothing at all. Grant-only shape: no credential digests, no role.
     let accepted_at = canonical_from_millis(Date::now().as_millis() as i64);
     let receipt_id = deterministic_id("access-receipt", &composite, &hash);
     let final_state = args
@@ -1107,7 +1101,6 @@ async fn access_set(
     let result = json!({
         "principal": name,
         "state": final_state,
-        "workshop_steward": args.workshop_steward,
         "revision": args.revision + 1,
         "receipt_id": receipt_id,
         "envelope_version": ACCESS_ENVELOPE_VERSION,
@@ -1121,26 +1114,25 @@ async fn access_set(
                 "can_write": can_write,
             }))
             .collect::<Vec<_>>(),
-        "bound_credential_digests": bind_digests,
-        "revoked_credential_digests": revoke_digests,
     });
     let result_json = result.to_string();
 
-    // 4. One atomic batch: CAS guard, grant replacement, credential
-    //    bind/revoke, receipt — all or nothing via D1 batch().
+    // 4. One atomic batch: CAS guard, grant replacement, receipt — all or
+    //    nothing via D1 batch(). Credentials are untouched here.
     let input = store::AccessMutationInput {
         receipt_key: composite.clone(),
+        request_kind: "access_set".to_owned(),
         payload_hash: hash.clone(),
         receipt_id,
         accepted_at,
         principal: name.to_owned(),
         expected_revision: args.revision,
         create_principal: create,
-        workshop_steward: args.workshop_steward,
+        workshop_steward: stored_steward,
         set_state: args.state.clone(),
         grants: grants.clone(),
-        bind_credentials: bind_digests.clone(),
-        revoke_credentials: revoke_digests.clone(),
+        bind_credentials: Vec::new(),
+        revoke_credentials: Vec::new(),
         result_json: result_json.clone(),
     };
     let statements = store::build_access_mutation_batch(&input).map_err(from_batch_refusal)?;
@@ -1207,6 +1199,250 @@ async fn access_set(
                     }
                     return Err(CoreError::IdempotencyConflict);
                 }
+            }
+            Err(classified)
+        }
+    }
+}
+
+/// ACCESS-001 §6 dedicated credential-binding surface (Lucy HOLD
+/// 2026-12-06): steward-only and DIGEST-ONLY — arguments carry 64-hex
+/// SHA-256 digests; raw vault-held bearer material never enters model
+/// arguments, the wire, or storage. Revision-CAS guarded, idempotent on
+/// (caller principal, "access_bind", key). Never mutates grants or role;
+/// grant state is preserved verbatim across a bind. A revoked digest can
+/// never be rebindable (primary-key collision fails the whole batch).
+async fn access_bind_credential(
+    env: &Env,
+    caller: &Principal,
+    arguments: &Value,
+) -> std::result::Result<Value, CoreError> {
+    let args: lantern_mcp_core::CredentialBindArgs = serde_json::from_value(arguments.clone())
+        .map_err(|error| CoreError::Invalid(format!("bind args: {error}")))?;
+    let name = args.principal.trim();
+    if name.is_empty() || name.len() > 128 || name.contains('|') {
+        return Err(CoreError::Invalid(
+            "principal must be 1..=128 chars without '|'".into(),
+        ));
+    }
+    if args.idempotency_key.is_empty()
+        || args.idempotency_key.len() > 128
+        || args.idempotency_key.contains('|')
+    {
+        return Err(CoreError::Invalid(
+            "idempotency_key must be 1..=128 chars without '|'".into(),
+        ));
+    }
+    // Digest-only wire: exactly 64 lowercase hex chars. Anything else —
+    // including a raw bearer — is refused before any SQL.
+    let mut bind_digests = args.bind_digests.clone();
+    let mut revoke_digests = args.revoke_digests.clone();
+    for digest in bind_digests.iter().chain(revoke_digests.iter()) {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(CoreError::Invalid(
+                "credential bindings are 64-hex SHA-256 digests only; raw bearer material never travels"
+                    .into(),
+            ));
+        }
+    }
+    bind_digests.sort();
+    bind_digests.dedup();
+    revoke_digests.sort();
+    revoke_digests.dedup();
+    if bind_digests.is_empty() && revoke_digests.is_empty() {
+        return Err(CoreError::Invalid(
+            "bind_digests or revoke_digests is required".into(),
+        ));
+    }
+    if bind_digests
+        .iter()
+        .any(|digest| revoke_digests.contains(digest))
+    {
+        return Err(CoreError::Invalid(
+            "a digest cannot be bound and revoked in one mutation".into(),
+        ));
+    }
+    let d1 = env
+        .d1(D1_BINDING)
+        .map_err(|_| CoreError::Storage("D1 binding missing".into()))?;
+
+    let composite = store::access_idempotency_composite_key(
+        &caller.principal,
+        "access_bind",
+        &args.idempotency_key,
+    );
+    let binding = format!(
+        "{name}|{}|{}|{}",
+        bind_digests.join(","),
+        revoke_digests.join(","),
+        args.revision
+    );
+    let hash = remember_payload_hash(ACCESS_ENVELOPE_VERSION, &composite, &sha256_hex(&binding));
+
+    // 1. Replay: exact key + same payload -> original receipt back.
+    if let Some(row) = first_row(&d1, &store::access_receipt_lookup(&composite)).await? {
+        let stored = row
+            .get("payload_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stored != hash {
+            return Err(CoreError::IdempotencyConflict);
+        }
+        let mut receipt: Value = serde_json::from_str(
+            row.get("result_json")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .map_err(|_| CoreError::Storage("access receipt serialization".into()))?;
+        receipt["replayed"] = json!(true);
+        return Ok(receipt);
+    }
+
+    // 2. CAS pre-check: the principal must exist and be active; binding
+    //    never creates identities and never works on a revoked one.
+    let current = first_row(&d1, &store::access_principal_state(name))
+        .await?
+        .ok_or(CoreError::NotFound)?;
+    let stored_revision = current
+        .get("revision")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let stored_state = current
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let stored_steward = current
+        .get("workshop_steward")
+        .and_then(Value::as_i64)
+        .is_some_and(|flag| flag != 0);
+    if stored_revision != args.revision {
+        return Err(CoreError::RevisionConflict);
+    }
+    if stored_state != "active" {
+        return Err(CoreError::Forbidden(
+            "principal is revoked; regrant via access_set state=active before rebinding".into(),
+        ));
+    }
+
+    // 3. Grants passthrough: the batch replaces the grant set, so the
+    //    CURRENT rows are re-supplied verbatim — a bind never changes
+    //    grants.
+    let grant_rows = d1_rows(env, &store::access_grants_for(name)).await?;
+    let mut grants = Vec::with_capacity(grant_rows.len());
+    for row in &grant_rows {
+        let scope_json = row
+            .get("scope_json")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Storage("grant row missing scope".into()))?
+            .to_owned();
+        let can_read = row
+            .get("can_read")
+            .and_then(Value::as_i64)
+            .is_some_and(|flag| flag != 0);
+        let can_write = row
+            .get("can_write")
+            .and_then(Value::as_i64)
+            .is_some_and(|flag| flag != 0);
+        grants.push((scope_json, can_read, can_write));
+    }
+
+    // 4. Deterministic receipt: dedicated-surface shape (digest outputs
+    //    live HERE, never on the conversational access_set).
+    let accepted_at = canonical_from_millis(Date::now().as_millis() as i64);
+    let receipt_id = deterministic_id("access-receipt", &composite, &hash);
+    let result = json!({
+        "principal": name,
+        "revision": args.revision + 1,
+        "receipt_id": receipt_id,
+        "envelope_version": ACCESS_ENVELOPE_VERSION,
+        "accepted_at": accepted_at,
+        "replayed": false,
+        "bound_digests": bind_digests,
+        "revoked_digests": revoke_digests,
+    });
+    let result_json = result.to_string();
+
+    let input = store::AccessMutationInput {
+        receipt_key: composite.clone(),
+        request_kind: "access_bind".to_owned(),
+        payload_hash: hash.clone(),
+        receipt_id,
+        accepted_at,
+        principal: name.to_owned(),
+        expected_revision: args.revision,
+        create_principal: false,
+        workshop_steward: stored_steward,
+        set_state: None,
+        grants,
+        bind_credentials: bind_digests.clone(),
+        revoke_credentials: revoke_digests.clone(),
+        result_json: result_json.clone(),
+    };
+    let statements = store::build_access_mutation_batch(&input).map_err(from_batch_refusal)?;
+    let mut prepared = Vec::with_capacity(statements.len());
+    for statement in &statements {
+        prepared.push(bind_statement(&d1, statement)?);
+    }
+    match d1.batch(prepared).await {
+        Ok(_) => {
+            // 5. Live readback: receipt present (CAS applied), revision
+            //    advanced, role and state untouched.
+            let receipt = first_row(&d1, &store::access_receipt_lookup(&composite))
+                .await?
+                .ok_or(CoreError::RevisionConflict)?;
+            let stored_hash = receipt
+                .get("payload_hash")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if stored_hash != hash {
+                return Err(CoreError::IdempotencyConflict);
+            }
+            let principal_row = first_row(&d1, &store::access_principal_state(name))
+                .await?
+                .ok_or_else(|| CoreError::Storage("access readback missing principal".into()))?;
+            let readback_revision = principal_row
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if readback_revision != args.revision + 1 {
+                return Err(CoreError::Storage(
+                    "access readback revision mismatch".into(),
+                ));
+            }
+            let readback_steward = principal_row
+                .get("workshop_steward")
+                .and_then(Value::as_i64)
+                .is_some_and(|flag| flag != 0);
+            if readback_steward != stored_steward {
+                return Err(CoreError::Storage("access readback role mismatch".into()));
+            }
+            serde_json::from_str(&result_json)
+                .map_err(|_| CoreError::Storage("access receipt serialization".into()))
+        }
+        Err(error) => {
+            let classified = classify_any(error);
+            if classified == CoreError::IdempotencyConflict
+                && let Some(row) = first_row(&d1, &store::access_receipt_lookup(&composite)).await?
+            {
+                let stored = row
+                    .get("payload_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if stored == hash {
+                    let mut receipt: Value = serde_json::from_str(
+                        row.get("result_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                    .map_err(|_| CoreError::Storage("access receipt serialization".into()))?;
+                    receipt["replayed"] = json!(true);
+                    return Ok(receipt);
+                }
+                return Err(CoreError::IdempotencyConflict);
             }
             Err(classified)
         }

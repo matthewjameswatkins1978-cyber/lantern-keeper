@@ -1,5 +1,14 @@
 # ACCESS-001 §6 — local preview receipt (reversible, contract §9.4)
 
+> **Superseded interface note (binding split, Lucy HOLD 2026-12-06):**
+> this receipt documents the PRE-split run (15/15 at head `812793e`),
+> kept as history. The current interface moves credential binding to the
+> dedicated `lantern_access_bind_credential` (digest-only) and strips all
+> credential/role fields from conversational `lantern_access_set`. The
+> corrected head re-ran the preview at **19/19** — the current executed
+> matrix is Part 1 of
+> `docs/access-001-denial-regrant-test-plan.md`.
+
 Status: **15/15 checks passed** on 2026-12-06. Local preview only: real
 worker binary + real D1 engine (miniflare via `wrangler dev --local`),
 zero production or staging contact, synthetic bearers in local

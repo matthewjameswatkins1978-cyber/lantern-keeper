@@ -6,8 +6,8 @@
 //! through the same `authorize` path as legacy credentials.
 
 use lantern_mcp_core::{
-    AccessGetArgs, AccessListArgs, AccessSetArgs, CoreError, Principal, Scope, Tool, authorize,
-    principal_from_managed_grants,
+    AccessGetArgs, AccessListArgs, AccessSetArgs, CoreError, CredentialBindArgs, Principal, Scope,
+    Tool, authorize, principal_from_managed_grants,
 };
 use std::collections::BTreeMap;
 
@@ -140,13 +140,13 @@ fn malformed_grant_scope_fails_closed() {
 
 #[test]
 fn access_set_args_wire_contract() {
+    // Conversational surface: grants and state only — no credential
+    // material, no digest outputs, no role mutation (binding split,
+    // Lucy HOLD 2026-12-06).
     let full: AccessSetArgs = serde_json::from_value(serde_json::json!({
         "principal": "agent-alpha",
-        "workshop_steward": false,
         "state": "revoked",
         "grants": [{ "scope": { "project": "lantern" }, "can_read": true, "can_write": false }],
-        "bind_tokens": ["raw-bearer-material"],
-        "revoke_credential_digests": ["deadbeef"],
         "revision": 3,
         "idempotency_key": "key-1"
     }))
@@ -157,6 +157,30 @@ fn access_set_args_wire_contract() {
     assert_eq!(full.grants.len(), 1);
     assert!(full.grants[0].can_read && !full.grants[0].can_write);
 
+    // An old-schema caller (bind_tokens / role inside access_set) must
+    // fail LOUDLY, not silently drop the fields: deny_unknown_fields
+    // makes incompatible wiring a typed parse error.
+    for stale_field in [
+        "bind_tokens",
+        "revoke_credential_digests",
+        "workshop_steward",
+    ] {
+        let mut value = serde_json::json!({
+            "principal": "agent-alpha",
+            "revision": 0,
+            "idempotency_key": "key-1"
+        });
+        value
+            .as_object_mut()
+            .expect("object")
+            .insert(stale_field.into(), serde_json::json!(["x"]));
+        let parsed: Result<AccessSetArgs, _> = serde_json::from_value(value.clone());
+        assert!(
+            parsed.is_err(),
+            "stale field {stale_field} must be rejected, not ignored: {parsed:?}"
+        );
+    }
+
     // Optional fields default; required identity/CAS/key fields do not.
     let minimal: AccessSetArgs = serde_json::from_value(serde_json::json!({
         "principal": "agent-alpha",
@@ -164,7 +188,6 @@ fn access_set_args_wire_contract() {
         "idempotency_key": "key-1"
     }))
     .expect("minimal form parses");
-    assert!(minimal.bind_tokens.is_empty());
     assert!(minimal.grants.is_empty());
     assert!(minimal.state.is_none());
 
@@ -178,6 +201,29 @@ fn access_set_args_wire_contract() {
         let parsed: Result<AccessSetArgs, _> = serde_json::from_value(value);
         assert!(parsed.is_err(), "{missing} must be required");
     }
+
+    // Dedicated binding surface: digest-only arguments, same required
+    // identity/CAS/key triple; raw material has no field to travel in.
+    let bind: CredentialBindArgs = serde_json::from_value(serde_json::json!({
+        "principal": "agent-alpha",
+        "bind_digests": ["e55aa0e2dc3961fdc2a5daeea7ce2fd19b27255c6bcd2eac676cb8c51468b5ff"],
+        "revoke_digests": [],
+        "revision": 1,
+        "idempotency_key": "bind-key-1"
+    }))
+    .expect("bind form parses");
+    assert_eq!(bind.bind_digests.len(), 1);
+    assert!(bind.revoke_digests.is_empty());
+    let stale_bind: Result<CredentialBindArgs, _> = serde_json::from_value(serde_json::json!({
+        "principal": "agent-alpha",
+        "bind_tokens": ["raw-bearer-material"],
+        "revision": 1,
+        "idempotency_key": "bind-key-1"
+    }));
+    assert!(
+        stale_bind.is_err(),
+        "raw-token field must be rejected on the bind surface too"
+    );
 
     let get: AccessGetArgs =
         serde_json::from_value(serde_json::json!({ "principal": "agent-alpha" }))
@@ -199,15 +245,28 @@ fn access_tools_are_named_classified_and_write_gated() {
         Tool::from_name("lantern_access_list"),
         Some(Tool::AccessList)
     );
+    assert_eq!(
+        Tool::from_name("lantern_access_bind_credential"),
+        Some(Tool::CredentialBind)
+    );
     assert_eq!(Tool::from_name("lantern_access_admin"), None);
 
-    for tool in [Tool::AccessSet, Tool::AccessGet, Tool::AccessList] {
+    for tool in [
+        Tool::AccessSet,
+        Tool::AccessGet,
+        Tool::AccessList,
+        Tool::CredentialBind,
+    ] {
         assert!(tool.is_access_admin(), "{tool:?} is access administration");
     }
     assert!(!Tool::Search.is_access_admin());
     assert!(!Tool::AccessGet.is_write(), "readback is a read");
     assert!(!Tool::AccessList.is_write(), "listing is a read");
     assert!(Tool::AccessSet.is_write(), "grant mutation is a write");
+    assert!(
+        Tool::CredentialBind.is_write(),
+        "credential binding is a write"
+    );
 }
 
 #[test]
