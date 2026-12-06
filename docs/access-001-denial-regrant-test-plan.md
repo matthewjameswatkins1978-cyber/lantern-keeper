@@ -45,6 +45,25 @@ surface. Raw bearer material never travels on any call.
 Pre-split history: the first run (15/15 at `812793e`) is preserved in
 `docs/access-001-local-preview.md` with a supersession note.
 
+## PR34 final repair qualification
+
+Run the same driver on fresh local Wrangler state with migrations 0001–0004
+applied. Use the synthetic preview steward, reader, agent and deployment-proof
+fixtures. Add a separate synthetic `managed-steward.txt` bearer to the local
+secrets directory. Seed its digest in the local D1 fixture as
+`preview-managed-steward` with role `workshop_steward=1`, active principal
+and binding, revision zero, and an RW grant for `{"project":"lantern"}`.
+Legacy fallback stays enabled throughout this preview. The fixture needs a
+fresh local database each time because the driver records and replays receipts.
+
+The corrected Worker passed all 29 checks on Wrangler 4.171.0 with local D1.
+The 10 added assertions cover cross-principal and missing-binding refusal,
+mixed-scope exact write/readback, canonical grant cards and metadata, managed
+and legacy steward continuity, caller-supplied digest inspection, and
+concurrent identical/conflicting requests followed by historical replay.
+The Rust SQLite suite also asserts stale batches cannot change newer grants
+or another principal's binding.
+
 ## Part 2 — hosted journey (owner session, post-migration/cutover)
 
 Pre-conditions (all owner-gated): exact revision containing this slice

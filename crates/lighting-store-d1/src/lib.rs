@@ -634,11 +634,10 @@ pub fn access_principals_list(limit: usize) -> SqlStatement {
     )
 }
 
-/// Bound credential digests for a principal (digests are binding
-/// identifiers, not secrets).
+/// Credential metadata for conversational access readback.
 pub fn access_credentials_for(principal: &str) -> SqlStatement {
     SqlStatement::new(
-        "SELECT token_sha256, state, created_at FROM access_credential WHERE principal = ? ORDER BY created_at ASC, token_sha256 ASC",
+        "SELECT state, created_at FROM access_credential WHERE principal = ? ORDER BY created_at ASC, token_sha256 ASC",
         vec![principal.into()],
     )
 }
@@ -684,7 +683,8 @@ pub struct AccessMutationInput {
     pub request_kind: String,
     /// Envelope digest of the mutation arguments; replay detection.
     pub payload_hash: String,
-    pub receipt_id: String,
+    /// Unique for each execution attempt, including same-key contenders.
+    pub cas_nonce: String,
     /// Canonical RFC3339 UTC timestamp.
     pub accepted_at: String,
     pub principal: String,
@@ -693,7 +693,6 @@ pub struct AccessMutationInput {
     pub expected_revision: i64,
     /// Create the principal row when it does not exist yet (revision 0).
     pub create_principal: bool,
-    pub workshop_steward: bool,
     /// None leaves state unchanged; Some("active"|"revoked") sets it.
     /// Regrant of a revoked principal is allowed via explicit
     /// state="active" (revoke removes access, not the identity).
@@ -710,14 +709,8 @@ pub struct AccessMutationInput {
     pub result_json: String,
 }
 
-/// One D1 batch: CAS-guarded principal upsert (stamping the request's
-/// unique receipt id as `cas_nonce`), the idempotency receipt guarded on
-/// that exact CAS, then grant replacement and credential bind/revoke
-/// guarded on the receipt's existence. A missed CAS stamps no nonce and
-/// writes no receipt, so every follow-up statement is a no-op: zero
-/// partial state, regardless of what the stored revision happens to be.
-/// Any statement failure (e.g. a duplicate digest binding) rolls the
-/// whole batch back — all or nothing via D1 batch().
+/// Build one atomic D1 batch. Each execution uses a fresh CAS nonce.
+/// Dependent statements require the exact CAS and its receipt.
 pub fn build_access_mutation_batch(
     input: &AccessMutationInput,
 ) -> Result<Vec<SqlStatement>, BatchRefusal> {
@@ -746,14 +739,20 @@ pub fn build_access_mutation_batch(
             ));
         }
     }
-    let post_revision = input.expected_revision + 1;
+    let post_revision = input.expected_revision.checked_add(1).ok_or_else(|| {
+        BatchRefusal::InvalidInput("access revision exceeds the supported range".into())
+    })?;
     let mut batch: Vec<SqlStatement> = Vec::new();
     if input.create_principal {
+        if input.expected_revision != 0 || !input.revoke_credentials.is_empty() {
+            return Err(BatchRefusal::InvalidInput(
+                "new principals require revision zero and no credential revocation".into(),
+            ));
+        }
         batch.push(SqlStatement::new(
-            "INSERT INTO access_principal (principal, workshop_steward, state, revision, updated_at) VALUES (?, ?, 'active', 0, ?)",
+            "INSERT INTO access_principal (principal, workshop_steward, state, revision, updated_at) VALUES (?, 0, 'active', 0, ?)",
             vec![
                 input.principal.clone().into(),
-                SqlValue::Integer(if input.workshop_steward { 1 } else { 0 }),
                 input.accepted_at.clone().into(),
             ],
         ));
@@ -764,18 +763,24 @@ pub fn build_access_mutation_batch(
     // changes on a revoked principal are refused here; explicit
     // set_state="active" regrants (revoke removes access, not identity).
     let set_state_param = input.set_state.clone().unwrap_or_default();
-    batch.push(SqlStatement::new(
-        "UPDATE access_principal SET workshop_steward = ?, state = COALESCE(NULLIF(?, ''), state), revision = revision + 1, updated_at = ?, cas_nonce = ? WHERE principal = ? AND revision = ? AND (state = 'active' OR ? = 'active')",
-        vec![
-            SqlValue::Integer(if input.workshop_steward { 1 } else { 0 }),
-            set_state_param.clone().into(),
-            input.accepted_at.clone().into(),
-            input.receipt_id.clone().into(),
-            input.principal.clone().into(),
-            SqlValue::Integer(input.expected_revision),
-            set_state_param.into(),
-        ],
-    ));
+    let mut cas_sql = String::from(
+        "UPDATE access_principal SET state = COALESCE(NULLIF(?, ''), state), revision = revision + 1, updated_at = ?, cas_nonce = ? WHERE principal = ? AND revision = ? AND workshop_steward = 0 AND (state = 'active' OR ? = 'active')",
+    );
+    let mut cas_params = vec![
+        set_state_param.clone().into(),
+        input.accepted_at.clone().into(),
+        input.cas_nonce.clone().into(),
+        input.principal.clone().into(),
+        SqlValue::Integer(input.expected_revision),
+        set_state_param.into(),
+    ];
+    for digest in &input.revoke_credentials {
+        cas_sql.push_str(
+            " AND EXISTS (SELECT 1 FROM access_credential WHERE token_sha256 = ? AND principal = access_principal.principal AND state = 'active')",
+        );
+        cas_params.push(digest.clone().into());
+    }
+    batch.push(SqlStatement::new(cas_sql, cas_params));
     // Receipt guarded on the exact CAS above: revision AND nonce must both
     // match this request, so a missed CAS writes no receipt.
     batch.push(SqlStatement::new(
@@ -790,52 +795,50 @@ pub fn build_access_mutation_batch(
             input.principal.clone().into(),
             SqlValue::Integer(post_revision),
             input.principal.clone().into(),
-            input.receipt_id.clone().into(),
+            input.cas_nonce.clone().into(),
         ],
     ));
-    // Everything below is guarded on this request's receipt existing, which
-    // can only happen when its CAS applied: a missed CAS is a full no-op.
-    batch.push(SqlStatement::new(
-        "DELETE FROM access_grant WHERE principal = ? AND EXISTS (SELECT 1 FROM access_idempotency WHERE key = ?)",
-        vec![
+    let current_receipt = "EXISTS (SELECT 1 FROM access_principal WHERE principal = ? AND revision = ? AND cas_nonce = ?) AND EXISTS (SELECT 1 FROM access_idempotency WHERE key = ? AND request_kind = ? AND payload_hash = ? AND result_json = ?)";
+    let guarded = |sql: &str, mut params: Vec<SqlValue>| {
+        params.extend([
             input.principal.clone().into(),
+            SqlValue::Integer(post_revision),
+            input.cas_nonce.clone().into(),
             input.receipt_key.clone().into(),
-        ],
-    ));
-    for (scope_json, can_read, can_write) in &input.grants {
-        batch.push(SqlStatement::new(
-            "INSERT INTO access_grant (principal, scope_json, can_read, can_write) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM access_idempotency WHERE key = ?)",
-            vec![
-                input.principal.clone().into(),
-                scope_json.clone().into(),
-                SqlValue::Integer(if *can_read { 1 } else { 0 }),
-                SqlValue::Integer(if *can_write { 1 } else { 0 }),
-                input.receipt_key.clone().into(),
-            ],
+            input.request_kind.clone().into(),
+            input.payload_hash.clone().into(),
+            input.result_json.clone().into(),
+        ]);
+        SqlStatement::new(format!("{sql} {current_receipt}"), params)
+    };
+
+    if input.request_kind != "access_bind" {
+        batch.push(guarded(
+            "DELETE FROM access_grant WHERE principal = ? AND",
+            vec![input.principal.clone().into()],
         ));
+        for (scope_json, can_read, can_write) in &input.grants {
+            batch.push(guarded(
+                "INSERT INTO access_grant (principal, scope_json, can_read, can_write) SELECT ?, ?, ?, ? WHERE",
+                vec![
+                    input.principal.clone().into(),
+                    scope_json.clone().into(),
+                    SqlValue::Integer(i64::from(*can_read)),
+                    SqlValue::Integer(i64::from(*can_write)),
+                ],
+            ));
+        }
     }
     for digest in &input.bind_credentials {
-        // A digest already bound (to any principal, in any state) collides
-        // on the primary key and fails the whole batch: one binding per
-        // digest, and a revoked digest can never silently come back.
-        batch.push(SqlStatement::new(
-            "INSERT INTO access_credential (token_sha256, principal, state, created_at) SELECT ?, ?, 'active', ? WHERE EXISTS (SELECT 1 FROM access_idempotency WHERE key = ?)",
-            vec![
-                digest.clone().into(),
-                input.principal.clone().into(),
-                input.accepted_at.clone().into(),
-                input.receipt_key.clone().into(),
-            ],
+        batch.push(guarded(
+            "INSERT INTO access_credential (token_sha256, principal, state, created_at) SELECT ?, ?, 'active', ? WHERE",
+            vec![digest.clone().into(), input.principal.clone().into(), input.accepted_at.clone().into()],
         ));
     }
     for digest in &input.revoke_credentials {
-        batch.push(SqlStatement::new(
-            "UPDATE access_credential SET state = 'revoked', revoked_at = ? WHERE token_sha256 = ? AND EXISTS (SELECT 1 FROM access_idempotency WHERE key = ?)",
-            vec![
-                input.accepted_at.clone().into(),
-                digest.clone().into(),
-                input.receipt_key.clone().into(),
-            ],
+        batch.push(guarded(
+            "UPDATE access_credential SET state = 'revoked', revoked_at = ? WHERE token_sha256 = ? AND principal = ? AND state = 'active' AND",
+            vec![input.accepted_at.clone().into(), digest.clone().into(), input.principal.clone().into()],
         ));
     }
     Ok(batch)

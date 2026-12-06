@@ -139,6 +139,13 @@ pub struct CredentialBindArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialInspectArgs {
+    pub principal: String,
+    pub inspect_digests: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct AccessGetArgs {
     pub principal: String,
 }
@@ -451,13 +458,17 @@ pub fn tool_catalog() -> Value {
             },
             {
                 "name": "lantern_access_bind_credential",
-                "description": "Workshop steward only, dedicated credential-binding surface. Arguments carry SHA-256 DIGESTS only (64-hex) — raw bearer material never travels on this or any MCP call; one binding per digest, revoked digests are never rebindable. Idempotent, revision-CAS guarded. No grant changes and no role mutation.",
+                "description": "Workshop steward only, dedicated credential-binding surface. Arguments carry SHA-256 DIGESTS only (64-hex) — raw bearer material never travels on this or any MCP call; one binding per digest, revoked digests are never rebindable. Mutations are idempotent and revision-CAS guarded. Native vault clients can inspect caller-supplied digests for this principal. No grant changes and no role mutation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
                         "bind_digests": {
                             "type": "array",
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "inspect_digests": {
+                            "type": "array", "minItems": 1,
                             "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
                         },
                         "revoke_digests": {
@@ -467,12 +478,26 @@ pub fn tool_catalog() -> Value {
                         "revision": { "type": "integer", "minimum": 0 },
                         "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
                     },
-                    "required": ["principal", "revision", "idempotency_key"]
+                    "required": ["principal"],
+                    "additionalProperties": false,
+                    "oneOf": [
+                        {
+                            "required": ["inspect_digests"],
+                            "not": {"anyOf": [
+                                {"required": ["bind_digests"]}, {"required": ["revoke_digests"]},
+                                {"required": ["revision"]}, {"required": ["idempotency_key"]}
+                            ]}
+                        },
+                        {
+                            "required": ["revision", "idempotency_key"],
+                            "not": {"required": ["inspect_digests"]}
+                        }
+                    ]
                 }
             },
             {
                 "name": "lantern_access_get",
-                "description": "Workshop steward only. Readback of one managed principal: state, revision, grants, bound credential digests and their states. Lists actual provider permission state, not an intended ledger.",
+                "description": "Workshop steward only. Readback of one managed principal: state, revision, grants and credential state metadata. Lists actual provider permission state, not an intended ledger.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

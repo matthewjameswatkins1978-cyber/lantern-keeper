@@ -19,6 +19,8 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 checks = []
 transcript = []
@@ -165,7 +167,7 @@ def main():
         f"http={status} replayed={replay.get('replayed')} same_id={replay.get('receipt_id') == first_receipt_id}",
     )
 
-    # S5: readback is actual provider state, digest matches the binding.
+    # S5: conversational readback includes binding metadata.
     status, envelope = call_tool(
         args.endpoint, steward, "lantern_access_get", {"principal": "preview-agent"}, rid
     )
@@ -174,11 +176,11 @@ def main():
     credentials = readback.get("credentials") or []
     grants = readback.get("grants") or []
     check(
-        "S5 access_get readback: active, rev 2, grant r/w, digest bound",
+        "S5 access_get readback: active, rev 2, grant r/w, binding metadata",
         status == 200 and readback.get("state") == "active"
         and readback.get("revision") == 2
         and len(credentials) == 1
-        and credentials[0].get("token_sha256") == agent_digest
+        and set(credentials[0]) == {"state", "created_at"}
         and credentials[0].get("state") == "active"
         and grants == [{"scope_json": '{"project":"lantern"}', "can_read": 1, "can_write": 1}],
         f"http={status} state={readback.get('state')} grants={grants}",
@@ -366,6 +368,142 @@ def main():
         and (final_state.get("grants") or []) != [],
         f"http={status} principal={final_state.get('state')} credential={final_creds and final_creds[0].get('state')}",
     )
+
+    # Targeted repair checks against the actual Worker and local D1.
+    def invoke(name, payload, token=steward, rpc_id=200):
+        status, envelope = call_tool(args.endpoint, token, "lantern_" + name, payload, rpc_id)
+        result = tool_text(envelope)
+        error = envelope.get("error") or {}
+        typed = (error.get("data") or {}).get("typed") or result.get("typed")
+        return status, result, typed
+
+    get_a = {"principal": "preview-agent"}
+    get_b = {"principal": "preview-agent-b"}
+    reader_digest = hashlib.sha256(reader.encode("utf-8")).hexdigest()
+    managed_steward = bearer("managed-steward")
+    managed_steward_digest = hashlib.sha256(managed_steward.encode("utf-8")).hexdigest()
+    mixed = [
+        {"scope": {"project": "preview-read-only"}, "can_read": True, "can_write": False},
+        {"scope": {"project": "lantern"}, "can_read": True, "can_write": True},
+    ]
+    create_b = {**get_b, "grants": mixed, "revision": 0, "idempotency_key": "preview-b-create"}
+    _, created_b, _ = invoke("access_set", create_b)
+    bind_b = {**get_b, "bind_digests": [reader_digest], "revision": 1, "idempotency_key": "preview-b-bind"}
+    _, bound_b, _ = invoke("access_bind_credential", bind_b)
+    check("R1 second principal created and independently bound",
+          created_b.get("revision") == 1 and bound_b.get("revision") == 2)
+    before_a = invoke("access_get", get_a)[1]
+    before_b = invoke("access_get", get_b)[1]
+    failed_revokes = []
+    for key, digest in [("wrong-owner", reader_digest), ("unbound", "c" * 64)]:
+        revoke_a = {**get_a, "revoke_digests": [digest], "revision": 5, "idempotency_key": key}
+        failed_revokes.append(invoke("access_bind_credential", revoke_a)[2] == "forbidden")
+    check("R2 foreign and absent bindings refused with no change to either principal",
+          all(failed_revokes) and invoke("access_get", get_a)[1] == before_a
+          and invoke("access_get", get_b)[1] == before_b and invoke("status", {}, reader)[0] == 200)
+
+    query = {"query": "preview", "limit": 1}
+    search_ro = invoke("search", {**query, "scope": {"project": "preview-read-only"}}, reader)
+    search_denied = invoke("search", {**query, "scope": {"project": "preview-denied"}}, reader)
+    note = {"content": "LK34 preview exact readback — café", "idempotency_key": "lk34-note"}
+    write_ro = invoke("remember", {**note, "scope": {"project": "preview-read-only"}}, reader)
+    write_rw = invoke("remember", {**note, "scope": {"project": "lantern"}}, reader)
+    source_id = write_rw[1].get("source_id")
+    read_rw = invoke("get_source", {"scope": {"project": "lantern"}, "source_id": source_id}, reader)
+    check("R3 effective mixed-scope read, write denial, successful write and exact readback",
+          "count" in search_ro[1] and search_denied[2] == "forbidden" and write_ro[2] == "forbidden"
+          and bool(source_id) and read_rw[1].get("source", {}).get("content") == note["content"],
+          f"read={search_ro[2]} out-of-scope={search_denied[2]} write-denial={write_ro[2]} "
+          f"write={write_rw[2]} readback={read_rw[2]}")
+    check("R4 readback keeps both canonical grant cards and metadata-only credentials",
+          before_b.get("grants") == [
+              {"scope_json": '{"project":"lantern"}', "can_read": 1, "can_write": 1},
+              {"scope_json": '{"project":"preview-read-only"}', "can_read": 1, "can_write": 0},
+          ] and len(before_b.get("credentials", [])) == 1
+          and all(set(row) == {"state", "created_at"} for row in before_b["credentials"]))
+
+    owner = {"principal": "preview-managed-steward"}
+    before_owner = invoke("access_get", owner)[1]
+    owner_revoke = {**owner, "state": "revoked", "revision": 0, "idempotency_key": "owner-revoke"}
+    owner_bind = {**owner, "bind_digests": ["d" * 64], "revision": 0, "idempotency_key": "owner-bind"}
+    owner_unbind = {**owner, "revoke_digests": [managed_steward_digest], "revision": 0,
+                    "idempotency_key": "owner-unbind"}
+    check("R5 managed steward lifecycle, bind and credential revoke refused, steward still operates",
+          before_owner.get("workshop_steward") is True
+          and invoke("access_set", owner_revoke)[2] == "forbidden"
+          and invoke("access_bind_credential", owner_bind)[2] == "forbidden"
+          and invoke("access_bind_credential", owner_unbind)[2] == "forbidden"
+          and invoke("access_get", owner, managed_steward)[1] == before_owner
+          and invoke("status", {}, steward)[0] == 200)
+
+    legacy_owner = {"principal": "preview-steward", "state": "revoked",
+                    "revision": 0, "idempotency_key": "legacy-owner-revoke"}
+    protected_digests = [
+        hashlib.sha256(steward.encode("utf-8")).hexdigest(),
+        hashlib.sha256(bearer("proof").encode("utf-8")).hexdigest(),
+    ]
+    shadow = {**get_b, "revision": 2, "idempotency_key": "legacy-owner-shadow"}
+    check("R5b generic binding cannot shadow legacy steward or deploy-proof credentials",
+          invoke("access_set", legacy_owner)[2] == "forbidden"
+          and all(invoke("access_bind_credential", {**shadow, "bind_digests": [digest]})[2] == "forbidden"
+                  for digest in protected_digests)
+          and invoke("access_get", get_b)[1] == before_b
+          and invoke("access_get", owner, steward)[1] == before_owner
+          and invoke("status", {}, bearer("proof"))[0] == 200)
+
+    inspections = {"inspect_digests": [reader_digest, agent_digest]}
+    states_a = invoke("access_bind_credential", {**get_a, **inspections})[1]
+    states_b = invoke("access_bind_credential", {**get_b, **inspections})[1]
+    check("R6 dedicated digest inspection returns only target-bound states",
+          states_a.get("revision") == 5 and states_b.get("revision") == 2
+          and {row["digest"]: row["state"] for row in states_a.get("bindings", [])}
+              == {reader_digest: "unbound", agent_digest: "revoked"}
+          and {row["digest"]: row["state"] for row in states_b.get("bindings", [])}
+              == {reader_digest: "active", agent_digest: "unbound"}
+          and invoke("access_bind_credential", {**get_b, **inspections}, reader)[2] == "forbidden"
+          and invoke("access_bind_credential", {**get_b, **inspections, "revision": 2})[2] == "invalid")
+
+    def race(a, b):
+        barrier = Barrier(2)
+
+        def send(payload, rpc_id):
+            barrier.wait(timeout=10)
+            return invoke("access_set", payload, rpc_id=rpc_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(send, a, 201)
+            second = pool.submit(send, b, 202)
+            return first.result(), second.result()
+
+    same = {**get_b, "grants": mixed, "revision": 2, "idempotency_key": "race-same"}
+    identical = race(same, same)
+    identical_receipts = [response[1] for response in identical]
+    check("R7 concurrent identical requests yield one fresh response and one replay",
+          all(response[0] == 200 and response[2] is None for response in identical)
+          and {result.get("replayed") for result in identical_receipts} == {False, True}
+          and len({result.get("receipt_id") for result in identical_receipts}) == 1)
+
+    first = {**get_b, "grants": mixed[:1], "revision": 3, "idempotency_key": "race-conflict"}
+    second = {**first, "grants": mixed[1:]}
+    contenders = race(first, second)
+    winners = [response[1] for response in contenders if response[0] == 200 and not response[2]]
+    after_race = invoke("access_get", get_b)[1]
+    current_cards = [
+        {"scope": json.loads(row["scope_json"]), "can_read": bool(row["can_read"]),
+         "can_write": bool(row["can_write"])}
+        for row in after_race.get("grants", [])
+    ]
+    check("R8 concurrent conflicting same-key requests preserve the winner's actual grants",
+          len(winners) == 1 and after_race.get("revision") == 4
+          and winners[0].get("grants") == current_cards
+          and [response[2] for response in contenders if response[0] == 409] == ["idempotency_conflict"])
+    replay = invoke("access_set", same)[1]
+    binding_replay = invoke("access_bind_credential", bind_args)[1]
+    check("R9 historical grant and bind replay leave newer permissions and revoked digest intact",
+          replay.get("replayed") is True and replay.get("revision") == 3
+          and binding_replay.get("replayed") is True and binding_replay.get("revision") == 2
+          and invoke("access_get", get_b)[1] == after_race
+          and invoke("access_get", get_a)[1] == before_a and invoke("status", {}, agent)[0] == 401)
 
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(transcript, handle, indent=2)

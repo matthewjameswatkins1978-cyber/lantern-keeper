@@ -117,12 +117,11 @@ fn mutation(principal: &str, caller_key: &str, revision: i64) -> AccessMutationI
         receipt_key: composite.clone(),
         request_kind: "access_set".to_owned(),
         payload_hash: format!("payload-{caller_key}"),
-        receipt_id: format!("rcpt-{caller_key}"),
+        cas_nonce: format!("nonce-{caller_key}"),
         accepted_at: T0.to_owned(),
         principal: principal.to_owned(),
         expected_revision: revision,
         create_principal: false,
-        workshop_steward: false,
         set_state: None,
         grants: Vec::new(),
         bind_credentials: Vec::new(),
@@ -183,10 +182,10 @@ fn create_grant_bind_applies_and_reads_back() {
         Some("active")
     );
     assert_eq!(principal.get("revision").and_then(Value::as_i64), Some(1));
-    // The CAS stamped this request's receipt id as the nonce.
+    // The CAS stamped this attempt's nonce.
     assert_eq!(
         principal.get("cas_nonce").and_then(Value::as_str),
-        Some("rcpt-key-1")
+        Some("nonce-key-1")
     );
 
     let credential = one(&conn, &access_credential_state(DIGEST_A)).expect("credential row");
@@ -245,7 +244,7 @@ fn stale_revision_is_a_full_noop_even_when_revision_numerically_matches() {
     assert_eq!(principal.get("revision").and_then(Value::as_i64), Some(1));
     assert_eq!(
         principal.get("cas_nonce").and_then(Value::as_str),
-        Some("rcpt-key-1"),
+        Some("nonce-key-1"),
         "stale mutation must not restamp the nonce"
     );
 }
@@ -351,6 +350,104 @@ fn duplicate_receipt_key_fails_the_batch() {
         0,
         "rolled-back replay attempt must bind nothing"
     );
+}
+
+#[test]
+fn interleaved_receipt_matches_cannot_reapply_old_grants_or_credential_changes() {
+    let conn = open_schema().expect("schema applies");
+    let mut initial = mutation("agent", "initial", 0);
+    initial.create_principal = true;
+    initial.bind_credentials = vec![DIGEST_A.to_owned()];
+    apply(&conn, &initial).expect("initial");
+
+    let mut winner = mutation("agent", "shared", 1);
+    winner.grants = vec![grant(r#"{"project":"lantern"}"#, true, false)];
+    apply(&conn, &winner).expect("winner applies");
+
+    let mut contender = winner.clone();
+    contender.cas_nonce = "nonce-contender".into();
+    contender.payload_hash = "different-payload".into();
+    contender.grants = vec![grant(r#"{"project":"other"}"#, true, true)];
+    contender.revoke_credentials = vec![DIGEST_A.to_owned()];
+    apply(&conn, &contender).expect("contender is a no-op");
+    let grants = all(&conn, &access_grants_for("agent"));
+    assert_eq!(
+        grants,
+        vec![serde_json::json!({
+            "scope_json": r#"{"project":"lantern"}"#, "can_read": 1, "can_write": 0,
+        })]
+    );
+    assert_eq!(
+        one(&conn, &access_credential_state(DIGEST_A)).unwrap()["state"],
+        "active"
+    );
+
+    let mut same_attempt_payload = winner.clone();
+    same_attempt_payload.cas_nonce = "nonce-identical-contender".into();
+    apply(&conn, &same_attempt_payload).expect("identical concurrent payload is a no-op");
+
+    let mut newer = mutation("agent", "newer", 2);
+    newer.grants = vec![grant(r#"{"project":"other"}"#, true, true)];
+    apply(&conn, &newer).expect("newer operation applies");
+    let current = all(&conn, &access_grants_for("agent"));
+    apply(&conn, &same_attempt_payload).expect("historical replay is a no-op");
+    assert_eq!(all(&conn, &access_grants_for("agent")), current);
+    assert_eq!(
+        one(&conn, &access_principal_state("agent")).unwrap()["revision"],
+        3
+    );
+    assert_eq!(
+        one(&conn, &access_receipt_lookup(&winner.receipt_key)).unwrap()["payload_hash"],
+        winner.payload_hash
+    );
+}
+
+#[test]
+fn revoke_checks_all_requested_bindings_before_writing() {
+    let conn = open_schema().expect("schema applies");
+    for (principal, key, digest) in [("agent-a", "a", DIGEST_A), ("agent-b", "b", DIGEST_B)] {
+        let mut initial = mutation(principal, key, 0);
+        initial.create_principal = true;
+        initial.bind_credentials = vec![digest.to_owned()];
+        apply(&conn, &initial).expect("initial");
+    }
+    let before_a = one(&conn, &access_principal_state("agent-a"));
+    let before_b = one(&conn, &access_principal_state("agent-b"));
+    let unbound = "c".repeat(64);
+    for (key, invalid) in [("foreign", DIGEST_B), ("unknown", unbound.as_str())] {
+        let mut revoke = mutation("agent-a", key, 1);
+        revoke.revoke_credentials = vec![DIGEST_A.to_owned(), invalid.to_owned()];
+        apply(&conn, &revoke).expect("invalid revocation is a no-op");
+        assert!(one(&conn, &access_receipt_lookup(&revoke.receipt_key)).is_none());
+        assert_eq!(one(&conn, &access_principal_state("agent-a")), before_a);
+        assert_eq!(one(&conn, &access_principal_state("agent-b")), before_b);
+        for digest in [DIGEST_A, DIGEST_B] {
+            assert_eq!(
+                one(&conn, &access_credential_state(digest)).unwrap()["state"],
+                "active"
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_batch_cannot_mutate_a_provisioned_steward() {
+    let conn = open_schema().expect("schema applies");
+    conn.execute(
+        "INSERT INTO access_principal (principal, workshop_steward, state, revision, updated_at) VALUES ('steward', 1, 'active', 0, ?)",
+        [T0],
+    ).unwrap();
+    let before = one(&conn, &access_principal_state("steward"));
+    let mut revoke = mutation("steward", "revoke", 0);
+    revoke.set_state = Some("revoked".into());
+    apply(&conn, &revoke).expect("steward lifecycle no-op");
+    let mut bind = mutation("steward", "bind", 0);
+    bind.request_kind = "access_bind".into();
+    bind.bind_credentials = vec![DIGEST_A.to_owned()];
+    apply(&conn, &bind).expect("steward binding no-op");
+    assert_eq!(one(&conn, &access_principal_state("steward")), before);
+    assert!(one(&conn, &access_credential_state(DIGEST_A)).is_none());
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM access_idempotency"), 0);
 }
 
 #[test]
