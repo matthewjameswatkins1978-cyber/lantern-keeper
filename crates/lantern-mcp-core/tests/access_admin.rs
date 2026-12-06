@@ -209,3 +209,48 @@ fn access_tools_are_named_classified_and_write_gated() {
     assert!(!Tool::AccessList.is_write(), "listing is a read");
     assert!(Tool::AccessSet.is_write(), "grant mutation is a write");
 }
+
+#[test]
+fn mixed_scope_principals_enforce_grants_per_scope() {
+    // Regression: a principal holding `lantern: read+write` AND `other:
+    // read only` must be denied writes on `other` even though its union
+    // write bit is set. A flat implementation that consults only
+    // can_read/can_write (and ignores principal.grants) allows the write
+    // on the read-only scope — this test must fail there and pass here.
+    let mixed = principal_from_managed_grants(
+        "agent",
+        false,
+        &[
+            (r#"{"project":"lantern"}"#.to_owned(), true, true),
+            (r#"{"project":"other"}"#.to_owned(), true, false),
+        ],
+    )
+    .expect("valid mixed grants");
+    assert!(
+        mixed.can_write,
+        "the union write bit is set by the read+write grant — the test is only meaningful if it is"
+    );
+
+    let lantern = lantern_scope();
+    let other: Scope = BTreeMap::from([("project".to_owned(), "other".to_owned())]);
+
+    // Reads pass on both scopes.
+    authorize(&mixed, Tool::Search, Some(&lantern)).expect("read on read-write scope");
+    authorize(&mixed, Tool::Search, Some(&other)).expect("read on read-only scope");
+
+    // The write passes only where the grant carries it.
+    authorize(&mixed, Tool::Remember, Some(&lantern)).expect("write on read-write scope");
+    match authorize(&mixed, Tool::Remember, Some(&other)) {
+        Err(CoreError::Forbidden(_)) => {}
+        result => panic!(
+            "per-scope enforcement broken: write allowed on a read-only scope: {result:?}"
+        ),
+    }
+
+    // Unlisted scopes stay closed regardless of the union bits.
+    let unlisted: Scope = BTreeMap::from([("project".to_owned(), "nowhere".to_owned())]);
+    match authorize(&mixed, Tool::Search, Some(&unlisted)) {
+        Err(CoreError::Forbidden(_)) => {}
+        result => panic!("unlisted scope must fail closed: {result:?}"),
+    }
+}
