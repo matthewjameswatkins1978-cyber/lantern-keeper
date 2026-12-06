@@ -15,6 +15,13 @@ migration, or deployment.
    read/write bits and steward roles across all supported entries. At least
    one existing approved entry must map to a steward. Owner recovery handles
    any missing steward before the rollout.
+   For this release, pass `--owner-decisions <local-file>` after the inventory
+   path. Set `muse_retain_sha256` to the proven original binding and
+   `muse_retire_sha256` to the redundant Personal writer from the enrollment
+   upload. A revoked binding row prevents legacy fallback from granting it
+   access during the transition. Set `lucy_steward_sha256` only after verifying
+   the existing Lucy read/write credential and its custody. Keep the
+   inventory, decision file, and digest-bearing report local.
 3. **Apply additive migration 0004 before deploying the Worker.** Use the
    existing Wrangler/D1 release mechanism with owner-authorized deployment
    credentials. Verify schema `hosted-3` and confirm the cutover flag is
