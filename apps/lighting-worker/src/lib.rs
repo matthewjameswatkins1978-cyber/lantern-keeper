@@ -38,6 +38,9 @@ const PROJECT_CREDENTIALS_SECRET: &str = "LANTERN_MCP_PROJECT_CREDENTIALS";
 const ENROLLMENT_CREDENTIALS_SECRET: &str = "LANTERN_MCP_ENROLLMENT_CREDENTIALS";
 const DEPLOY_PROOF_HASH_SECRET: &str = "LANTERN_MCP_DEPLOY_PROOF_SHA256";
 const D1_BINDING: &str = "LANTERN_DB";
+/// Envelope version binding access-mutation payload hashes and receipts
+/// (ACCESS-001 §6). Separate from the write envelope; never a write token.
+const ACCESS_ENVELOPE_VERSION: &str = "lantern-keeper-access-envelope-v1";
 
 fn branding_icons() -> Value {
     json!([{ "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAFUUlEQVRYw7WXS2xUVRjHf+fcO3du592Z6UhtS2mBUoJWRBBLTEyDj4UoaKJB3UBi3MgCY+Jjo2XpwrAxLkx8bHSJ1eAWTXgHFjyEAAFaUkAcOp2ZTqfzuvceF3cYKLYzN4JfcieZ+517vv/3/x7nfAJg+eAAQBvwKvAusB6IAoKHIwrIAyeBb4FfgNKVC5cQdeNxYBTYCYS87OY4at47KYVXtLPA93V70zpg1v/s8uKxoyDol6ztj7CqOwjAxetFTl2doVhxkK1RhOq2AD7SgW3ADq/GuxJ+PtjWy8hQnJCpuy6VLX4/M83esWvcyFS8gBB1m0e0eDKxF1jthfagX/Lpm/1s2dDB9UyFX4+lOXW1QCJisHEgSiLi4/D5LDVbeQmHH4jqwFNeAuc4irX9EUaG4lz9u8TH313i7EQBgP0nwnyxc4CRoTg/90c4dD6L5oEGYL0EYl5WAqzqDhIydQ7+meXsRAEpBVIKzk4UOHguS8jUG3nhUWI6LWKvVD3rFZiGBCBXtLBVPS6A7UBu1gLcNY4CodyNRXMihN4KYrhNIxzQsR1FwK+hlCJoanQl/A2abcd9p5S75o6uMGcxW7abI1g+OKAWUijlGv/87RU80RfGUYpQm040oJOfsyiWrQZ1Cgiad3WzJQspBKfHC+z56TKFkr0oE00ZEAIeaTfo7vAzW7LJFGrMzFkI4dJ7L/JCyWroEmEfoTaNW7kKokUM9GbG80WLsaNphvrC3Jyu8OW+CWbL9qJJo4CQqfHha8voW9LG2NE0+WIN2aQiWjAgOHBmmtc3pXh8WZjP3lqO7ahmn6BJQSpmcHaiwIEz0y0ZkK1CkJmpsu9IGkcp4mEfmhQIAfK+RwjXeDzsw1GKfUfSZGaqraqAllUAkM5XQcHp8QKjP16mZi/Mgk8TjL6zgif7w6RzVS9bewPQkzTx+yTjt0pMpEvc2zo06fYBVxTjt0o8sypKd4fpCYBsuUAIepImCJicKqPUXdp1CSsfDdJmSKRwS3dyqgwCliZNZCv+vQDw6YLupEnNUg0AACNDcVIxPy+uSzC8OtZIzsmpMjVL0Z008ekPCEApCJoanXGDYsXmr+kKChgejPHJG328tC7B0yuj7N7ay6quII6CW9MVihWbzrhR744PAgBFe8hHMmKQLdS4na+yJGaw65WldCVM3t+ylMeWhVjRGWD3tl7agzq381WyhRrJiEF7yIdCPQAABamYQSSgk85XyRcthgdjrFkawnYUpk+iSYHtKDatjjG8OkauaJHOV4kEdFJR40EZgK6EiWlIbmQqlKs2nQk/uiYa+jti6JLeVBvlqs2NTAXTkHQlzRb+twAguZvNk7fLWI7iRqaCtUAfqNmKm9MVLEcxebvcqJ5WWd5Ur+uS7g4Ty1ZcS5dwFBw+l+XYhdy8DicEHL+Q4/C5LI6Ca+kSlq3o6TDR9eYQFm1ESoHpk3S2+7GV4tk17fSm2gDIFmtUag5GffNKzSFbrLH9uU4AejpMHKXobPdj+iTFcvPjWLHArUjTBJvXxulNmUgBWzemGps4Ss1LLkOXvLyho9F43FuUojdlsnltnN9OTP1rjrjjpwRyC3kfDejseL6LZMRACjHPAykEmpz/3Nv13MNKkIwY7Hi+i2hAX6wacjruuPTCvW+FgJk5i6/3TzLQHQBFy2y+X0T959L1ucZFZQE5KZYPDmwHvgHC92tbnf1eZZEregF4TwfGgE0sMJp5vNv/F1HAD8CYFk8mLOA4EADWAMb/ZbUus7iMjwIFLTuVIZ5MlIA/gIu4g0ocd3R62OP5IWAP8BVQuHLhEv8AIuT/hsL9HTAAAAAASUVORK5CYII=", "mimeType": "image/png", "sizes": ["32x32"] }])
@@ -105,6 +108,16 @@ async fn serve(mut req: Request, env: Env) -> Result<Response> {
         "tools/list" => {
             let mut catalog = tool_catalog();
             if let Some(tools) = catalog["tools"].as_array_mut() {
+                // ACCESS-001 §6: access-management tools are visible only
+                // to the authenticated workshop steward; the OAuth consent
+                // ceiling never implies steward authority.
+                if !principal.workshop_steward {
+                    tools.retain(|tool| {
+                        tool.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| !name.starts_with("lantern_access_"))
+                    });
+                }
                 let icons = branding_icons();
                 for tool in tools {
                     tool["icons"] = icons.clone();
@@ -167,6 +180,21 @@ async fn authenticate_request(
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .ok_or(CoreError::Auth)?;
+    // ACCESS-001 §6: the managed grant store is checked first and wins for
+    // any identity it holds — a managed revoked credential or principal
+    // denies here regardless of any deployment secret (no revival after
+    // cutover). Fail closed on any D1 error: every tool needs D1 anyway,
+    // so authentication never falls through to the secret registry when
+    // the store cannot answer. The legacy registry below only runs
+    // pre-cutover for digests absent from managed state.
+    let digest = lantern_mcp_core::hex_digest(token.as_bytes());
+    if let Some(principal) = managed_principal(env, &digest).await? {
+        return Ok(principal);
+    }
+    if cutover_active(env).await? {
+        // Post-cutover the secret registry is retired: unmanaged denies.
+        return Err(CoreError::Auth);
+    }
     // Secret is a StringBinding: Display yields the value synchronously.
     let secret_text = env
         .secret(CREDENTIALS_SECRET)
@@ -195,55 +223,81 @@ async fn authenticate_request(
     authenticate_enrollment(&enrollment.to_string(), token)
 }
 
+/// Managed credential lookup (ACCESS-001 §6): `Some(principal)` for an
+/// active binding resolved from current D1 state (read primary, no cache),
+/// `Ok(None)` when the digest is absent from managed state (the caller may
+/// then fall through pre-cutover), and `Err` for a revoked binding or a
+/// store failure — both deny. A revoked credential or principal can never
+/// be revived by any deployment secret.
+async fn managed_principal(
+    env: &Env,
+    digest: &str,
+) -> std::result::Result<Option<Principal>, CoreError> {
+    let d1 = env
+        .d1(D1_BINDING)
+        .map_err(|_| CoreError::Storage("D1 binding missing".into()))?;
+    let Some(credential) = first_row(&d1, &store::access_credential_state(digest)).await? else {
+        return Ok(None);
+    };
+    if credential.get("state").and_then(Value::as_str) != Some("active") {
+        return Err(CoreError::Auth);
+    }
+    let name = credential
+        .get("principal")
+        .and_then(Value::as_str)
+        .ok_or(CoreError::Auth)?;
+    let Some(row) = first_row(&d1, &store::access_principal_state(name)).await? else {
+        return Err(CoreError::Auth);
+    };
+    if row.get("state").and_then(Value::as_str) != Some("active") {
+        return Err(CoreError::Auth);
+    }
+    let workshop_steward = row
+        .get("workshop_steward")
+        .and_then(Value::as_i64)
+        .is_some_and(|flag| flag != 0);
+    let grant_rows = d1_rows(env, &store::access_grants_for(name)).await?;
+    let mut grants = Vec::with_capacity(grant_rows.len());
+    for grant in &grant_rows {
+        let scope_json = grant
+            .get("scope_json")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Storage("managed grant row missing scope".into()))?
+            .to_owned();
+        let can_read = grant
+            .get("can_read")
+            .and_then(Value::as_i64)
+            .is_some_and(|flag| flag != 0);
+        let can_write = grant
+            .get("can_write")
+            .and_then(Value::as_i64)
+            .is_some_and(|flag| flag != 0);
+        grants.push((scope_json, can_read, can_write));
+    }
+    Ok(Some(lantern_mcp_core::principal_from_managed_grants(
+        name,
+        workshop_steward,
+        &grants,
+    )?))
+}
+
+/// True only after the owner-authorised one-time cutover step has set the
+/// schema_meta flag; a store failure fails closed (`Err`).
+async fn cutover_active(env: &Env) -> std::result::Result<bool, CoreError> {
+    let d1 = env
+        .d1(D1_BINDING)
+        .map_err(|_| CoreError::Storage("D1 binding missing".into()))?;
+    Ok(first_row(&d1, &store::access_cutover_flag())
+        .await?
+        .is_some())
+}
+
 fn authenticate_enrollment(secret: &str, token: &str) -> Result<Principal, CoreError> {
     let entries = load_credentials(secret).map_err(|_| CoreError::Auth)?;
     if entries.iter().any(|entry| entry.workshop_steward) {
         return Err(CoreError::Auth);
     }
     authenticate(&entries, token)
-}
-
-#[cfg(test)]
-mod enrollment_tests {
-    use super::*;
-
-    #[test]
-    fn enrollment_accepts_only_the_configured_read_scope() {
-        let token = "synthetic-enrollment-token";
-        let secret = json!({"credentials":[{
-            "principal":"synthetic-personal",
-            "token_sha256": lantern_mcp_core::hex_digest(token.as_bytes()),
-            "scopes":[{"project":"synthetic-personal"}],
-            "permissions":["read"]
-        }]});
-        let principal = authenticate_enrollment(&secret.to_string(), token).unwrap();
-        assert!(principal.can_read);
-        assert!(!principal.can_write);
-        assert!(!principal.workshop_steward);
-        let personal = [("project".into(), "synthetic-personal".into())]
-            .into_iter()
-            .collect();
-        let unrelated = [("project".into(), "unrelated".into())]
-            .into_iter()
-            .collect();
-        assert!(lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&personal)).is_ok());
-        assert!(
-            lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&unrelated)).is_err()
-        );
-        assert!(lantern_mcp_core::authorize(&principal, Tool::Remember, Some(&personal)).is_err());
-        assert_eq!(
-            principal.scopes,
-            [[("project".into(), "synthetic-personal".into())]
-                .into_iter()
-                .collect()]
-        );
-        assert!(authenticate_enrollment(&secret.to_string(), "unregistered").is_err());
-        assert!(authenticate_enrollment("malformed", token).is_err());
-
-        let mut steward = secret;
-        steward["credentials"][0]["workshop_steward"] = json!(true);
-        assert!(authenticate_enrollment(&steward.to_string(), token).is_err());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +314,18 @@ async fn call_tool(
         Tool::from_name(name).ok_or_else(|| CoreError::Invalid(format!("unknown tool: {name}")))?;
 
     match tool {
+        Tool::AccessSet => {
+            lantern_mcp_core::authorize(principal, tool, None)?;
+            access_set(env, principal, arguments).await
+        }
+        Tool::AccessGet => {
+            lantern_mcp_core::authorize(principal, tool, None)?;
+            access_get(env, arguments).await
+        }
+        Tool::AccessList => {
+            lantern_mcp_core::authorize(principal, tool, None)?;
+            access_list(env, arguments).await
+        }
         Tool::Status => {
             // Scope-free, but still requires the read bit.
             lantern_mcp_core::authorize(principal, tool, None)?;
@@ -887,6 +953,306 @@ fn replay_response(row: Value, hash: &str) -> std::result::Result<Value, CoreErr
     Ok(stored)
 }
 
+/// ACCESS-001 §6 `lantern_access_set`: steward-only managed mutation.
+/// Revision-CAS guarded, credential digests bound from raw tokens
+/// server-side (raw bearer never stored, logged, or echoed), idempotent on
+/// (caller principal, "access_set", idempotency key). The receipt is
+/// byte-stable for replay and verified against a live readback before the
+/// result is claimed.
+async fn access_set(
+    env: &Env,
+    caller: &Principal,
+    arguments: &Value,
+) -> std::result::Result<Value, CoreError> {
+    let args: lantern_mcp_core::AccessSetArgs = serde_json::from_value(arguments.clone())
+        .map_err(|error| CoreError::Invalid(format!("access_set args: {error}")))?;
+    let name = args.principal.trim();
+    if name.is_empty() || name.len() > 128 || name.contains('|') {
+        return Err(CoreError::Invalid(
+            "principal must be 1..=128 chars without '|'".into(),
+        ));
+    }
+    if args.idempotency_key.is_empty()
+        || args.idempotency_key.len() > 128
+        || args.idempotency_key.contains('|')
+    {
+        return Err(CoreError::Invalid(
+            "idempotency_key must be 1..=128 chars without '|'".into(),
+        ));
+    }
+    if let Some(state) = &args.state
+        && state != "active"
+        && state != "revoked"
+    {
+        return Err(CoreError::Invalid(
+            "state must be 'active' or 'revoked'".into(),
+        ));
+    }
+    let d1 = env
+        .d1(D1_BINDING)
+        .map_err(|_| CoreError::Storage("D1 binding missing".into()))?;
+
+    // Canonical, deduplicated grant set: exact single project scopes only
+    // (one operator-bound tenant), stored as canonical sorted-key JSON.
+    let mut grants: Vec<(String, bool, bool)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for grant in &args.grants {
+        let normalised = lighting_core::normalize_scope(&grant.scope)
+            .map_err(|error| CoreError::Invalid(format!("scope: {error}")))?;
+        if normalised.len() != 1 || !normalised.contains_key("project") {
+            return Err(CoreError::Invalid(
+                "access grants are single project scopes".into(),
+            ));
+        }
+        let scope_json = serde_json::to_string(&normalised)
+            .map_err(|_| CoreError::Storage("scope serialisation".into()))?;
+        if !seen.insert(scope_json.clone()) {
+            return Err(CoreError::Invalid(format!(
+                "duplicate grant scope: {scope_json}"
+            )));
+        }
+        grants.push((scope_json, grant.can_read, grant.can_write));
+    }
+    grants.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut bind_digests: Vec<String> = Vec::new();
+    for token in &args.bind_tokens {
+        if token.trim().is_empty() || token.len() > 256 {
+            return Err(CoreError::Invalid(
+                "bind_tokens entries must be 1..=256 chars".into(),
+            ));
+        }
+        bind_digests.push(lantern_mcp_core::hex_digest(token.as_bytes()));
+    }
+    bind_digests.sort();
+    bind_digests.dedup();
+    let mut revoke_digests = args.revoke_credential_digests.clone();
+    revoke_digests.sort();
+    revoke_digests.dedup();
+
+    let composite = store::access_idempotency_composite_key(
+        &caller.principal,
+        "access_set",
+        &args.idempotency_key,
+    );
+    // Payload hash covers digests, never raw tokens: nothing stored or
+    // logged contains raw bearer material.
+    let digest_binding = format!(
+        "{name}|{}|{}|{}|{}|{}|{}",
+        args.workshop_steward,
+        args.state.as_deref().unwrap_or(""),
+        args.revision,
+        grants
+            .iter()
+            .map(|(scope, read, write)| format!("{scope}:{read}{write}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        bind_digests.join(","),
+        revoke_digests.join(","),
+    );
+    let hash = remember_payload_hash(
+        ACCESS_ENVELOPE_VERSION,
+        &composite,
+        &sha256_hex(&digest_binding),
+    );
+
+    // 1. Replay: exact key + same payload -> original receipt back; a
+    //    different payload on the same key is a typed conflict.
+    if let Some(row) = first_row(&d1, &store::access_receipt_lookup(&composite)).await? {
+        let stored = row
+            .get("payload_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if stored != hash {
+            return Err(CoreError::IdempotencyConflict);
+        }
+        let mut receipt: Value = serde_json::from_str(
+            row.get("result_json")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .map_err(|_| CoreError::Storage("access receipt serialization".into()))?;
+        receipt["replayed"] = json!(true);
+        return Ok(receipt);
+    }
+
+    // 2. CAS pre-check against current state (fresh principals are created
+    //    at revision 0); a stale revision is a typed 409 before any SQL.
+    let current = first_row(&d1, &store::access_principal_state(name)).await?;
+    let (create, stored_revision, stored_state) = match &current {
+        None => (true, 0_i64, "active"),
+        Some(row) => {
+            let revision = row.get("revision").and_then(Value::as_i64).unwrap_or(-1);
+            let state = row.get("state").and_then(Value::as_str).unwrap_or("");
+            (false, revision, state)
+        }
+    };
+    if stored_revision != args.revision {
+        return Err(CoreError::RevisionConflict);
+    }
+    if !create && stored_state != "active" && args.state.as_deref() != Some("active") {
+        return Err(CoreError::Forbidden(
+            "principal is revoked; regrant requires explicit state=active".into(),
+        ));
+    }
+
+    // 3. Deterministic receipt: the batch applies exactly these facts or
+    //    nothing at all.
+    let accepted_at = canonical_from_millis(Date::now().as_millis() as i64);
+    let receipt_id = deterministic_id("access-receipt", &composite, &hash);
+    let final_state = args
+        .state
+        .clone()
+        .unwrap_or_else(|| stored_state.to_owned());
+    let result = json!({
+        "principal": name,
+        "state": final_state,
+        "workshop_steward": args.workshop_steward,
+        "revision": args.revision + 1,
+        "receipt_id": receipt_id,
+        "envelope_version": ACCESS_ENVELOPE_VERSION,
+        "accepted_at": accepted_at,
+        "replayed": false,
+        "grants": grants
+            .iter()
+            .map(|(scope_json, can_read, can_write)| json!({
+                "scope": serde_json::from_str::<Value>(scope_json).unwrap_or(Value::Null),
+                "can_read": can_read,
+                "can_write": can_write,
+            }))
+            .collect::<Vec<_>>(),
+        "bound_credential_digests": bind_digests,
+        "revoked_credential_digests": revoke_digests,
+    });
+    let result_json = result.to_string();
+
+    // 4. One atomic batch: CAS guard, grant replacement, credential
+    //    bind/revoke, receipt — all or nothing via D1 batch().
+    let input = store::AccessMutationInput {
+        receipt_key: composite.clone(),
+        payload_hash: hash.clone(),
+        receipt_id,
+        accepted_at,
+        principal: name.to_owned(),
+        expected_revision: args.revision,
+        create_principal: create,
+        workshop_steward: args.workshop_steward,
+        set_state: args.state.clone(),
+        grants: grants.clone(),
+        bind_credentials: bind_digests.clone(),
+        revoke_credentials: revoke_digests.clone(),
+        result_json: result_json.clone(),
+    };
+    let statements = store::build_access_mutation_batch(&input).map_err(from_batch_refusal)?;
+    let mut prepared = Vec::with_capacity(statements.len());
+    for statement in &statements {
+        prepared.push(bind_statement(&d1, statement)?);
+    }
+    match d1.batch(prepared).await {
+        Ok(_) => {
+            // 5. Live readback: the receipt must exist (proof the CAS
+            //    applied) and the stored state must match the receipt.
+            //    A CAS miss leaves no receipt and no partial state.
+            let receipt = first_row(&d1, &store::access_receipt_lookup(&composite))
+                .await?
+                .ok_or(CoreError::RevisionConflict)?;
+            let stored_hash = receipt
+                .get("payload_hash")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if stored_hash != hash {
+                return Err(CoreError::IdempotencyConflict);
+            }
+            let principal_row = first_row(&d1, &store::access_principal_state(name))
+                .await?
+                .ok_or_else(|| CoreError::Storage("access readback missing principal".into()))?;
+            let readback_revision = principal_row
+                .get("revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if readback_revision != args.revision + 1 {
+                return Err(CoreError::Storage(
+                    "access readback revision mismatch".into(),
+                ));
+            }
+            let readback_state = principal_row
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if readback_state != final_state {
+                return Err(CoreError::Storage("access readback state mismatch".into()));
+            }
+            serde_json::from_str(&result_json)
+                .map_err(|_| CoreError::Storage("access receipt serialization".into()))
+        }
+        Err(error) => {
+            let classified = classify_any(error);
+            if classified == CoreError::IdempotencyConflict {
+                // Lost a race on the same key: return the winner's receipt.
+                if let Some(row) = first_row(&d1, &store::access_receipt_lookup(&composite)).await?
+                {
+                    let stored = row
+                        .get("payload_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if stored == hash {
+                        let mut receipt: Value = serde_json::from_str(
+                            row.get("result_json")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        )
+                        .map_err(|_| CoreError::Storage("access receipt serialization".into()))?;
+                        receipt["replayed"] = json!(true);
+                        return Ok(receipt);
+                    }
+                    return Err(CoreError::IdempotencyConflict);
+                }
+            }
+            Err(classified)
+        }
+    }
+}
+
+/// ACCESS-001 §6 `lantern_access_get`: steward-only readback of actual
+/// provider permission state (not an intended ledger).
+async fn access_get(env: &Env, arguments: &Value) -> std::result::Result<Value, CoreError> {
+    let args: lantern_mcp_core::AccessGetArgs = serde_json::from_value(arguments.clone())
+        .map_err(|error| CoreError::Invalid(format!("access_get args: {error}")))?;
+    let name = args.principal.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(CoreError::Invalid("principal must be 1..=128 chars".into()));
+    }
+    let d1 = env
+        .d1(D1_BINDING)
+        .map_err(|_| CoreError::Storage("D1 binding missing".into()))?;
+    let row = first_row(&d1, &store::access_principal_state(name))
+        .await?
+        .ok_or(CoreError::NotFound)?;
+    let grant_rows = d1_rows(env, &store::access_grants_for(name)).await?;
+    let credential_rows = d1_rows(env, &store::access_credentials_for(name)).await?;
+    Ok(json!({
+        "principal": name,
+        "state": row.get("state").cloned().unwrap_or(Value::Null),
+        "workshop_steward": row
+            .get("workshop_steward")
+            .and_then(Value::as_i64)
+            .is_some_and(|flag| flag != 0),
+        "revision": row.get("revision").cloned().unwrap_or(Value::Null),
+        "grants": grant_rows,
+        "credentials": credential_rows,
+    }))
+}
+
+/// ACCESS-001 §6 `lantern_access_list`: bounded steward overview of managed
+/// principals.
+async fn access_list(env: &Env, arguments: &Value) -> std::result::Result<Value, CoreError> {
+    let args: lantern_mcp_core::AccessListArgs = serde_json::from_value(arguments.clone())
+        .map_err(|error| CoreError::Invalid(format!("access_list args: {error}")))?;
+    let limit = args.limit.unwrap_or(64).clamp(1, 128);
+    let rows = d1_rows(env, &store::access_principals_list(limit)).await?;
+    Ok(json!({ "principals": rows, "count": rows.len() }))
+}
+
 // ---------------------------------------------------------------------------
 // D1 helpers
 // ---------------------------------------------------------------------------
@@ -967,4 +1333,47 @@ fn json_status(value: &Value, status: u16) -> Result<Response> {
 
 fn json_error_null(code: i32, message: &str, typed: &str) -> Value {
     rpc_error(&Value::Null, code, message, typed)
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_accepts_only_the_configured_read_scope() {
+        let token = "synthetic-enrollment-token";
+        let secret = json!({"credentials":[{
+            "principal":"synthetic-personal",
+            "token_sha256": lantern_mcp_core::hex_digest(token.as_bytes()),
+            "scopes":[{"project":"synthetic-personal"}],
+            "permissions":["read"]
+        }]});
+        let principal = authenticate_enrollment(&secret.to_string(), token).unwrap();
+        assert!(principal.can_read);
+        assert!(!principal.can_write);
+        assert!(!principal.workshop_steward);
+        let personal = [("project".into(), "synthetic-personal".into())]
+            .into_iter()
+            .collect();
+        let unrelated = [("project".into(), "unrelated".into())]
+            .into_iter()
+            .collect();
+        assert!(lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&personal)).is_ok());
+        assert!(
+            lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&unrelated)).is_err()
+        );
+        assert!(lantern_mcp_core::authorize(&principal, Tool::Remember, Some(&personal)).is_err());
+        assert_eq!(
+            principal.scopes,
+            [[("project".into(), "synthetic-personal".into())]
+                .into_iter()
+                .collect()]
+        );
+        assert!(authenticate_enrollment(&secret.to_string(), "unregistered").is_err());
+        assert!(authenticate_enrollment("malformed", token).is_err());
+
+        let mut steward = secret;
+        steward["credentials"][0]["workshop_steward"] = json!(true);
+        assert!(authenticate_enrollment(&steward.to_string(), token).is_err());
+    }
 }
