@@ -11,13 +11,26 @@
 //!   never enters the partition key, so two principals granted the same
 //!   scope share one namespace (shared workshop visibility);
 //! * principal enters only receipt attribution and idempotency identity;
-//! * read/write policy comes from the credential's permission list.
+//! * read/write policy comes from the credential's permission list, either
+//!   flat (one set for every granted scope) or per-scope `grants` pairs
+//!   (agent pairing provider seam; see `pairing`);
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use lighting_store_d1::BatchRefusal;
+
+/// Agent pairing provider seam over the credential registry (agent pairing
+/// provider integration; contract frozen with the Secret Hatch owner,
+/// 2026-12-04).
+pub mod pairing;
+
+pub use pairing::{
+    RetireOutcome, ScopeGrant, UpsertOutcome, VerifiedPairing, registry_revision,
+    retire_pairing_credential, retire_pairing_credential_fenced, upsert_pairing_credential,
+    upsert_pairing_credential_fenced, verify_pairing_credential,
+};
 
 /// Server-side MCP protocol version the worker speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -36,17 +49,30 @@ pub struct CredentialsFile {
     pub credentials: Vec<CredentialEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CredentialEntry {
     /// Lower- or upper-case hex SHA-256 of the bearer token. The raw token
     /// is never stored, echoed, or logged.
     pub token_sha256: String,
     pub principal: String,
     /// Scope objects (e.g. `{"project":"smoke"}`), normalised at load.
+    /// Flat-form entries list their scopes here; per-scope `grants` entries
+    /// must not list `scopes` separately — the grants carry the scope set.
+    #[serde(default)]
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub workshop_steward: bool,
+    /// Entry-level permission set applying to every scope of the entry.
+    /// Mutually exclusive with `grants`.
+    #[serde(default)]
     pub permissions: Vec<String>,
+    /// Per-scope permission sets. Each grant names its exact LK-normalised
+    /// scope and a non-empty read/write set; the effective scope set of the
+    /// credential is exactly the granted scopes. Mutually exclusive with
+    /// `permissions`. Grant changes take effect for the next request under
+    /// the same bearer: no credential change, no reconnect.
+    #[serde(default)]
+    pub grants: Vec<ScopeGrant>,
 }
 
 /// An authenticated caller. Scope authorisation uses `scopes` alone;
@@ -58,6 +84,76 @@ pub struct Principal {
     pub workshop_steward: bool,
     pub can_read: bool,
     pub can_write: bool,
+    /// Normalised per-scope permission sets, non-empty only for credentials
+    /// using the per-scope grants form.
+    pub grants: Vec<ScopeGrant>,
+}
+
+/// One per-scope grant in an access_set mutation. The scope is normalised
+/// and canonicalised server-side before storage.
+#[derive(Debug, Deserialize)]
+pub struct AccessGrantInput {
+    pub scope: Scope,
+    pub can_read: bool,
+    pub can_write: bool,
+}
+
+/// ACCESS-001 §6 `lantern_access_set` (binding split, Lucy HOLD
+/// 2026-12-06): steward-only CONVERSATIONAL grant mutation only — state
+/// and per-scope grants, revision-CAS guarded, idempotent on (caller
+/// principal, "access_set", idempotency key). No credential material, no
+/// digest outputs, and no role mutation live here; credential lifecycle
+/// is the dedicated `lantern_access_bind_credential` surface, and
+/// vault-held raw bearers never travel at all (bindings are digest-only).
+/// The receipt is byte-stable for replay and verified against a live
+/// readback before the result is claimed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessSetArgs {
+    pub principal: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<AccessGrantInput>,
+    pub revision: i64,
+    pub idempotency_key: String,
+}
+
+/// Dedicated, authenticated, steward-only credential binding surface.
+/// Arguments carry DIGESTS only (64-hex SHA-256 of the bearer): the raw
+/// vault-held material never enters model arguments, the wire, or storage.
+/// One binding per digest (primary key); a revoked digest can never be
+/// rebound. Carries no role mutation and no grant changes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialBindArgs {
+    pub principal: String,
+    /// Digests to bind as active credentials for this principal.
+    #[serde(default)]
+    pub bind_digests: Vec<String>,
+    /// Digests to revoke permanently (never rebindable).
+    #[serde(default)]
+    pub revoke_digests: Vec<String>,
+    pub revision: i64,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialInspectArgs {
+    pub principal: String,
+    pub inspect_digests: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccessGetArgs {
+    pub principal: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccessListArgs {
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Parse the credential secret. Strict: an entry with an unknown permission
@@ -70,28 +166,109 @@ pub fn load_credentials(json_text: &str) -> Result<Vec<CredentialEntry>, CoreErr
         return Err(CoreError::Unconfigured("no credentials configured".into()));
     }
     for entry in &file.credentials {
-        if entry.token_sha256.len() != 64
-            || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        validate_entry(entry)?;
+    }
+    Ok(file.credentials)
+}
+
+/// Strict per-entry validation. A malformed credential invalidates the whole
+/// configuration (fail closed), so a typo can never silently widen or
+/// narrow access.
+pub(crate) fn validate_entry(entry: &CredentialEntry) -> Result<(), CoreError> {
+    if entry.token_sha256.len() != 64 || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CoreError::Unconfigured(
+            "token_sha256 must be 64 hex chars".into(),
+        ));
+    }
+    if entry.principal.trim().is_empty() {
+        return Err(CoreError::Unconfigured(
+            "credential needs a principal".into(),
+        ));
+    }
+    let per_scope = !entry.grants.is_empty();
+    if per_scope {
+        if !entry.permissions.is_empty() {
             return Err(CoreError::Unconfigured(
-                "token_sha256 must be 64 hex chars".into(),
+                "credential must use either flat permissions or per-scope grants, not both".into(),
             ));
         }
-        if entry.principal.trim().is_empty() || (entry.scopes.is_empty() && !entry.workshop_steward)
-        {
+        if entry.workshop_steward {
             return Err(CoreError::Unconfigured(
-                "credential needs principal and at least one scope".into(),
+                "workshop steward credentials use flat permissions only".into(),
             ));
         }
-        for permission in &entry.permissions {
+    } else if entry.scopes.is_empty() && !entry.workshop_steward {
+        return Err(CoreError::Unconfigured(
+            "credential needs principal and at least one scope".into(),
+        ));
+    }
+    for permission in &entry.permissions {
+        if permission != "read" && permission != "write" {
+            return Err(CoreError::Unconfigured(format!(
+                "unknown permission '{permission}'"
+            )));
+        }
+    }
+    if !per_scope {
+        return Ok(());
+    }
+    if !entry.scopes.is_empty() {
+        return Err(CoreError::Unconfigured(
+            "grant-form credentials must not also list scopes; the grants carry them".into(),
+        ));
+    }
+    let mut seen: Vec<Scope> = Vec::new();
+    for (index, grant) in entry.grants.iter().enumerate() {
+        if grant.permissions.is_empty() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} needs at least one permission"
+            )));
+        }
+        for permission in &grant.permissions {
             if permission != "read" && permission != "write" {
                 return Err(CoreError::Unconfigured(format!(
                     "unknown permission '{permission}'"
                 )));
             }
         }
+        let mut unique = grant.permissions.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != grant.permissions.len() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} repeats a permission"
+            )));
+        }
+        let normalised = lighting_core::normalize_scope(&grant.scope).map_err(|error| {
+            CoreError::Unconfigured(format!("credential grant {index} scope: {error}"))
+        })?;
+        if seen.contains(&normalised) {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} duplicates an earlier grant scope"
+            )));
+        }
+        seen.push(normalised);
     }
-    Ok(file.credentials)
+    Ok(())
+}
+
+/// Normalised per-scope grants of an entry: scope canonicalised, permission
+/// order preserved, duplicates removed.
+pub(crate) fn normalised_grants(entry: &CredentialEntry) -> Vec<ScopeGrant> {
+    entry
+        .grants
+        .iter()
+        .map(|grant| {
+            let mut permissions = grant.permissions.clone();
+            permissions.dedup();
+            ScopeGrant {
+                scope: lighting_core::normalize_scope(&grant.scope)
+                    .unwrap_or_else(|_| grant.scope.clone()),
+                permissions,
+            }
+        })
+        .collect()
 }
 
 /// Authenticate a presented bearer token against loaded credentials.
@@ -117,6 +294,20 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         }
     }
     let entry = matched.ok_or(CoreError::Auth)?;
+    if !entry.grants.is_empty() {
+        let grants = normalised_grants(entry);
+        let scopes = grants.iter().map(|grant| grant.scope.clone()).collect();
+        return Ok(Principal {
+            principal: entry.principal.clone(),
+            scopes,
+            workshop_steward: false,
+            // Entry-level bits stay false for per-scope credentials: an
+            // unscoped authorisation must never borrow a scope's permission.
+            can_read: false,
+            can_write: false,
+            grants,
+        });
+    }
     Ok(Principal {
         principal: entry.principal.clone(),
         scopes: entry
@@ -127,6 +318,7 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         workshop_steward: entry.workshop_steward,
         can_read: entry.permissions.iter().any(|p| p == "read"),
         can_write: entry.permissions.iter().any(|p| p == "write"),
+        grants: Vec::new(),
     })
 }
 
@@ -148,6 +340,7 @@ pub fn authenticate_deploy_proof(
             )])],
             workshop_steward: false,
             permissions: vec!["read".to_owned(), "write".to_owned()],
+            grants: Vec::new(),
         }],
         presented,
     )
@@ -167,6 +360,10 @@ pub enum Tool {
     Remember,
     GetSource,
     ListNotes,
+    AccessSet,
+    AccessGet,
+    AccessList,
+    CredentialBind,
 }
 
 impl Tool {
@@ -180,12 +377,20 @@ impl Tool {
             "lantern_remember" => Some(Self::Remember),
             "lantern_get_source" => Some(Self::GetSource),
             "lantern_list_notes" => Some(Self::ListNotes),
+            "lantern_access_set" => Some(Self::AccessSet),
+            "lantern_access_get" => Some(Self::AccessGet),
+            "lantern_access_list" => Some(Self::AccessList),
+            "lantern_access_bind_credential" => Some(Self::CredentialBind),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::AccessSet => "lantern_access_set",
+            Self::AccessGet => "lantern_access_get",
+            Self::AccessList => "lantern_access_list",
+            Self::CredentialBind => "lantern_access_bind_credential",
             Self::Status => "lantern_status",
             Self::Search => "lantern_search",
             Self::Context => "lantern_context",
@@ -199,7 +404,19 @@ impl Tool {
 
     /// Writes are keyed mutations (correction, remember); reads persist nothing.
     pub fn is_write(self) -> bool {
-        matches!(self, Self::Correct | Self::Remember)
+        matches!(
+            self,
+            Self::Correct | Self::Remember | Self::AccessSet | Self::CredentialBind
+        )
+    }
+
+    /// ACCESS-001 §6: access management is steward-only by construction.
+    /// No grant set, scope, or OAuth ceiling confers it.
+    pub fn is_access_admin(self) -> bool {
+        matches!(
+            self,
+            Self::AccessSet | Self::AccessGet | Self::AccessList | Self::CredentialBind
+        )
     }
 }
 
@@ -213,6 +430,92 @@ pub fn tool_catalog() -> Value {
     });
     json!({
         "tools": [
+            {
+                "name": "lantern_access_set",
+                "description": "Workshop steward only. Create or update a managed principal: per-scope read/write grants and active/revoked state, guarded by the stored revision for concurrent-safety. Conversational surface: carries no credential material, no digest outputs and no role mutation — credential binding lives on lantern_access_bind_credential. Regrant never revives a revoked credential binding.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "state": { "type": "string", "enum": ["active", "revoked"] },
+                        "grants": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "scope": scope_schema,
+                                    "can_read": { "type": "boolean" },
+                                    "can_write": { "type": "boolean" }
+                                },
+                                "required": ["scope", "can_read", "can_write"]
+                            }
+                        },
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal", "revision", "idempotency_key"]
+                }
+            },
+            {
+                "name": "lantern_access_bind_credential",
+                "description": "Workshop steward only, dedicated credential-binding surface. Arguments carry SHA-256 DIGESTS only (64-hex) — raw bearer material never travels on this or any MCP call; one binding per digest, revoked digests are never rebindable. Mutations are idempotent and revision-CAS guarded. Native vault clients can inspect caller-supplied digests for this principal. No grant changes and no role mutation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "bind_digests": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "inspect_digests": {
+                            "type": "array", "minItems": 1,
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "revoke_digests": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal"],
+                    "additionalProperties": false,
+                    "oneOf": [
+                        {
+                            "required": ["inspect_digests"],
+                            "not": {"anyOf": [
+                                {"required": ["bind_digests"]}, {"required": ["revoke_digests"]},
+                                {"required": ["revision"]}, {"required": ["idempotency_key"]}
+                            ]}
+                        },
+                        {
+                            "required": ["revision", "idempotency_key"],
+                            "not": {"required": ["inspect_digests"]}
+                        }
+                    ]
+                }
+            },
+            {
+                "name": "lantern_access_get",
+                "description": "Workshop steward only. Readback of one managed principal: state, revision, grants and credential state metadata. Lists actual provider permission state, not an intended ledger.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal"]
+                }
+            },
+            {
+                "name": "lantern_access_list",
+                "description": "Workshop steward only. Bounded list of managed principals with state and revision.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 128 }
+                    }
+                }
+            },
             {
                 "name": "lantern_status",
                 "description": "Server and schema status. Read-only, zero writes.",
@@ -318,13 +621,69 @@ pub fn tool_catalog() -> Value {
 // Authorisation
 // ---------------------------------------------------------------------------
 
-/// Authorise a tool call: permission bit first, then exact normalised scope
-/// membership. A scope the credential does not list fails closed (403).
+/// Authorise a tool call: scope membership first (exact normalised scope),
+/// then the permission that scope actually carries. A scope the credential
+/// does not list fails closed (403).
+///
+/// Per-scope credentials decide the permission from the grant matching the
+/// requested scope, and from it alone; flat credentials decide from the
+/// entry-level permission bits, exactly as before the pairing seam existed.
+/// Assemble the validated `Principal` form from managed grant rows
+/// (ACCESS-001 §6). `rows` are (canonical scope JSON, can_read, can_write)
+/// exactly as stored in `access_grant`. Permissions derive from
+/// can_read/can_write, so the existing per-scope `authorize` path applies
+/// unchanged — scope rules are not reimplemented here. A managed principal
+/// with zero rows has zero access (fail closed); the steward flag alone
+/// keeps the management surface reachable.
+pub fn principal_from_managed_grants(
+    principal: &str,
+    workshop_steward: bool,
+    rows: &[(String, bool, bool)],
+) -> Result<Principal, CoreError> {
+    let mut grants = Vec::new();
+    let mut scopes = Vec::new();
+    let mut can_read_any = false;
+    let mut can_write_any = false;
+    for (scope_json, can_read, can_write) in rows {
+        let scope: Scope = serde_json::from_str(scope_json)
+            .map_err(|error| CoreError::Unconfigured(format!("managed grant scope: {error}")))?;
+        let scope = lighting_core::normalize_scope(&scope)
+            .map_err(|error| CoreError::Unconfigured(format!("managed grant scope: {error}")))?;
+        let mut permissions = Vec::new();
+        if *can_read {
+            permissions.push("read".to_string());
+            can_read_any = true;
+        }
+        if *can_write {
+            permissions.push("write".to_string());
+            can_write_any = true;
+        }
+        scopes.push(scope.clone());
+        grants.push(ScopeGrant { scope, permissions });
+    }
+    Ok(Principal {
+        principal: principal.to_string(),
+        scopes,
+        workshop_steward,
+        can_read: can_read_any || workshop_steward,
+        can_write: can_write_any || workshop_steward,
+        grants,
+    })
+}
+
 pub fn authorize(
     principal: &Principal,
     tool: Tool,
     scope: Option<&Scope>,
 ) -> Result<(), CoreError> {
+    // ACCESS-001 §6: access management requires the workshop-steward flag on
+    // the authenticated principal itself. It is never implied by scopes,
+    // grants, or a read/write OAuth ceiling; fail closed otherwise.
+    if tool.is_access_admin() && !principal.workshop_steward {
+        return Err(CoreError::Forbidden(
+            "access management requires workshop steward authority".into(),
+        ));
+    }
     if let Some(scope) = scope {
         let normalised = lighting_core::normalize_scope(scope)
             .map_err(|error| CoreError::Invalid(format!("scope: {error}")))?;
@@ -339,6 +698,26 @@ pub fn authorize(
             return Err(CoreError::Forbidden(
                 "scope not granted to this credential".into(),
             ));
+        }
+        // Per-scope grants constrain ORDINARY principals only. The
+        // workshop-steward flag is the operator authority the scope rule
+        // above already honours ("a steward may choose any project") and
+        // never narrows: an explicit grant set must not silently demote a
+        // designated steward (steward authorization resolution, Lucy
+        // finding 1).
+        if !principal.grants.is_empty() && !principal.workshop_steward {
+            let needed = if tool.is_write() { "write" } else { "read" };
+            let granted = principal.grants.iter().any(|grant| {
+                grant.scope == normalised && grant.permissions.iter().any(|p| p == needed)
+            });
+            if !granted {
+                return Err(CoreError::Forbidden(if tool.is_write() {
+                    "credential lacks write permission for this scope".into()
+                } else {
+                    "credential lacks read permission for this scope".into()
+                }));
+            }
+            return Ok(());
         }
     }
     if tool.is_write() && !principal.can_write {
@@ -936,6 +1315,18 @@ pub fn classify_d1_error(message: &str) -> CoreError {
     }
     if lower.contains("unique constraint failed") && lower.contains("mutation_receipt") {
         return CoreError::IdempotencyConflict;
+    }
+    // ACCESS-001 §6 managed grant tables name their conflicts.
+    if lower.contains("unique constraint failed")
+        && (lower.contains("access_idempotency") || lower.contains("access_idempotency_binding"))
+    {
+        return CoreError::IdempotencyConflict;
+    }
+    if lower.contains("unique constraint failed") && lower.contains("access_credential") {
+        return CoreError::Invalid("credential digest already bound".into());
+    }
+    if lower.contains("unique constraint failed") && lower.contains("access_grant") {
+        return CoreError::Invalid("duplicate access grant scope".into());
     }
     CoreError::Storage("statement failed".into())
 }
@@ -1788,10 +2179,12 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_eight_tools() {
+    fn catalog_lists_every_declared_tool() {
         let catalog = tool_catalog();
         let tools = catalog["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 8);
+        // 8 memory tools + 4 ACCESS-001 §6 access-administration tools
+        // (set/get/list + the dedicated credential-binding surface).
+        assert_eq!(tools.len(), 12);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(Tool::from_name(name).is_some(), "unknown tool {name}");

@@ -314,8 +314,10 @@ fn note_list_is_bounded_and_scoped() {
 #[test]
 fn remember_writes_no_claim_evidence() {
     // Belt and braces on the product rule: after any accepted remember,
-    // every claim/belief/revision/receipt table that belongs to the
-    // correction path stays empty.
+    // every claim/belief/revision table that belongs to the correction
+    // path stays empty. The mutation receipt is the deliberate exception
+    // (LK pairing repair gate, Dec 2026): a remember carries durable
+    // proof exactly like a correction, with `staged` = 1 domain write.
     let conn = open_schema().expect("schema");
     let write = remember("r1", "plain note", "k1");
     run_batch(&conn, &batch_of(&write)).expect("accepted");
@@ -324,10 +326,14 @@ fn remember_writes_no_claim_evidence() {
         "belief",
         "belief_revision",
         "correction_idempotency",
-        "mutation_receipt",
     ] {
         assert_eq!(count(&conn, table), 0, "{table} must stay empty");
     }
+    assert_eq!(
+        count(&conn, "mutation_receipt"),
+        1,
+        "remember carries a receipt"
+    );
 }
 
 #[test]

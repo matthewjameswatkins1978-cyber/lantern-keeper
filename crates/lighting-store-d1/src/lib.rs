@@ -143,6 +143,9 @@ pub enum BatchRefusal {
     NonCanonicalTimestamp,
     /// The note content is blank: an empty note must never be stored.
     BlankContent,
+    /// An access-mutation input is malformed (blank principal, negative
+    /// revision, unknown state, blank scope). Fail closed before any SQL.
+    InvalidInput(String),
 }
 
 impl std::fmt::Display for BatchRefusal {
@@ -152,6 +155,7 @@ impl std::fmt::Display for BatchRefusal {
             BatchRefusal::KeySeparator => write!(f, "key part contains '|'"),
             BatchRefusal::NonCanonicalTimestamp => write!(f, "accepted_at is not canonical"),
             BatchRefusal::BlankContent => write!(f, "content is blank"),
+            BatchRefusal::InvalidInput(message) => write!(f, "{message}"),
         }
     }
 }
@@ -382,6 +386,10 @@ pub struct RememberInput {
 /// Statement 1 (source) uses INSERT ... ON CONFLICT DO NOTHING: the same
 /// bytes re-remembered resolve to the same source row instead of failing.
 /// Statements 2-3 carry the write's identity and abort duplicates.
+/// Statement 4 is the mutation receipt inside the same boundary, so a
+/// remember carries durable proof exactly like a correction (LK pairing
+/// repair gate): `staged` counts the one governed domain write (the
+/// memory row); receipts are bookkeeping, not staged.
 pub fn build_remember_batch(w: &RememberInput) -> Result<Vec<SqlStatement>, BatchRefusal> {
     if w.content.trim().is_empty() {
         return Err(BatchRefusal::BlankContent);
@@ -424,6 +432,18 @@ pub fn build_remember_batch(w: &RememberInput) -> Result<Vec<SqlStatement>, Batc
                 w.idempotency_key.clone().into(),
                 w.payload_hash.clone().into(),
                 w.result_json.clone().into(),
+                w.accepted_at.clone().into(),
+            ],
+        ),
+        SqlStatement::new(
+            "INSERT INTO mutation_receipt (receipt_id, envelope_version, principal, scope_hash, payload_hash, staged, accepted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                w.receipt_id.clone().into(),
+                WRITE_ENVELOPE_VERSION.into(),
+                w.principal.clone().into(),
+                w.scope_hash.clone().into(),
+                w.payload_hash.clone().into(),
+                1i64.into(),
                 w.accepted_at.clone().into(),
             ],
         ),
@@ -558,4 +578,268 @@ pub fn source_bytes(source_id: &str, scope_hash: &str) -> SqlStatement {
         "SELECT s.id, s.content, s.kind, s.fingerprint, s.created_at FROM source s INNER JOIN memory_item m ON m.source_id = s.id WHERE s.id = ? AND m.scope_hash = ? LIMIT 1",
         vec![source_id.into(), scope_hash.into()],
     )
+}
+
+/* ---------------------------------------------------------------------------
+ * ACCESS-001 §6: managed grant authority (additive, provider-enforced).
+ *
+ * Pure statement builders only — the worker executes them against the live
+ * D1 binding. Truth semantics live in the 0004 migration header and the
+ * worker: after the owner-authorised cutover flag is set, a database outage
+ * fails closed and a managed revoked identity can never be revived by the
+ * legacy secret registry. No raw bearer token is ever stored here; only
+ * the SHA-256 digest binding identifier.
+ * ---------------------------------------------------------------------------
+ */
+
+/// The 0004 managed-grant DDL, applied by tests and the one-time deployment
+/// migration step.
+pub const ACCESS_SCHEMA_SQL: &str = include_str!("../migrations/0004_access_grants.sql");
+
+/// schema_meta key that only the explicit owner-authorised cutover step sets.
+pub const ACCESS_CUTOVER_KEY: &str = "access_managed_cutover";
+
+/// Managed credential lookup by bearer digest: `(principal, state)` or no
+/// row. The digest is the binding identifier.
+pub fn access_credential_state(token_sha256: &str) -> SqlStatement {
+    SqlStatement::new(
+        "SELECT principal, state FROM access_credential WHERE token_sha256 = ? LIMIT 1",
+        vec![token_sha256.into()],
+    )
+}
+
+/// Principal state read: steward flag, active/revoked, current revision.
+pub fn access_principal_state(principal: &str) -> SqlStatement {
+    SqlStatement::new(
+        "SELECT workshop_steward, state, revision, cas_nonce FROM access_principal WHERE principal = ? LIMIT 1",
+        vec![principal.into()],
+    )
+}
+
+/// Current per-scope grants for a principal, canonical scope JSON first so
+/// the worker can rebuild the validated ScopeGrant form byte-identically.
+pub fn access_grants_for(principal: &str) -> SqlStatement {
+    SqlStatement::new(
+        "SELECT scope_json, can_read, can_write FROM access_grant WHERE principal = ? ORDER BY scope_json ASC",
+        vec![principal.into()],
+    )
+}
+
+/// Bounded principal list for the admin readback surface.
+pub fn access_principals_list(limit: usize) -> SqlStatement {
+    let effective = limit.min(MAX_CANDIDATES);
+    SqlStatement::new(
+        "SELECT principal, workshop_steward, state, revision, updated_at FROM access_principal ORDER BY principal ASC LIMIT ?",
+        vec![SqlValue::Integer(effective as i64)],
+    )
+}
+
+/// Credential metadata for conversational access readback.
+pub fn access_credentials_for(principal: &str) -> SqlStatement {
+    SqlStatement::new(
+        "SELECT state, created_at FROM access_credential WHERE principal = ? ORDER BY created_at ASC, token_sha256 ASC",
+        vec![principal.into()],
+    )
+}
+
+/// Access receipts bind (principal, request_kind, caller idempotency key);
+/// the composite string is the primary key, like remember/correction.
+pub fn access_idempotency_composite_key(
+    principal: &str,
+    request_kind: &str,
+    caller_key: &str,
+) -> String {
+    format!("{principal}|{request_kind}|{caller_key}")
+}
+
+pub fn access_receipt_lookup(composite_key: &str) -> SqlStatement {
+    SqlStatement::new(
+        "SELECT payload_hash, result_json FROM access_idempotency WHERE key = ?",
+        vec![composite_key.into()],
+    )
+}
+
+/// The owner-authorised cutover flag. Present (any value) means the managed
+/// grant store is authoritative and the legacy secret registry must not
+/// authenticate ordinary credentials. Absent means pre-cutover: identities
+/// absent from managed state may still authenticate through deployment
+/// secrets. The flag is set only by the explicit one-time migration step,
+/// never by ordinary grant operations.
+pub fn access_cutover_flag() -> SqlStatement {
+    SqlStatement::new(
+        "SELECT value FROM schema_meta WHERE key = ?",
+        vec![ACCESS_CUTOVER_KEY.into()],
+    )
+}
+
+/// Everything one accepted access mutation needs, pre-resolved by the worker.
+#[derive(Debug, Clone)]
+pub struct AccessMutationInput {
+    /// Idempotency composite key (principal|request_kind|caller key).
+    pub receipt_key: String,
+    /// Receipt kind labelling: "access_set" (grants/state) or
+    /// "access_bind" (dedicated credential binding). Must match the kind
+    /// embedded in `receipt_key`.
+    pub request_kind: String,
+    /// Envelope digest of the mutation arguments; replay detection.
+    pub payload_hash: String,
+    /// Unique for each execution attempt, including same-key contenders.
+    pub cas_nonce: String,
+    /// Canonical RFC3339 UTC timestamp.
+    pub accepted_at: String,
+    pub principal: String,
+    /// CAS guard: applies only when the stored revision equals this.
+    /// Fresh principals are created at revision 0.
+    pub expected_revision: i64,
+    /// Create the principal row when it does not exist yet (revision 0).
+    pub create_principal: bool,
+    /// None leaves state unchanged; Some("active"|"revoked") sets it.
+    /// Regrant of a revoked principal is allowed via explicit
+    /// state="active" (revoke removes access, not the identity).
+    pub set_state: Option<String>,
+    /// Full replacement grant set: (canonical scope JSON, can_read,
+    /// can_write). Empty clears all grants.
+    pub grants: Vec<(String, bool, bool)>,
+    /// Credential digests to bind as active for this principal.
+    pub bind_credentials: Vec<String>,
+    /// Credential digests to revoke permanently (a revoked digest can
+    /// never be reactivated; re-binding means a fresh token).
+    pub revoke_credentials: Vec<String>,
+    /// Replay result stored in the receipt; must never contain a raw token.
+    pub result_json: String,
+}
+
+/// Build one atomic D1 batch. Each execution uses a fresh CAS nonce.
+/// Dependent statements require the exact CAS and its receipt.
+pub fn build_access_mutation_batch(
+    input: &AccessMutationInput,
+) -> Result<Vec<SqlStatement>, BatchRefusal> {
+    if input.principal.trim().is_empty() {
+        return Err(BatchRefusal::InvalidInput(
+            "access mutation needs a principal".into(),
+        ));
+    }
+    if input.expected_revision < 0 {
+        return Err(BatchRefusal::InvalidInput(
+            "expected revision must be >= 0".into(),
+        ));
+    }
+    if let Some(state) = &input.set_state
+        && state != "active"
+        && state != "revoked"
+    {
+        return Err(BatchRefusal::InvalidInput(format!(
+            "invalid access state: {state}"
+        )));
+    }
+    for (scope_json, _, _) in &input.grants {
+        if scope_json.trim().is_empty() {
+            return Err(BatchRefusal::InvalidInput(
+                "access grant needs a canonical scope JSON".into(),
+            ));
+        }
+    }
+    let post_revision = input.expected_revision.checked_add(1).ok_or_else(|| {
+        BatchRefusal::InvalidInput("access revision exceeds the supported range".into())
+    })?;
+    let mut batch: Vec<SqlStatement> = Vec::new();
+    if input.create_principal {
+        if input.expected_revision != 0 || !input.revoke_credentials.is_empty() {
+            return Err(BatchRefusal::InvalidInput(
+                "new principals require revision zero and no credential revocation".into(),
+            ));
+        }
+        batch.push(SqlStatement::new(
+            "INSERT INTO access_principal (principal, workshop_steward, state, revision, updated_at) VALUES (?, 0, 'active', 0, ?)",
+            vec![
+                input.principal.clone().into(),
+                input.accepted_at.clone().into(),
+            ],
+        ));
+    }
+    // CAS update: advances only when the stored revision still matches the
+    // caller's expectation, and stamps this request's unique receipt id as
+    // the nonce that authorises its follow-up statements. Grant-only
+    // changes on a revoked principal are refused here; explicit
+    // set_state="active" regrants (revoke removes access, not identity).
+    let set_state_param = input.set_state.clone().unwrap_or_default();
+    let mut cas_sql = String::from(
+        "UPDATE access_principal SET state = COALESCE(NULLIF(?, ''), state), revision = revision + 1, updated_at = ?, cas_nonce = ? WHERE principal = ? AND revision = ? AND workshop_steward = 0 AND (state = 'active' OR ? = 'active')",
+    );
+    let mut cas_params = vec![
+        set_state_param.clone().into(),
+        input.accepted_at.clone().into(),
+        input.cas_nonce.clone().into(),
+        input.principal.clone().into(),
+        SqlValue::Integer(input.expected_revision),
+        set_state_param.into(),
+    ];
+    for digest in &input.revoke_credentials {
+        cas_sql.push_str(
+            " AND EXISTS (SELECT 1 FROM access_credential WHERE token_sha256 = ? AND principal = access_principal.principal AND state = 'active')",
+        );
+        cas_params.push(digest.clone().into());
+    }
+    batch.push(SqlStatement::new(cas_sql, cas_params));
+    // Receipt guarded on the exact CAS above: revision AND nonce must both
+    // match this request, so a missed CAS writes no receipt.
+    batch.push(SqlStatement::new(
+        "INSERT INTO access_idempotency (key, principal, request_kind, payload_hash, result_json, created_at) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT revision FROM access_principal WHERE principal = ?) = ? AND (SELECT cas_nonce FROM access_principal WHERE principal = ?) = ?",
+        vec![
+            input.receipt_key.clone().into(),
+            input.principal.clone().into(),
+            input.request_kind.clone().into(),
+            input.payload_hash.clone().into(),
+            input.result_json.clone().into(),
+            input.accepted_at.clone().into(),
+            input.principal.clone().into(),
+            SqlValue::Integer(post_revision),
+            input.principal.clone().into(),
+            input.cas_nonce.clone().into(),
+        ],
+    ));
+    let current_receipt = "EXISTS (SELECT 1 FROM access_principal WHERE principal = ? AND revision = ? AND cas_nonce = ?) AND EXISTS (SELECT 1 FROM access_idempotency WHERE key = ? AND request_kind = ? AND payload_hash = ? AND result_json = ?)";
+    let guarded = |sql: &str, mut params: Vec<SqlValue>| {
+        params.extend([
+            input.principal.clone().into(),
+            SqlValue::Integer(post_revision),
+            input.cas_nonce.clone().into(),
+            input.receipt_key.clone().into(),
+            input.request_kind.clone().into(),
+            input.payload_hash.clone().into(),
+            input.result_json.clone().into(),
+        ]);
+        SqlStatement::new(format!("{sql} {current_receipt}"), params)
+    };
+
+    if input.request_kind != "access_bind" {
+        batch.push(guarded(
+            "DELETE FROM access_grant WHERE principal = ? AND",
+            vec![input.principal.clone().into()],
+        ));
+        for (scope_json, can_read, can_write) in &input.grants {
+            batch.push(guarded(
+                "INSERT INTO access_grant (principal, scope_json, can_read, can_write) SELECT ?, ?, ?, ? WHERE",
+                vec![
+                    input.principal.clone().into(),
+                    scope_json.clone().into(),
+                    SqlValue::Integer(i64::from(*can_read)),
+                    SqlValue::Integer(i64::from(*can_write)),
+                ],
+            ));
+        }
+    }
+    for digest in &input.bind_credentials {
+        batch.push(guarded(
+            "INSERT INTO access_credential (token_sha256, principal, state, created_at) SELECT ?, ?, 'active', ? WHERE",
+            vec![digest.clone().into(), input.principal.clone().into(), input.accepted_at.clone().into()],
+        ));
+    }
+    for digest in &input.revoke_credentials {
+        batch.push(guarded(
+            "UPDATE access_credential SET state = 'revoked', revoked_at = ? WHERE token_sha256 = ? AND principal = ? AND state = 'active' AND",
+            vec![input.accepted_at.clone().into(), digest.clone().into(), input.principal.clone().into()],
+        ));
+    }
+    Ok(batch)
 }
