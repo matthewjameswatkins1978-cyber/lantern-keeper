@@ -21,3 +21,7 @@ Desktop.ini
 
 # Cloudflare deployment cache (per-machine, never commit).
 .wrangler/
+# Local preview only: synthetic bearer material and wrangler var file.
+# Never commit — synthetic values, no real credentials ever live here.
+.dev.vars
+.preview-secrets/
