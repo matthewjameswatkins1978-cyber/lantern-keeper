@@ -65,7 +65,7 @@ Map: A1–A7 = contract §10 matrix A; B1–B6 = matrix B; C1–C6 = matrix C.
 | A5 | steward downgrades back to read at rev 2 | 200 rev 3; next `lantern_remember` typed `forbidden`; search still 200 |
 | A6 | `lantern_access_set` state=revoked | 200 rev 4; `agent` next request **401 `unauthenticated`** even with the same bearer (and, if OAuth applies to this identity, with a previously issued access token — gateway half is a separate check) |
 | A6b | `lantern_access_bind_credential` revoke `agent`'s digest (principal left active) | 200 rev 5; next bearer request **401 `unauthenticated`** while `lantern_access_get` still shows the principal active — credential death is independent of identity |
-| A7 | regrant state=active at rev 5 with the same binding, no new token | 200 rev 6; same bearer works again; unrelated principal unchanged |
+| A7 | regrant state=active at rev 5 with the same binding, no new token | 200 rev 6; same bearer works again; unrelated principal unchanged. If the CREDENTIAL was itself explicitly revoked first: the identity regrants but the credential stays dead — revoked digests are never rebindable, so bind a FRESH digest (SH provider mode mints a fresh credential on regrant; SH local mode keeps same-digest regrant) |
 | A8 | two recipients `agent-a`/`agent-b`, different scopes | each sees only its own scope; grants cannot leak between them (search cross-scope = typed `forbidden`) |
 | A9 | non-steward principal calls any `lantern_access_*` | 200 + `isError` typed `forbidden`; tools absent from its `tools/list` |
 | A10 | spoofed/delegated identity claims steward | typed `forbidden`; caller-supplied actor strings never grant |
