@@ -129,3 +129,32 @@ exactly.
 Base revision `a87e6d5` already pins SurrealDB `=4.0.1` with SurrealKV `1.4.0`
 (owner-approved native standard); this candidate adds no native database code
 and changes no dependency, lockfile entry or migration.
+
+## Hosted named-document candidate (LK-RECALL-DOCTRINE-001)
+
+The general note lane above is intentionally newest-first and bounded. A
+named imported document can therefore be missing from the set to be ranked,
+regardless of the user's result limit. For cues of 2+ substantive tokens
+and at most 120 characters, search and context now probe stored source titles
+inside the same authorised scope and recorded-time window. Archived notes
+stay excluded. The probe returns at most eight notes and does not enlarge
+the 128-row broad lanes. Its rows are identified by `literal-source-title`
+in `reasons`; ordinary body results retain their order.
+
+Exact titles precede names followed by a conventional subtitle separator.
+A colon, spaced dash or vertical bar is normalised at subtitle boundaries.
+Within that distinction, source time is a deterministic tie-break, not
+canonical version metadata. SQLite uses ASCII case-insensitive comparison.
+This is not a general alias registry, full Unicode normalisation, or a claim
+that ordinary unlabelled notes have title metadata. Named context results
+charge their returned preview against the existing budget and preserve the
+exact `source_id` so callers can fetch the full bytes when necessary.
+
+The regression test (`cargo test -p lighting-store-d1 --test named_recall`)
+seeds more than 128 newer mentions, imports an older long guide, and checks
+title recovery, packed previews, scope, archive, date, title ordering,
+literal punctuation and the small candidate cap. Local SQLite's query plan
+uses the scope+archive index before source lookups. The extra query is still
+a scan **within** that scope, not an indexed title point lookup: measure live
+D1 rows read and latency before any rollout. No schema, credentials,
+permissions or migration are needed for this candidate.

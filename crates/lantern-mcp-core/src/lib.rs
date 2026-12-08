@@ -1652,6 +1652,8 @@ pub struct ScoredRecall {
     /// True when this item was selected by the bounded typo pass rather than
     /// by exact token overlap. Additive disclosure for the caller.
     pub fuzzy: bool,
+    /// The hosted store matched the name in source metadata, not in the body.
+    pub title_match: bool,
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -1669,10 +1671,52 @@ pub fn rank_recall(
             score: context_score(&candidate.content, query),
             candidate,
             fuzzy: false,
+            title_match: false,
         })
         .filter(|scored| scored.score > 0)
         .collect();
     rank_scored(scored, query)
+}
+
+/// Put the store's ordered exact name candidates before ordinary body recall.
+/// Reuse a source handle only once; a same-ID belief is a different kind.
+pub fn rank_recall_with_titles(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    titles: Vec<RecallCandidate>,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let mut sources = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut ranked = Vec::with_capacity(titles.len());
+    for title in titles {
+        if title.kind != RecallKind::Note
+            || !ids.insert(title.id.clone())
+            || title
+                .source_id
+                .as_ref()
+                .is_some_and(|source| !sources.insert(source.clone()))
+        {
+            continue;
+        }
+        ranked.push(ScoredRecall {
+            score: context_score(&title.content, query),
+            candidate: title,
+            fuzzy: false,
+            title_match: true,
+        });
+    }
+    ranked.extend(rank_recall(
+        candidates.into_iter().filter(|candidate| {
+            candidate.kind != RecallKind::Note
+                || (!ids.contains(&candidate.id)
+                    && candidate
+                        .source_id
+                        .as_ref()
+                        .is_none_or(|source| !sources.contains(source)))
+        }),
+        query,
+    ));
+    ranked
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,6 +1855,7 @@ pub fn rank_recall_fuzzy(
                 score,
                 candidate,
                 fuzzy: fuzzy_hit,
+                title_match: false,
             })
         })
         .collect();
@@ -1856,6 +1901,21 @@ pub fn assemble_context(
     pack_ranked(rank_recall(candidates, query), item_budget, token_budget)
 }
 
+/// Apply the same item/token budget to the optional hosted title lane.
+pub fn assemble_context_with_titles(
+    candidates: Vec<RecallCandidate>,
+    titles: Vec<RecallCandidate>,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> RecallPack {
+    pack_ranked(
+        rank_recall_with_titles(candidates, titles, query),
+        item_budget,
+        token_budget,
+    )
+}
+
 /// Assemble a context pack, falling back to bounded typo tolerance only when
 /// the exact pass produced no items.
 ///
@@ -1893,7 +1953,15 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
             truncated = true;
             break;
         }
-        let item_tokens = scored.candidate.content.len() / 4 + 24;
+        // Named documents are offered as their published discovery preview and
+        // exact source handle. Never charge a whole, unreturned long document
+        // against the pack: this is why named recall could find no usable item.
+        let bytes = if scored.title_match {
+            recall_preview(&scored.candidate.content).text.len()
+        } else {
+            scored.candidate.content.len()
+        };
+        let item_tokens = bytes / 4 + 24;
         if estimated_tokens + item_tokens > token_budget {
             // Skip, never stop. Stopping here is what let one oversized top hit
             // hide every smaller hit behind it: an item_budget of 1 with a 512

@@ -18,13 +18,13 @@
 use lantern_mcp_core::authenticate_deploy_proof;
 use lantern_mcp_core::{
     ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
-    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context, assemble_context_fallback,
-    authenticate, canonical_from_millis, classify_d1_error, deterministic_id,
-    domain_refusal_result, escape_like, from_batch_refusal, fuzzy_probe_patterns, load_credentials,
-    merge_belief_payload, parse_client_msg, parse_context, parse_correct, parse_get_source,
-    parse_list_notes, parse_remember, parse_search, parse_why, payload_hash, rank_recall,
-    rank_recall_fuzzy, recall_preview, remember_payload_hash, rpc_error, rpc_result, sha256_hex,
-    source_span, tool_catalog,
+    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context_fallback,
+    assemble_context_with_titles, authenticate, canonical_from_millis, classify_d1_error,
+    deterministic_id, domain_refusal_result, escape_like, from_batch_refusal, fuzzy_probe_patterns,
+    load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
+    parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
+    rank_recall_fuzzy, rank_recall_with_titles, recall_preview, remember_payload_hash, rpc_error,
+    rpc_result, sha256_hex, source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -378,8 +378,14 @@ async fn call_tool(
                 &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
             )
             .await?;
-            let mut ranked = rank_recall(recall_candidates(&belief_rows, &note_rows), &args.query);
-            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            let title_rows = read_title_notes(env, &scope_hash, &args.query, None).await?;
+            let mut capped = lanes_capped(&belief_rows, &note_rows)
+                || title_rows.len() >= store::MAX_TITLE_CANDIDATES;
+            let mut ranked = rank_recall_with_titles(
+                recall_candidates(&belief_rows, &note_rows),
+                recall_candidates(&[], &title_rows),
+                &args.query,
+            );
             let mut fuzzy_fallback = false;
             // Typo tolerance only after the exact pass found nothing, through
             // the same scoped statement and row clamp.
@@ -402,7 +408,7 @@ async fn call_tool(
                     );
                     if !probe_ranked.is_empty() {
                         ranked = probe_ranked;
-                        capped = lanes_capped(&probe_beliefs, &probe_notes);
+                        capped |= lanes_capped(&probe_beliefs, &probe_notes);
                         fuzzy_fallback = true;
                     }
                 }
@@ -420,8 +426,8 @@ async fn call_tool(
                 "truncated": candidate_count > results.len(),
                 "lanes_capped": capped,
                 "fuzzy_fallback": fuzzy_fallback,
-                "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
-                "lanes": ["typed-belief", "ordinary-note"],
+                "ranking": "bounded scoped title matches and token overlap (not native compile_select parity)",
+                "lanes": ["typed-belief", "ordinary-note", "source-title"],
                 "scope_hash": scope_hash
             }))
         }
@@ -461,15 +467,19 @@ async fn call_tool(
                 ),
             )
             .await?;
-            let mut candidates = recall_candidates(&belief_rows, &note_rows);
-            let mut pack = assemble_context(
-                candidates.clone(),
+            let candidates = recall_candidates(&belief_rows, &note_rows);
+            let title_rows =
+                read_title_notes(env, &scope_hash, &args.query, window.as_ref()).await?;
+            let mut pack = assemble_context_with_titles(
+                candidates,
+                recall_candidates(&[], &title_rows),
                 &args.query,
                 args.item_budget,
                 args.token_budget,
             );
             let mut fuzzy_fallback = false;
-            let mut capped = lanes_capped(&belief_rows, &note_rows);
+            let mut capped = lanes_capped(&belief_rows, &note_rows)
+                || title_rows.len() >= store::MAX_TITLE_CANDIDATES;
             // Exact pass first. Typo tolerance is attempted ONLY when that pass
             // produced no items, and it re-reads the same scope, the same
             // archived/stale filters and the same row clamp through a wider
@@ -497,8 +507,8 @@ async fn call_tool(
                         ),
                     )
                     .await?;
-                    candidates = recall_candidates(&probe_beliefs, &probe_notes);
-                    capped = lanes_capped(&probe_beliefs, &probe_notes);
+                    let candidates = recall_candidates(&probe_beliefs, &probe_notes);
+                    capped |= lanes_capped(&probe_beliefs, &probe_notes);
                     let (fallback_pack, used) = assemble_context_fallback(
                         candidates.clone(),
                         &args.query,
@@ -523,8 +533,8 @@ async fn call_tool(
                 "fuzzy_fallback": fuzzy_fallback,
                 "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
                 "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
-                "ranking": "bounded token-overlap subset over beliefs and ordinary notes (not native compile_select parity)",
-                "lanes": ["typed-belief", "ordinary-note"],
+                "ranking": "bounded scoped title matches and token overlap (not native compile_select parity)",
+                "lanes": ["typed-belief", "ordinary-note", "source-title"],
                 "scope_hash": scope_hash
             }))
         }
@@ -679,6 +689,32 @@ fn query_patterns(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// Do not spend a second read on single-word, empty or sentence-length cues.
+fn title_query(query: &str) -> Option<String> {
+    let cue = query
+        .trim()
+        .trim_matches('"')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cue.chars().count() > 120 || lighting_core::lexical::context_tokens(&cue).len() < 2 {
+        return None;
+    }
+    Some(cue)
+}
+
+async fn read_title_notes(
+    env: &Env,
+    scope_hash: &str,
+    query: &str,
+    window: Option<&store::RecordedWindow>,
+) -> std::result::Result<Vec<Value>, CoreError> {
+    let Some(cue) = title_query(query) else {
+        return Ok(Vec::new());
+    };
+    d1_rows(env, &store::search_note_titles(scope_hash, &cue, window)).await
+}
+
 fn text_field(row: &Value, key: &str) -> String {
     row.get(key)
         .and_then(Value::as_str)
@@ -720,7 +756,10 @@ fn recall_candidates(belief_rows: &[Value], note_rows: &[Value]) -> Vec<RecallCa
 /// nothing here promotes a note to a claim or a belief.
 fn recall_item_json(scored: &ScoredRecall) -> Value {
     let candidate = &scored.candidate;
-    let reasons = json!([format!("lexical-match:{}", scored.score)]);
+    let mut reasons = vec![format!("lexical-match:{}", scored.score)];
+    if scored.title_match {
+        reasons.insert(0, "literal-source-title".to_owned());
+    }
     // Discovery, not hydration: a bounded preview travels here, and the full
     // bytes stay reachable through the item's own handle (a note's
     // `source_id` resolves through lantern_get_source). `payload_truncated`
