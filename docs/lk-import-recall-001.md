@@ -158,3 +158,9 @@ uses the scope+archive index before source lookups. The extra query is still
 a scan **within** that scope, not an indexed title point lookup: measure live
 D1 rows read and latency before any rollout. No schema, credentials,
 permissions or migration are needed for this candidate.
+
+A query consisting of a complete hosted 32-hex source handle or UUID
+(optionally prefixed by `source:`) selects the exact active note in the same
+scope and time window. It records `exact-source-id` in `reasons` and skips
+keyword and fuzzy fallback, including on a miss. This does not change the
+separate exact-evidence retrieval tool or allow archived notes into recall.

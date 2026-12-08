@@ -615,6 +615,22 @@ pub fn search_note_titles(
     SqlStatement::new(sql, params)
 }
 
+/// Resolve a source handle inside the active scoped note projection.
+pub fn note_by_source_id(
+    scope_hash: &str,
+    source_id: &str,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
+    let mut sql = String::from(
+        "SELECT id, content, created_at, source_id FROM memory_item
+         WHERE scope_hash = ? AND source_id = ? AND archived = 0 AND kind = 'note'",
+    );
+    let mut params = vec![scope_hash.into(), source_id.into()];
+    push_window(&mut sql, &mut params, "created_at", window);
+    sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT 1");
+    SqlStatement::new(sql, params)
+}
+
 /// Exact source-bytes point read, scope-confined through the owning note.
 /// A source with no note in the caller's scope is invisible (no cross-scope
 /// oracle), and a missing row is a typed not-found upstream.

@@ -1644,6 +1644,47 @@ impl RecallCandidate {
     }
 }
 
+/// Explicit source evidence used by hosted recall, separate from body scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedRecallMatch {
+    Title,
+    SourceId,
+}
+
+/// Recognise a complete hosted source handle, optionally prefixed by
+/// `source:`. An incidental ID within a longer query remains body search.
+pub fn recall_source_id(query: &str) -> Option<String> {
+    let query = query.trim();
+    let id = query.strip_prefix("source:").unwrap_or(query).trim();
+    let valid = match id.len() {
+        32 => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        36 => id
+            .bytes()
+            .enumerate()
+            .all(|(position, byte)| match position {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            }),
+        _ => false,
+    };
+    valid.then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+#[test]
+fn source_lookup_accepts_complete_handles_not_fragments_or_body_text() {
+    let short = "1234567890abcdef1234567890abcdef";
+    let uuid = "12345678-90ab-cdef-1234-567890abcdef";
+    assert_eq!(recall_source_id(short).as_deref(), Some(short));
+    assert_eq!(
+        recall_source_id(&format!("source: {}", uuid.to_ascii_uppercase())).as_deref(),
+        Some(uuid)
+    );
+    assert!(recall_source_id("1234").is_none());
+    assert!(recall_source_id("12345678-90ab-cdef-1234-567890abcdxx").is_none());
+    assert!(recall_source_id(&format!("How was {short} recorded?")).is_none());
+}
+
 /// A candidate plus the score that justified its selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoredRecall {
@@ -1652,8 +1693,8 @@ pub struct ScoredRecall {
     /// True when this item was selected by the bounded typo pass rather than
     /// by exact token overlap. Additive disclosure for the caller.
     pub fuzzy: bool,
-    /// The hosted store matched the name in source metadata, not in the body.
-    pub title_match: bool,
+    /// Stored title or source-handle evidence, not body overlap.
+    pub named_match: Option<NamedRecallMatch>,
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -1671,7 +1712,7 @@ pub fn rank_recall(
             score: context_score(&candidate.content, query),
             candidate,
             fuzzy: false,
-            title_match: false,
+            named_match: None,
         })
         .filter(|scored| scored.score > 0)
         .collect();
@@ -1680,18 +1721,19 @@ pub fn rank_recall(
 
 /// Put the store's ordered exact name candidates before ordinary body recall.
 /// Reuse a source handle only once; a same-ID belief is a different kind.
-pub fn rank_recall_with_titles(
+pub fn rank_recall_with_named(
     candidates: impl IntoIterator<Item = RecallCandidate>,
-    titles: Vec<RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
     query: &str,
 ) -> Vec<ScoredRecall> {
     let mut sources = std::collections::HashSet::new();
     let mut ids = std::collections::HashSet::new();
-    let mut ranked = Vec::with_capacity(titles.len());
-    for title in titles {
-        if title.kind != RecallKind::Note
-            || !ids.insert(title.id.clone())
-            || title
+    let mut ranked = Vec::with_capacity(named.len());
+    for source in named {
+        if source.kind != RecallKind::Note
+            || !ids.insert(source.id.clone())
+            || source
                 .source_id
                 .as_ref()
                 .is_some_and(|source| !sources.insert(source.clone()))
@@ -1699,10 +1741,10 @@ pub fn rank_recall_with_titles(
             continue;
         }
         ranked.push(ScoredRecall {
-            score: context_score(&title.content, query),
-            candidate: title,
+            score: context_score(&source.content, query),
+            candidate: source,
             fuzzy: false,
-            title_match: true,
+            named_match: Some(matched_by),
         });
     }
     ranked.extend(rank_recall(
@@ -1855,7 +1897,7 @@ pub fn rank_recall_fuzzy(
                 score,
                 candidate,
                 fuzzy: fuzzy_hit,
-                title_match: false,
+                named_match: None,
             })
         })
         .collect();
@@ -1902,15 +1944,16 @@ pub fn assemble_context(
 }
 
 /// Apply the same item/token budget to the optional hosted title lane.
-pub fn assemble_context_with_titles(
+pub fn assemble_context_with_named(
     candidates: Vec<RecallCandidate>,
-    titles: Vec<RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
     query: &str,
     item_budget: usize,
     token_budget: usize,
 ) -> RecallPack {
     pack_ranked(
-        rank_recall_with_titles(candidates, titles, query),
+        rank_recall_with_named(candidates, named, matched_by, query),
         item_budget,
         token_budget,
     )
@@ -1956,7 +1999,7 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
         // Named documents are offered as their published discovery preview and
         // exact source handle. Never charge a whole, unreturned long document
         // against the pack: this is why named recall could find no usable item.
-        let bytes = if scored.title_match {
+        let bytes = if scored.named_match.is_some() {
             recall_preview(&scored.candidate.content).text.len()
         } else {
             scored.candidate.content.len()

@@ -17,14 +17,14 @@
 
 use lantern_mcp_core::authenticate_deploy_proof;
 use lantern_mcp_core::{
-    ClientMsg, CoreError, PROTOCOL_VERSION, Principal, RecallCandidate, RecallKind, SERVER_NAME,
-    SERVER_VERSION, ScoredRecall, Tool, advance_token, assemble_context_fallback,
-    assemble_context_with_titles, authenticate, canonical_from_millis, classify_d1_error,
-    deterministic_id, domain_refusal_result, escape_like, from_batch_refusal, fuzzy_probe_patterns,
-    load_credentials, merge_belief_payload, parse_client_msg, parse_context, parse_correct,
-    parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why, payload_hash,
-    rank_recall_fuzzy, rank_recall_with_titles, recall_preview, remember_payload_hash, rpc_error,
-    rpc_result, sha256_hex, source_span, tool_catalog,
+    ClientMsg, CoreError, NamedRecallMatch, PROTOCOL_VERSION, Principal, RecallCandidate,
+    RecallKind, SERVER_NAME, SERVER_VERSION, ScoredRecall, Tool, advance_token,
+    assemble_context_fallback, assemble_context_with_named, authenticate, canonical_from_millis,
+    classify_d1_error, deterministic_id, domain_refusal_result, escape_like, from_batch_refusal,
+    fuzzy_probe_patterns, load_credentials, merge_belief_payload, parse_client_msg, parse_context,
+    parse_correct, parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why,
+    payload_hash, rank_recall_fuzzy, rank_recall_with_named, recall_preview, recall_source_id,
+    remember_payload_hash, rpc_error, rpc_result, sha256_hex, source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
 use serde_json::{Value, json};
@@ -363,33 +363,18 @@ async fn call_tool(
             let args = parse_search(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
-            let patterns = query_patterns(&args.query);
-            // Same exact scope, same bounded pattern set, two lanes: typed
-            // beliefs and ordinary notes. Ordinary notes live in memory_item,
-            // so a belief-only read silently hid every imported note from
-            // search even though lantern_list_notes could see it.
-            let belief_rows = d1_rows(
-                env,
-                &store::search_beliefs(&scope_hash, &patterns, store::MAX_CANDIDATES),
-            )
-            .await?;
-            let note_rows = d1_rows(
-                env,
-                &store::search_memory_notes(&scope_hash, &patterns, store::MAX_CANDIDATES),
-            )
-            .await?;
-            let title_rows = read_title_notes(env, &scope_hash, &args.query, None).await?;
-            let mut capped = lanes_capped(&belief_rows, &note_rows)
-                || title_rows.len() >= store::MAX_TITLE_CANDIDATES;
-            let mut ranked = rank_recall_with_titles(
-                recall_candidates(&belief_rows, &note_rows),
-                recall_candidates(&[], &title_rows),
+            let rows = read_primary_recall(env, &scope_hash, &args.query, None).await?;
+            let mut capped = rows.capped();
+            let mut ranked = rank_recall_with_named(
+                recall_candidates(&rows.beliefs, &rows.notes),
+                recall_candidates(&[], &rows.named),
+                rows.matched_by,
                 &args.query,
             );
             let mut fuzzy_fallback = false;
             // Typo tolerance only after the exact pass found nothing, through
             // the same scoped statement and row clamp.
-            if ranked.is_empty() {
+            if ranked.is_empty() && rows.matched_by != NamedRecallMatch::SourceId {
                 let probe = fuzzy_probe_patterns(&args.query);
                 if !probe.is_empty() {
                     let probe_beliefs = d1_rows(
@@ -426,8 +411,8 @@ async fn call_tool(
                 "truncated": candidate_count > results.len(),
                 "lanes_capped": capped,
                 "fuzzy_fallback": fuzzy_fallback,
-                "ranking": "bounded scoped title matches and token overlap (not native compile_select parity)",
-                "lanes": ["typed-belief", "ordinary-note", "source-title"],
+                "ranking": rows.ranking(),
+                "lanes": rows.lanes(),
                 "scope_hash": scope_hash
             }))
         }
@@ -435,56 +420,23 @@ async fn call_tool(
             let args = parse_context(arguments)?;
             lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
             let scope_hash = lighting_core::scope_hash(&args.scope);
-            let patterns = query_patterns(&args.query);
             let window = recorded_window(&args.window);
-            // Both lanes are already filtered by the same LIKE patterns and
-            // scoped by the exact scope hash. Imported Markdown notes are
-            // ordinary notes, not claims: the belief lane alone returned zero
-            // context for a known note that lantern_list_notes could list.
-            //
-            // The optional recorded-time window narrows candidates by the
-            // timestamp each row records (`updated_at` for a belief,
-            // `created_at` for a note). It is not a validity filter: a
-            // superseded belief stays suppressed, and archived notes stay
-            // invisible, because those predicates apply first.
-            let belief_rows = d1_rows(
-                env,
-                &store::search_beliefs_between(
-                    &scope_hash,
-                    &patterns,
-                    store::MAX_CANDIDATES,
-                    window.as_ref(),
-                ),
-            )
-            .await?;
-            let note_rows = d1_rows(
-                env,
-                &store::search_memory_notes_between(
-                    &scope_hash,
-                    &patterns,
-                    store::MAX_CANDIDATES,
-                    window.as_ref(),
-                ),
-            )
-            .await?;
-            let candidates = recall_candidates(&belief_rows, &note_rows);
-            let title_rows =
-                read_title_notes(env, &scope_hash, &args.query, window.as_ref()).await?;
-            let mut pack = assemble_context_with_titles(
-                candidates,
-                recall_candidates(&[], &title_rows),
+            let rows = read_primary_recall(env, &scope_hash, &args.query, window.as_ref()).await?;
+            let mut pack = assemble_context_with_named(
+                recall_candidates(&rows.beliefs, &rows.notes),
+                recall_candidates(&[], &rows.named),
+                rows.matched_by,
                 &args.query,
                 args.item_budget,
                 args.token_budget,
             );
             let mut fuzzy_fallback = false;
-            let mut capped = lanes_capped(&belief_rows, &note_rows)
-                || title_rows.len() >= store::MAX_TITLE_CANDIDATES;
+            let mut capped = rows.capped();
             // Exact pass first. Typo tolerance is attempted ONLY when that pass
             // produced no items, and it re-reads the same scope, the same
             // archived/stale filters and the same row clamp through a wider
             // prefix probe — it never widens authorisation.
-            if pack.no_match() {
+            if pack.no_match() && rows.matched_by != NamedRecallMatch::SourceId {
                 let probe = fuzzy_probe_patterns(&args.query);
                 if !probe.is_empty() {
                     let probe_beliefs = d1_rows(
@@ -533,8 +485,8 @@ async fn call_tool(
                 "fuzzy_fallback": fuzzy_fallback,
                 "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
                 "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
-                "ranking": "bounded scoped title matches and token overlap (not native compile_select parity)",
-                "lanes": ["typed-belief", "ordinary-note", "source-title"],
+                "ranking": rows.ranking(),
+                "lanes": rows.lanes(),
                 "scope_hash": scope_hash
             }))
         }
@@ -689,30 +641,83 @@ fn query_patterns(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Do not spend a second read on single-word, empty or sentence-length cues.
-fn title_query(query: &str) -> Option<String> {
+struct HostedRecallRows {
+    beliefs: Vec<Value>,
+    notes: Vec<Value>,
+    named: Vec<Value>,
+    matched_by: NamedRecallMatch,
+}
+
+impl HostedRecallRows {
+    fn capped(&self) -> bool {
+        lanes_capped(&self.beliefs, &self.notes)
+            || (self.matched_by == NamedRecallMatch::Title
+                && self.named.len() >= store::MAX_TITLE_CANDIDATES)
+    }
+
+    fn ranking(&self) -> &'static str {
+        match self.matched_by {
+            NamedRecallMatch::SourceId => "exact source ID in the requested scope",
+            NamedRecallMatch::Title => {
+                "bounded scoped title matches and token overlap (not native compile_select parity)"
+            }
+        }
+    }
+
+    fn lanes(&self) -> &[&str] {
+        match self.matched_by {
+            NamedRecallMatch::SourceId => &["source-id"],
+            NamedRecallMatch::Title => &["typed-belief", "ordinary-note", "source-title"],
+        }
+    }
+}
+
+/// The caller has already authorised this exact scope. A complete source ID
+/// uses one scoped read and never falls back to body matches for that handle.
+async fn read_primary_recall(
+    env: &Env,
+    scope_hash: &str,
+    query: &str,
+    window: Option<&store::RecordedWindow>,
+) -> std::result::Result<HostedRecallRows, CoreError> {
+    if let Some(id) = recall_source_id(query) {
+        return Ok(HostedRecallRows {
+            beliefs: Vec::new(),
+            notes: Vec::new(),
+            named: d1_rows(env, &store::note_by_source_id(scope_hash, &id, window)).await?,
+            matched_by: NamedRecallMatch::SourceId,
+        });
+    }
+    let patterns = query_patterns(query);
+    let beliefs = d1_rows(
+        env,
+        &store::search_beliefs_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
+    )
+    .await?;
+    let notes = d1_rows(
+        env,
+        &store::search_memory_notes_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
+    )
+    .await?;
+    // No extra title read for single-word, empty or sentence-length cues.
     let cue = query
         .trim()
         .trim_matches('"')
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if cue.chars().count() > 120 || lighting_core::lexical::context_tokens(&cue).len() < 2 {
-        return None;
-    }
-    Some(cue)
-}
-
-async fn read_title_notes(
-    env: &Env,
-    scope_hash: &str,
-    query: &str,
-    window: Option<&store::RecordedWindow>,
-) -> std::result::Result<Vec<Value>, CoreError> {
-    let Some(cue) = title_query(query) else {
-        return Ok(Vec::new());
-    };
-    d1_rows(env, &store::search_note_titles(scope_hash, &cue, window)).await
+    let named =
+        if cue.chars().count() <= 120 && lighting_core::lexical::context_tokens(&cue).len() >= 2 {
+            d1_rows(env, &store::search_note_titles(scope_hash, &cue, window)).await?
+        } else {
+            Vec::new()
+        };
+    Ok(HostedRecallRows {
+        beliefs,
+        notes,
+        named,
+        matched_by: NamedRecallMatch::Title,
+    })
 }
 
 fn text_field(row: &Value, key: &str) -> String {
@@ -757,8 +762,12 @@ fn recall_candidates(belief_rows: &[Value], note_rows: &[Value]) -> Vec<RecallCa
 fn recall_item_json(scored: &ScoredRecall) -> Value {
     let candidate = &scored.candidate;
     let mut reasons = vec![format!("lexical-match:{}", scored.score)];
-    if scored.title_match {
-        reasons.insert(0, "literal-source-title".to_owned());
+    if let Some(matched_by) = scored.named_match {
+        let reason = match matched_by {
+            NamedRecallMatch::Title => "literal-source-title",
+            NamedRecallMatch::SourceId => "exact-source-id",
+        };
+        reasons.insert(0, reason.to_owned());
     }
     // Discovery, not hydration: a bounded preview travels here, and the full
     // bytes stay reachable through the item's own handle (a note's

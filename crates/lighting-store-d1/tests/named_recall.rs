@@ -1,8 +1,11 @@
 //! Production-shaped synthetic fixtures: exact older title, many newer mentions.
-use lantern_mcp_core::{RecallCandidate, assemble_context_with_titles, rank_recall_with_titles};
+use lantern_mcp_core::{
+    NamedRecallMatch, RecallCandidate, assemble_context_with_named, rank_recall_with_named,
+};
 use lighting_store_d1::{
     MAX_CANDIDATES, MAX_TITLE_CANDIDATES, REMEMBER_ATTR_SCHEMA_SQL, REMEMBER_SCHEMA_SQL,
-    RecordedWindow, SCHEMA_SQL, SqlStatement, SqlValue, search_memory_notes, search_note_titles,
+    RecordedWindow, SCHEMA_SQL, SqlStatement, SqlValue, note_by_source_id, search_memory_notes,
+    search_note_titles,
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
 
@@ -115,11 +118,12 @@ fn older_named_note_survives_broad_cap_and_fits_a_small_context() {
 
     assert_eq!(titles[0].content, canonical);
     assert_eq!(titles[0].source_id.as_deref(), Some("source-guide"));
-    let ranked = rank_recall_with_titles(body.clone(), titles.clone(), TITLE);
+    let ranked =
+        rank_recall_with_named(body.clone(), titles.clone(), NamedRecallMatch::Title, TITLE);
     assert_eq!(ranked[0].candidate.id, "guide");
-    assert!(ranked[0].title_match);
+    assert_eq!(ranked[0].named_match, Some(NamedRecallMatch::Title));
     assert_eq!(ranked.len(), MAX_CANDIDATES + 1);
-    let pack = assemble_context_with_titles(body, titles, TITLE, 1, 256);
+    let pack = assemble_context_with_named(body, titles, NamedRecallMatch::Title, TITLE, 1, 256);
     assert_eq!(pack.items[0].candidate.id, "guide");
     assert!(pack.estimated_tokens <= 256 && pack.truncated);
 }
@@ -163,7 +167,7 @@ fn title_lane_preserves_scope_archive_date_and_literal_separators() {
 
     let titles = read(&db, search_note_titles(SCOPE, TITLE, None));
     let duplicate = titles[0].clone();
-    let ranked = rank_recall_with_titles([duplicate], titles, TITLE);
+    let ranked = rank_recall_with_named([duplicate], titles, NamedRecallMatch::Title, TITLE);
     assert_eq!(ranked.len(), 3);
     assert_eq!(ranked[0].candidate.id, "new");
 }
@@ -190,6 +194,53 @@ fn title_lane_has_its_own_small_cap_and_no_topical_reordering_without_hits() {
         &db,
         search_memory_notes(SCOPE, &["%heron%".into()], MAX_CANDIDATES),
     );
-    let ranked = rank_recall_with_titles(body.clone(), vec![], "heron");
+    let ranked = rank_recall_with_named(body.clone(), vec![], NamedRecallMatch::Title, "heron");
     assert_eq!(ranked, lantern_mcp_core::rank_recall(body, "heron"));
+}
+
+#[test]
+fn exact_source_respects_scope_archive_and_window_without_body_overlap() {
+    let db = open();
+    note(
+        &db,
+        "guide",
+        SCOPE,
+        "Copper Heron",
+        "Annual ledger entry.",
+        OLD,
+        false,
+    );
+    note(
+        &db,
+        "archive",
+        SCOPE,
+        "Archived",
+        "No longer active.",
+        NEW,
+        true,
+    );
+    note(
+        &db,
+        "distractor",
+        SCOPE,
+        "An incidental mention",
+        "source-guide",
+        NEW,
+        false,
+    );
+    let rows = |scope, id, window| read(&db, note_by_source_id(scope, id, window));
+    assert!(rows("outside", "source-guide", None).is_empty());
+    assert!(rows(SCOPE, "source-archive", None).is_empty());
+    assert!(rows(SCOPE, "source-unknown", None).is_empty());
+    let window = RecordedWindow {
+        after: Some(AFTER.into()),
+        before: None,
+    };
+    assert!(rows(SCOPE, "source-guide", Some(&window)).is_empty());
+    let found = rows(SCOPE, "source-guide", None);
+    let rank = rank_recall_with_named([], found, NamedRecallMatch::SourceId, "source-guide");
+    assert_eq!(rank.len(), 1);
+    assert_eq!(rank[0].candidate.id, "guide");
+    assert_eq!(rank[0].named_match, Some(NamedRecallMatch::SourceId));
+    assert_eq!(rank[0].score, 0);
 }
