@@ -1644,6 +1644,47 @@ impl RecallCandidate {
     }
 }
 
+/// Explicit source evidence used by hosted recall, separate from body scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedRecallMatch {
+    Title,
+    SourceId,
+}
+
+/// Recognise a complete hosted source handle, optionally prefixed by
+/// `source:`. An incidental ID within a longer query remains body search.
+pub fn recall_source_id(query: &str) -> Option<String> {
+    let query = query.trim();
+    let id = query.strip_prefix("source:").unwrap_or(query).trim();
+    let valid = match id.len() {
+        32 => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        36 => id
+            .bytes()
+            .enumerate()
+            .all(|(position, byte)| match position {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            }),
+        _ => false,
+    };
+    valid.then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+#[test]
+fn source_lookup_accepts_complete_handles_not_fragments_or_body_text() {
+    let short = "1234567890abcdef1234567890abcdef";
+    let uuid = "12345678-90ab-cdef-1234-567890abcdef";
+    assert_eq!(recall_source_id(short).as_deref(), Some(short));
+    assert_eq!(
+        recall_source_id(&format!("source: {}", uuid.to_ascii_uppercase())).as_deref(),
+        Some(uuid)
+    );
+    assert!(recall_source_id("1234").is_none());
+    assert!(recall_source_id("12345678-90ab-cdef-1234-567890abcdxx").is_none());
+    assert!(recall_source_id(&format!("How was {short} recorded?")).is_none());
+}
+
 /// A candidate plus the score that justified its selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoredRecall {
@@ -1652,6 +1693,20 @@ pub struct ScoredRecall {
     /// True when this item was selected by the bounded typo pass rather than
     /// by exact token overlap. Additive disclosure for the caller.
     pub fuzzy: bool,
+    /// Stored title or source-handle evidence, not body overlap.
+    pub named_match: Option<NamedRecallMatch>,
+    // Set by the context packer; search retains the default preview.
+    preview_byte_limit: Option<usize>,
+}
+
+impl ScoredRecall {
+    /// The exact preview used for budget accounting and the hosted response.
+    pub fn preview(&self) -> RecallPreview {
+        recall_preview_with_limit(
+            &self.candidate.content,
+            self.preview_byte_limit.unwrap_or(usize::MAX),
+        )
+    }
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -1669,10 +1724,55 @@ pub fn rank_recall(
             score: context_score(&candidate.content, query),
             candidate,
             fuzzy: false,
+            named_match: None,
+            preview_byte_limit: None,
         })
         .filter(|scored| scored.score > 0)
         .collect();
     rank_scored(scored, query)
+}
+
+/// Put the store's ordered exact name candidates before ordinary body recall.
+/// Reuse a source handle only once; a same-ID belief is a different kind.
+pub fn rank_recall_with_named(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let mut sources = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut ranked = Vec::with_capacity(named.len());
+    for source in named {
+        if source.kind != RecallKind::Note
+            || !ids.insert(source.id.clone())
+            || source
+                .source_id
+                .as_ref()
+                .is_some_and(|source| !sources.insert(source.clone()))
+        {
+            continue;
+        }
+        ranked.push(ScoredRecall {
+            score: context_score(&source.content, query),
+            candidate: source,
+            fuzzy: false,
+            named_match: Some(matched_by),
+            preview_byte_limit: None,
+        });
+    }
+    ranked.extend(rank_recall(
+        candidates.into_iter().filter(|candidate| {
+            candidate.kind != RecallKind::Note
+                || (!ids.contains(&candidate.id)
+                    && candidate
+                        .source_id
+                        .as_ref()
+                        .is_none_or(|source| !sources.contains(source)))
+        }),
+        query,
+    ));
+    ranked
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,6 +1911,8 @@ pub fn rank_recall_fuzzy(
                 score,
                 candidate,
                 fuzzy: fuzzy_hit,
+                named_match: None,
+                preview_byte_limit: None,
             })
         })
         .collect();
@@ -1856,6 +1958,22 @@ pub fn assemble_context(
     pack_ranked(rank_recall(candidates, query), item_budget, token_budget)
 }
 
+/// Apply the same item/token budget to the optional hosted title lane.
+pub fn assemble_context_with_named(
+    candidates: Vec<RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> RecallPack {
+    pack_ranked(
+        rank_recall_with_named(candidates, named, matched_by, query),
+        item_budget,
+        token_budget,
+    )
+}
+
 /// Assemble a context pack, falling back to bounded typo tolerance only when
 /// the exact pass produced no items.
 ///
@@ -1888,12 +2006,26 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
     let mut items = Vec::new();
     let mut estimated_tokens = 0usize;
     let mut truncated = false;
-    for scored in ranked {
+    const ITEM_OVERHEAD: usize = 24;
+    for mut scored in ranked {
         if items.len() >= item_budget {
             truncated = true;
             break;
         }
-        let item_tokens = scored.candidate.content.len() / 4 + 24;
+        let bytes = if scored.named_match.is_some() {
+            // Reserve the item/handle estimate first. With no bytes left,
+            // the exact handle is still useful even with an empty preview.
+            let Some(preview_tokens) = (token_budget - estimated_tokens).checked_sub(ITEM_OVERHEAD)
+            else {
+                truncated = true;
+                continue;
+            };
+            scored.preview_byte_limit = Some(preview_tokens.saturating_mul(4));
+            scored.preview().text.len()
+        } else {
+            scored.candidate.content.len()
+        };
+        let item_tokens = bytes / 4 + ITEM_OVERHEAD;
         if estimated_tokens + item_tokens > token_budget {
             // Skip, never stop. Stopping here is what let one oversized top hit
             // hide every smaller hit behind it: an item_budget of 1 with a 512
@@ -1946,8 +2078,12 @@ pub struct RecallPreview {
 /// directions, so a caller can tell "this is the whole thing" from "this is a
 /// prefix" without guessing.
 pub fn recall_preview(content: &str) -> RecallPreview {
+    recall_preview_with_limit(content, usize::MAX)
+}
+
+fn recall_preview_with_limit(content: &str, max_bytes: usize) -> RecallPreview {
     let total_chars = content.chars().count();
-    if total_chars <= RECALL_PREVIEW_CHARS {
+    if total_chars <= RECALL_PREVIEW_CHARS && content.len() <= max_bytes {
         return RecallPreview {
             text: content.to_owned(),
             truncated: false,
@@ -1959,6 +2095,7 @@ pub fn recall_preview(content: &str) -> RecallPreview {
         .nth(RECALL_PREVIEW_CHARS)
         .map(|(index, _)| index)
         .unwrap_or(content.len());
+    let cut = content.floor_char_boundary(cut.min(max_bytes));
     let mut text = content[..cut].trim_end().to_owned();
     if text.is_empty() {
         text = content[..cut].to_owned();

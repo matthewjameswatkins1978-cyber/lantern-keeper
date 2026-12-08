@@ -570,6 +570,67 @@ pub fn search_memory_notes_between(
     SqlStatement::new(sql, params)
 }
 
+/// Max independently selected named notes, not a larger broad recall cap.
+pub const MAX_TITLE_CANDIDATES: usize = 8;
+
+/// Scoped read for stored source titles (imports), independent of broad body
+/// search. Match the literal title or a name before a subtitle separator;
+/// incidental body mentions and bare word-prefixes are not title evidence.
+/// Case-insensitivity here is SQLite's ASCII NOCASE, not a Unicode fold.
+pub fn search_note_titles(
+    scope_hash: &str,
+    title: &str,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
+    // A colon and conventional subtitle separators are equivalent for name
+    // lookup: e.g. "Name: Guide" can match the stored "Name — Guide".
+    let cue = title
+        .replace(" — ", ": ")
+        .replace(" – ", ": ")
+        .replace(" - ", ": ")
+        .replace(" | ", ": ");
+    let mut sql = String::from(
+        "WITH named AS (
+           SELECT m.id, m.content, m.created_at, m.source_id, s.created_at AS source_time,
+                  replace(replace(replace(replace(trim(s.title),
+                    ' — ', ': '), ' – ', ': '), ' - ', ': '), ' | ', ': ') AS title
+           FROM memory_item m INNER JOIN source s ON s.id = m.source_id
+           WHERE m.scope_hash = ? AND m.archived = 0 AND m.kind = 'note'",
+    );
+    let mut params = vec![scope_hash.into()];
+    push_window(&mut sql, &mut params, "m.created_at", window);
+    params.push(cue.into());
+    // Exact title first, then newest stored source. Time is only a tie-break;
+    // this does not infer which version is canonical or more authoritative.
+    // Numbered cue follows any timestamp parameters that are already bound.
+    let cue_index = params.len();
+    sql.push_str(&format!(
+        ") SELECT id, content, created_at, source_id FROM named
+         WHERE title = ?{cue_index} COLLATE NOCASE
+           OR substr(title, 1, length(?{cue_index}) + 2) = (?{cue_index} || ': ') COLLATE NOCASE
+         ORDER BY (title = ?{cue_index} COLLATE NOCASE) DESC,
+                  source_time DESC, created_at DESC, id ASC LIMIT ?"
+    ));
+    params.push(SqlValue::Integer(MAX_TITLE_CANDIDATES as i64));
+    SqlStatement::new(sql, params)
+}
+
+/// Resolve a source handle inside the active scoped note projection.
+pub fn note_by_source_id(
+    scope_hash: &str,
+    source_id: &str,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
+    let mut sql = String::from(
+        "SELECT id, content, created_at, source_id FROM memory_item
+         WHERE scope_hash = ? AND source_id = ? AND archived = 0 AND kind = 'note'",
+    );
+    let mut params = vec![scope_hash.into(), source_id.into()];
+    push_window(&mut sql, &mut params, "created_at", window);
+    sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT 1");
+    SqlStatement::new(sql, params)
+}
+
 /// Exact source-bytes point read, scope-confined through the owning note.
 /// A source with no note in the caller's scope is invisible (no cross-scope
 /// oracle), and a missing row is a typed not-found upstream.
