@@ -244,3 +244,65 @@ fn exact_source_respects_scope_archive_and_window_without_body_overlap() {
     assert_eq!(rank[0].named_match, Some(NamedRecallMatch::SourceId));
     assert_eq!(rank[0].score, 0);
 }
+
+#[test]
+fn title_and_id_keep_the_source_with_a_fitting_ascii_or_utf8_preview_at_128() {
+    let db = open();
+    for (id, title, content) in [
+        ("ascii", "Copper Heron", "a".repeat(900)),
+        ("utf8", "Letter Changes", "龍".repeat(900)),
+    ] {
+        note(&db, id, SCOPE, title, &content, OLD, false);
+        let source = format!("source-{id}");
+        let by_title = search_note_titles(SCOPE, title, None);
+        let by_id = note_by_source_id(SCOPE, &source, None);
+        for (statement, matched_by) in [
+            (by_title, NamedRecallMatch::Title),
+            (by_id, NamedRecallMatch::SourceId),
+        ] {
+            let pack = assemble_context_with_named(
+                vec![],
+                read(&db, statement),
+                matched_by,
+                title,
+                1,
+                128,
+            );
+            assert_eq!(pack.items.len(), 1);
+            let item = &pack.items[0];
+            assert_eq!(item.candidate.source_id.as_deref(), Some(source.as_str()));
+            // The Worker serializes this same method, not a fresh default preview.
+            let preview = item.preview();
+            assert_eq!(preview.text.len(), if id == "ascii" { 416 } else { 414 });
+            assert_eq!(preview.total_chars, 900);
+            assert!(preview.truncated && content.starts_with(&preview.text));
+            assert_eq!(pack.estimated_tokens, preview.text.len() / 4 + 24);
+            assert!(pack.estimated_tokens <= 128);
+        }
+    }
+}
+
+#[test]
+fn a_second_named_result_can_fit_as_handle_only_in_the_remaining_budget() {
+    let db = open();
+    note(&db, "first", SCOPE, TITLE, &"a".repeat(320), NEW, false);
+    note(
+        &db,
+        "second",
+        SCOPE,
+        TITLE,
+        "Another exact version.",
+        OLD,
+        false,
+    );
+    let titles = read(&db, search_note_titles(SCOPE, TITLE, None));
+    let pack = assemble_context_with_named(vec![], titles, NamedRecallMatch::Title, TITLE, 2, 128);
+    assert_eq!(pack.items.len(), 2);
+    assert_eq!(pack.estimated_tokens, 128);
+    assert_eq!(
+        pack.items[1].candidate.source_id.as_deref(),
+        Some("source-second")
+    );
+    let preview = pack.items[1].preview();
+    assert!(preview.text.is_empty() && preview.truncated);
+}

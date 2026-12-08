@@ -23,7 +23,7 @@ use lantern_mcp_core::{
     classify_d1_error, deterministic_id, domain_refusal_result, escape_like, from_batch_refusal,
     fuzzy_probe_patterns, load_credentials, merge_belief_payload, parse_client_msg, parse_context,
     parse_correct, parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why,
-    payload_hash, rank_recall_fuzzy, rank_recall_with_named, recall_preview, recall_source_id,
+    payload_hash, rank_recall_fuzzy, rank_recall_with_named, recall_source_id,
     remember_payload_hash, rpc_error, rpc_result, sha256_hex, source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
@@ -774,7 +774,7 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
     // `source_id` resolves through lantern_get_source). `payload_truncated`
     // and `content_chars` make the difference explicit instead of leaving a
     // caller to guess whether the payload is complete.
-    let preview = recall_preview(&candidate.content);
+    let preview = scored.preview();
     let match_kind = if scored.fuzzy { "fuzzy" } else { "exact" };
     match candidate.kind {
         RecallKind::Belief => json!({

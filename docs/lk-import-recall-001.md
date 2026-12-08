@@ -147,8 +147,10 @@ Within that distinction, source time is a deterministic tie-break, not
 canonical version metadata. SQLite uses ASCII case-insensitive comparison.
 This is not a general alias registry, full Unicode normalisation, or a claim
 that ordinary unlabelled notes have title metadata. Named context results
-charge their returned preview against the existing budget and preserve the
-exact `source_id` so callers can fetch the full bytes when necessary.
+reserve room for the exact `source_id` and shorten the returned preview
+on a UTF-8 boundary to fit the remaining estimated token budget. The source
+handle still resolves to the full bytes. Single-word cues and cues over
+120 characters do not trigger the title probe.
 
 The regression test (`cargo test -p lighting-store-d1 --test named_recall`)
 seeds more than 128 newer mentions, imports an older long guide, and checks

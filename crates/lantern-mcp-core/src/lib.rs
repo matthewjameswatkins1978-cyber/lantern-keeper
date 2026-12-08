@@ -1695,6 +1695,18 @@ pub struct ScoredRecall {
     pub fuzzy: bool,
     /// Stored title or source-handle evidence, not body overlap.
     pub named_match: Option<NamedRecallMatch>,
+    // Set by the context packer; search retains the default preview.
+    preview_byte_limit: Option<usize>,
+}
+
+impl ScoredRecall {
+    /// The exact preview used for budget accounting and the hosted response.
+    pub fn preview(&self) -> RecallPreview {
+        recall_preview_with_limit(
+            &self.candidate.content,
+            self.preview_byte_limit.unwrap_or(usize::MAX),
+        )
+    }
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -1713,6 +1725,7 @@ pub fn rank_recall(
             candidate,
             fuzzy: false,
             named_match: None,
+            preview_byte_limit: None,
         })
         .filter(|scored| scored.score > 0)
         .collect();
@@ -1745,6 +1758,7 @@ pub fn rank_recall_with_named(
             candidate: source,
             fuzzy: false,
             named_match: Some(matched_by),
+            preview_byte_limit: None,
         });
     }
     ranked.extend(rank_recall(
@@ -1898,6 +1912,7 @@ pub fn rank_recall_fuzzy(
                 candidate,
                 fuzzy: fuzzy_hit,
                 named_match: None,
+                preview_byte_limit: None,
             })
         })
         .collect();
@@ -1991,20 +2006,26 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
     let mut items = Vec::new();
     let mut estimated_tokens = 0usize;
     let mut truncated = false;
-    for scored in ranked {
+    const ITEM_OVERHEAD: usize = 24;
+    for mut scored in ranked {
         if items.len() >= item_budget {
             truncated = true;
             break;
         }
-        // Named documents are offered as their published discovery preview and
-        // exact source handle. Never charge a whole, unreturned long document
-        // against the pack: this is why named recall could find no usable item.
         let bytes = if scored.named_match.is_some() {
-            recall_preview(&scored.candidate.content).text.len()
+            // Reserve the item/handle estimate first. With no bytes left,
+            // the exact handle is still useful even with an empty preview.
+            let Some(preview_tokens) = (token_budget - estimated_tokens).checked_sub(ITEM_OVERHEAD)
+            else {
+                truncated = true;
+                continue;
+            };
+            scored.preview_byte_limit = Some(preview_tokens.saturating_mul(4));
+            scored.preview().text.len()
         } else {
             scored.candidate.content.len()
         };
-        let item_tokens = bytes / 4 + 24;
+        let item_tokens = bytes / 4 + ITEM_OVERHEAD;
         if estimated_tokens + item_tokens > token_budget {
             // Skip, never stop. Stopping here is what let one oversized top hit
             // hide every smaller hit behind it: an item_budget of 1 with a 512
@@ -2057,8 +2078,12 @@ pub struct RecallPreview {
 /// directions, so a caller can tell "this is the whole thing" from "this is a
 /// prefix" without guessing.
 pub fn recall_preview(content: &str) -> RecallPreview {
+    recall_preview_with_limit(content, usize::MAX)
+}
+
+fn recall_preview_with_limit(content: &str, max_bytes: usize) -> RecallPreview {
     let total_chars = content.chars().count();
-    if total_chars <= RECALL_PREVIEW_CHARS {
+    if total_chars <= RECALL_PREVIEW_CHARS && content.len() <= max_bytes {
         return RecallPreview {
             text: content.to_owned(),
             truncated: false,
@@ -2070,6 +2095,7 @@ pub fn recall_preview(content: &str) -> RecallPreview {
         .nth(RECALL_PREVIEW_CHARS)
         .map(|(index, _)| index)
         .unwrap_or(content.len());
+    let cut = content.floor_char_boundary(cut.min(max_bytes));
     let mut text = content[..cut].trim_end().to_owned();
     if text.is_empty() {
         text = content[..cut].to_owned();
