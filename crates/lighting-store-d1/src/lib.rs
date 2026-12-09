@@ -590,10 +590,11 @@ pub fn search_note_titles(
         .replace(" - ", ": ")
         .replace(" | ", ": ");
     let mut sql = String::from(
-        "WITH named AS (
-           SELECT m.id, m.content, m.created_at, m.source_id, s.created_at AS source_time,
-                  replace(replace(replace(replace(trim(s.title),
-                    ' — ', ': '), ' – ', ': '), ' - ', ': '), ' | ', ': ') AS title
+        "WITH RECURSIVE paths AS (
+           SELECT m.id, m.created_at, m.source_id, s.created_at AS source_time,
+                  trim(s.title) AS title,
+                  CASE WHEN s.kind = 'markdown' AND lower(substr(trim(s.title), -3)) = '.md'
+                       THEN 1 ELSE 0 END AS file_title
            FROM memory_item m INNER JOIN source s ON s.id = m.source_id
            WHERE m.scope_hash = ? AND m.archived = 0 AND m.kind = 'note'",
     );
@@ -605,7 +606,21 @@ pub fn search_note_titles(
     // Numbered cue follows any timestamp parameters that are already bound.
     let cue_index = params.len();
     sql.push_str(&format!(
-        ") SELECT id, content, created_at, source_id FROM named
+        " UNION ALL
+           SELECT id, source_id, created_at, source_time,
+                  substr(title, instr(title, '/') + 1), file_title
+           FROM paths WHERE file_title = 1 AND instr(title, '/') > 0
+         ), named AS (
+           SELECT id, source_id, created_at, source_time,
+                  replace(replace(replace(replace(
+                    CASE WHEN file_title = 1 THEN substr(title, 1, length(title) - 3)
+                         ELSE title END,
+                    ' — ', ': '), ' – ', ': '), ' - ', ': '), ' | ', ': ') AS title
+           FROM paths WHERE file_title = 0 OR instr(title, '/') = 0
+         )
+         SELECT id, (SELECT content FROM memory_item
+                     WHERE id = named.id AND scope_hash = ?1) AS content,
+                created_at, source_id FROM named
          WHERE title = ?{cue_index} COLLATE NOCASE
            OR substr(title, 1, length(?{cue_index}) + 2) = (?{cue_index} || ': ') COLLATE NOCASE
          ORDER BY (title = ?{cue_index} COLLATE NOCASE) DESC,
