@@ -606,7 +606,10 @@ pub fn search_note_titles(
     // Numbered cue follows any timestamp parameters that are already bound.
     let cue_index = params.len();
     sql.push_str(&format!(
-        " UNION ALL
+        " AND instr(lower(replace(replace(replace(replace(trim(s.title),
+                      ' — ', ': '), ' – ', ': '), ' - ', ': '), ' | ', ': ')),
+                    lower(?{cue_index})) > 0
+           UNION ALL
            SELECT id, source_id, created_at, source_time,
                   substr(title, instr(title, '/') + 1), file_title
            FROM paths WHERE file_title = 1 AND instr(title, '/') > 0
