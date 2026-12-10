@@ -1623,6 +1623,21 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// The bounded LIKE pattern set for the hosted ordinary-note/belief
+/// recall lanes: shared canonical tokeniser, at most eight escaped
+/// `%token%` patterns. Stopwords never widen the fetch, patterns stay
+/// bound parameters downstream, and an empty token set yields no
+/// patterns (callers then fetch nothing rather than scanning unscoped).
+/// Shared by the worker and the LK-12B held-out bench so both measure
+/// the identical fetch contract.
+pub fn recall_query_patterns(query: &str) -> Vec<String> {
+    lighting_core::lexical::context_tokens(query)
+        .into_iter()
+        .take(8)
+        .map(|token| format!("%{}%", escape_like(&token)))
+        .collect()
+}
+
 /// Token-overlap relevance score for the hosted recall lanes.
 ///
 /// Tokenisation is the shared canonical one (`lighting_core::lexical`), so a

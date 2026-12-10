@@ -682,18 +682,6 @@ fn recorded_window(
     })
 }
 
-/// The same bounded LIKE pattern set for both recall lanes, taken from the
-/// shared canonical tokeniser so stopwords never widen the candidate read.
-/// Patterns stay bound parameters downstream; an empty token set returns no
-/// rows rather than an unscoped scan.
-fn query_patterns(query: &str) -> Vec<String> {
-    lighting_core::lexical::context_tokens(query)
-        .into_iter()
-        .take(8)
-        .map(|token| format!("%{}%", escape_like(&token)))
-        .collect()
-}
-
 struct HostedRecallRows {
     beliefs: Vec<Value>,
     notes: Vec<Value>,
@@ -790,12 +778,17 @@ async fn read_primary_recall(
             });
         }
     }
-    let patterns = query_patterns(query);
+    let patterns = lantern_mcp_core::recall_query_patterns(query);
     let beliefs = d1_rows(
         env,
         &store::search_beliefs_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
     )
     .await?;
+    // Ordinary-note production fetch stays the single combined bounded
+    // fetch (LK-12B-QUAL-002): a per-pattern quota variant was measured
+    // in heldout_recall_bench and is retained there as an experimental
+    // comparison only — it is NOT production selection. Saturation of
+    // this combined fetch is disclosed via lanes_capped.
     let notes = d1_rows(
         env,
         &store::search_memory_notes_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
