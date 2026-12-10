@@ -496,6 +496,23 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
     let envelope_text = envelope.to_string();
     let envelope_tokens = estimate_tokens(&envelope_text);
 
+    // --- Opt-in trial artifacts: a fresh-context resumption trial must receive
+    //     exactly what a resuming session would receive, dumped rather than
+    //     retyped by hand. Written only when EW6_TRIAL_DIR is set.
+    if let Some(dir) = std::env::var_os("EW6_TRIAL_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("arm-a-frozen-handover.md"), &handover_text)?;
+        std::fs::write(
+            dir.join("arm-b-scoped-envelope.json"),
+            serde_json::to_string_pretty(&envelope)?,
+        )?;
+        std::fs::write(
+            dir.join("ground-truth.json"),
+            serde_json::to_string_pretty(&expect)?,
+        )?;
+    }
+
     // --- Gate 1: the closed whitelist, asserted exactly.
     let mut observed_fields: Vec<String> = envelope
         .as_object()

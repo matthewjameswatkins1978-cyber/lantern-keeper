@@ -329,7 +329,10 @@ fn resume_envelope_is_whitelisted_complete_and_smaller_than_baseline()
     let worker = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| -> Result<(), String> {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(runtime) => runtime,
                 Err(error) => return Err(format!("runtime: {error}")),
             };

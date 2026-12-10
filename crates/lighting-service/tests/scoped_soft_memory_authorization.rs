@@ -26,7 +26,7 @@ use lighting_core::{
     Episode, EpisodeProjectLink, EpisodeTitle, EpistemicRepository, MemoryItemKind,
     MemoryItemSearch, MemoryPathRepository, NewSource, Project, ProjectLinkKind, ProjectName,
     ProjectStatus, Scope, ScopedMemoryAccess, ScopedMemoryQuery, Source, SourceContent, SourceKind,
-    SourceRange, SourceRepository, SourceTitle, StoreSourceResult,
+    SourceRange, SourceRepository, SourceTitle, StoreSourceResult, memory_item_authorized,
 };
 use lighting_service::EpistemicService;
 use lighting_service::epistemic_dto::{ContextCompileRequest, MemoryItemRequest};
@@ -215,6 +215,29 @@ async fn scoped_ids(
     Ok((ids, result.capped))
 }
 
+/// The materialized reference path: one full scan filtered by the single
+/// authorization rule. Used to prove the native SQL bound agrees with it.
+async fn default_scoped_ids(
+    ready: &Ready,
+    access: &ScopedMemoryAccess,
+    phrase: Option<&str>,
+) -> Result<BTreeSet<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let rows = ready
+        .repo
+        .search_memory_items(&MemoryItemSearch {
+            phrase: phrase.map(str::to_owned),
+            include_archived: false,
+            limit: 0,
+        })
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|item| memory_item_authorized(item, access))
+        .take(64)
+        .map(|item| item.id.to_string())
+        .collect())
+}
+
 fn access_from(read: &Value) -> ScopedMemoryAccess {
     ScopedMemoryAccess::new(
         scope_from(&read["scope"]).expect("read scope is bound"),
@@ -344,6 +367,57 @@ async fn run_authorization_gates() -> Result<(), Box<dyn std::error::Error + Sen
     assert!(
         !wide_capped,
         "a bound above the authorized count must not report capped"
+    );
+
+    // --- The native SQL bound is a projection of the ONE authorization rule: a
+    //     full scan filtered by `memory_item_authorized` must agree row for row,
+    //     with and without a phrase filter.
+    let exact_access = access_from(&reads["access"]);
+    let native = ready
+        .repo
+        .search_memory_items_scoped(&ScopedMemoryQuery {
+            phrase: None,
+            limit: 64,
+            access: exact_access.clone(),
+        })
+        .await?;
+    let native_ids: BTreeSet<String> = native
+        .items
+        .iter()
+        .map(|item| item.id.to_string())
+        .collect();
+    let materialized_ids = default_scoped_ids(&ready, &exact_access, None).await?;
+    assert_eq!(
+        native_ids, materialized_ids,
+        "the native scope_key/holder bound must agree with memory_item_authorized"
+    );
+    let native_phrase = ready
+        .repo
+        .search_memory_items_scoped(&ScopedMemoryQuery {
+            phrase: Some("cap filler".to_owned()),
+            limit: 64,
+            access: exact_access.clone(),
+        })
+        .await?;
+    let native_phrase_ids: BTreeSet<String> = native_phrase
+        .items
+        .iter()
+        .map(|item| item.id.to_string())
+        .collect();
+    let materialized_phrase_ids =
+        default_scoped_ids(&ready, &exact_access, Some("cap filler")).await?;
+    assert_eq!(
+        native_phrase_ids, materialized_phrase_ids,
+        "the native phrase bound must agree with the materialized filter"
+    );
+    assert!(
+        native_phrase_ids.len() < native_ids.len(),
+        "the phrase filter must actually narrow the native result"
+    );
+    println!(
+        "ew6-scope native_vs_materialized ids={} phrase_ids={}",
+        native_ids.len(),
+        native_phrase_ids.len()
     );
 
     // --- Service wiring: authorization precedes relevance, and no holder means

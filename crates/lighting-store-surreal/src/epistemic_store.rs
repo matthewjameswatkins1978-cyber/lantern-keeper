@@ -9,7 +9,8 @@ use lighting_core::{
     Belief, BeliefId, BeliefRevision, Claim, ClaimId, ContextPack, ContextPackId,
     CorrectionIdempotencyRecord, CorrectionWriteBatch, CorrectionWriteOutcome, DimensionDefinition,
     EpistemicRepository, EpistemicRepositoryError, GraphRelation, MemoryItem, MemoryItemSearch,
-    PredicateDefinition, Proposal, ProposalId, Scope, Trace,
+    PredicateDefinition, Proposal, ProposalId, Scope, ScopedMemoryItems, ScopedMemoryQuery, Trace,
+    memory_item_authorized, scope_hash,
 };
 use surrealdb::types::Object;
 use thiserror::Error;
@@ -51,6 +52,7 @@ impl SurrealEpistemicRepository {
             .query(SCHEMA_MIGRATION_V9)
             .query(SCHEMA_MIGRATION_V10)
             .query(SCHEMA_MIGRATION_V11)
+            .query(SCHEMA_MIGRATION_V12)
             .await
             .map_err(SurrealEpistemicError::Query)?;
         refuse_statements(&mut response, "migrate")
@@ -669,7 +671,7 @@ impl EpistemicRepository for SurrealEpistemicRepository {
         let payload = serde_json::to_string(&item)
             .map_err(|error| operation(SurrealEpistemicError::Encode(error)))?;
         let mut response = self.store
-            .query("CREATE memory_item CONTENT { id: $id, payload: $payload, dedupe_key: $dedupe_key, content: $content, archived: $archived, salience: $salience, created_at: $created_at }")
+            .query("CREATE memory_item CONTENT { id: $id, payload: $payload, dedupe_key: $dedupe_key, content: $content, archived: $archived, salience: $salience, created_at: $created_at, scope_key: $scope_key, holder_actor_id: $holder_actor_id, visible_to_holders: $visible_to_holders }")
             .bind(("id", item.id.as_str()))
             .bind(("payload", payload))
             .bind(("dedupe_key", item.dedupe_key.clone()))
@@ -677,6 +679,9 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .bind(("archived", item.archived))
             .bind(("salience", item.salience))
             .bind(("created_at", item.created_at))
+            .bind(("scope_key", item.scope_key.clone()))
+            .bind(("holder_actor_id", item.holder_actor_id.clone()))
+            .bind(("visible_to_holders", item.visible_to_holders.clone()))
             .await
             .map_err(|error| operation(SurrealEpistemicError::Query(error)))?;
         refuse_statements(&mut response, "store_memory_item").map_err(operation)?;
@@ -715,6 +720,57 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .map(decode)
             .collect::<Result<Vec<_>, _>>()
             .map_err(operation)
+    }
+
+    /// Native bounded scoped read.
+    ///
+    /// The exact `scope_key` equality bound and the holder predicate run inside
+    /// the query, so only rows from the caller's own scope are materialized, and
+    /// the `limit + 1` fetch keeps `capped` honest without a second COUNT.
+    ///
+    /// This SQL filter is a projection of [`memory_item_authorized`], never a
+    /// second authority: every row it returns is re-authorized in Rust before it
+    /// can be disclosed, and the adversarial corpus asserts this path and the
+    /// trait's default path agree row for row.
+    async fn search_memory_items_scoped(
+        &self,
+        query: &ScopedMemoryQuery,
+    ) -> Result<ScopedMemoryItems, EpistemicRepositoryError> {
+        let limit = query.limit.max(1);
+        let scope_key = scope_hash(&query.access.scope);
+        let mut sql = String::from(
+            "SELECT * FROM memory_item WHERE archived = false AND scope_key = $scope_key \
+             AND (holder_actor_id = $holder OR visible_to_holders CONTAINS $holder)",
+        );
+        if query.phrase.is_some() {
+            sql.push_str(" AND content CONTAINS $phrase");
+        }
+        sql.push_str(" ORDER BY salience DESC, created_at DESC, id ASC LIMIT $limit");
+        let mut request = self
+            .store
+            .query(sql)
+            .bind(("scope_key", scope_key))
+            .bind(("holder", query.access.holder.clone()))
+            .bind(("limit", limit + 1));
+        if let Some(phrase) = &query.phrase {
+            request = request.bind(("phrase", phrase.clone()));
+        }
+        let records: Vec<Object> = request
+            .await
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?
+            .take(0)
+            .map_err(|error| operation(SurrealEpistemicError::Query(error)))?;
+        let mut items: Vec<MemoryItem> = records
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(operation)?
+            .into_iter()
+            .filter(|item: &MemoryItem| memory_item_authorized(item, &query.access))
+            .collect();
+        let capped = items.len() > limit;
+        items.truncate(limit);
+        Ok(ScopedMemoryItems { items, capped })
     }
 
     async fn append_trace(&self, trace: Trace) -> Result<Trace, EpistemicRepositoryError> {
@@ -1188,6 +1244,23 @@ UPSERT __lighting_schema:bootstrap CONTENT {
     project: "Lantern Keeper",
     service: "Lighting",
     schema_version: 11,
+    updated_at: time::now()
+};
+"#;
+
+// Scoped soft memory: the projection fields that let a scoped read be bounded
+// inside the query instead of after a full scan. Existing rows keep no value
+// here and stay excluded from scoped reads, which is the fail-closed direction.
+const SCHEMA_MIGRATION_V12: &str = r#"
+DEFINE FIELD IF NOT EXISTS scope_key ON memory_item TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS holder_actor_id ON memory_item TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS visible_to_holders ON memory_item TYPE array<string>;
+DEFINE INDEX IF NOT EXISTS memory_item_scope ON memory_item FIELDS scope_key;
+
+UPSERT __lighting_schema:bootstrap CONTENT {
+    project: "Lantern Keeper",
+    service: "Lighting",
+    schema_version: 12,
     updated_at: time::now()
 };
 "#;

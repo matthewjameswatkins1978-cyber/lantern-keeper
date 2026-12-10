@@ -408,6 +408,12 @@ pub struct MemoryItem {
     /// (`holder_actor_id`). Empty means owner-only.
     #[serde(default)]
     pub visible_to_holders: Vec<String>,
+    /// Canonical hash of the normalized `scope`, written by the same constructor
+    /// that normalizes it. The store uses it as an exact, indexable bound for
+    /// scoped reads; [`memory_item_authorized`] still re-checks the whole scope
+    /// and the holder, so this key is a coarse bound, never a second authority.
+    #[serde(default)]
+    pub scope_key: Option<String>,
     pub salience: f32,
     pub reinforcement_count: u64,
     pub last_reinforced_at: Option<DateTime<Utc>>,
@@ -430,6 +436,7 @@ impl MemoryItem {
             None => None,
         };
         let visible_to_holders = normalize_holders(input.visible_to_holders)?;
+        let scope_key = scope.as_ref().map(scope_hash);
         let dedupe_key = format!("{:?}|{}", input.kind, content);
         Ok(Self {
             id: MemoryItemId::new(uuid::Uuid::new_v4().to_string())
@@ -442,6 +449,7 @@ impl MemoryItem {
             transmitter_actor_id: input.transmitter_actor_id,
             holder_actor_id: input.holder_actor_id,
             scope,
+            scope_key,
             visible_to_holders,
             salience: input.salience,
             reinforcement_count: 0,
