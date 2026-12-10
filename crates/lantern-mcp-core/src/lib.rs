@@ -1638,20 +1638,6 @@ pub fn recall_query_patterns(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Per-pattern share of a bounded fetch budget: `cap / pattern_count`
-/// (at least 1), so a union of per-pattern fetches never exceeds `cap`
-/// rows before de-duplication. Measured on the LK-12B held-out bench:
-/// this quota fetch rescues targets whose unique token lane would
-/// otherwise be crowded out by the newest-first combined cap, while a
-/// target sharing every pattern with newer distractors remains behind
-/// the cap (reported, not hidden). One pattern degenerates to the plain
-/// single-fetch behaviour at the full cap.
-pub fn recall_pattern_quota(pattern_count: usize, cap: usize) -> usize {
-    cap.checked_div(pattern_count)
-        .map(|share| share.max(1))
-        .unwrap_or(0)
-}
-
 /// Token-overlap relevance score for the hosted recall lanes.
 ///
 /// Tokenisation is the shared canonical one (`lighting_core::lexical`), so a

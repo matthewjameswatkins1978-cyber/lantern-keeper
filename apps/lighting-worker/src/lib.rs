@@ -685,10 +685,6 @@ fn recorded_window(
 struct HostedRecallRows {
     beliefs: Vec<Value>,
     notes: Vec<Value>,
-    /// True when any per-pattern notes fetch returned its full quota, so
-    /// union members beyond the quota were never read. Disclosed via
-    /// `lanes_capped` exactly like a saturated combined fetch.
-    notes_capped: bool,
     named: Vec<Value>,
     matched_by: NamedRecallMatch,
 }
@@ -696,7 +692,6 @@ struct HostedRecallRows {
 impl HostedRecallRows {
     fn capped(&self) -> bool {
         lanes_capped(&self.beliefs, &self.notes)
-            || self.notes_capped
             || (matches!(
                 self.matched_by,
                 NamedRecallMatch::Title | NamedRecallMatch::Alias
@@ -739,7 +734,6 @@ async fn read_primary_recall(
         return Ok(HostedRecallRows {
             beliefs: Vec::new(),
             notes: Vec::new(),
-            notes_capped: false,
             named: d1_rows(env, &store::note_by_source_id(scope_hash, &id, window)).await?,
             matched_by: NamedRecallMatch::SourceId,
         });
@@ -779,7 +773,6 @@ async fn read_primary_recall(
             return Ok(HostedRecallRows {
                 beliefs: Vec::new(),
                 notes: Vec::new(),
-                notes_capped: false,
                 named: aliases,
                 matched_by: NamedRecallMatch::Alias,
             });
@@ -791,37 +784,16 @@ async fn read_primary_recall(
         &store::search_beliefs_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
     )
     .await?;
-    // Ordinary notes only: per-pattern quota fetch (LK-12B measured, see
-    // heldout_recall_bench). A single newest-first OR fetch lets newer
-    // distractors sharing common tokens crowd out a target whose unique
-    // token matches almost nothing else; giving each pattern an equal
-    // share of the same total budget rescues that case at rank 1 while
-    // leaving the all-patterns-shared case honestly capped (disclosed
-    // via notes_capped/lanes_capped, never silently complete).
-    let quota = lantern_mcp_core::recall_pattern_quota(patterns.len(), store::MAX_CANDIDATES);
-    let mut notes: Vec<Value> = Vec::new();
-    let mut seen_notes = std::collections::HashSet::new();
-    let mut notes_capped = false;
-    for pattern in &patterns {
-        let rows = d1_rows(
-            env,
-            &store::search_memory_notes_between(
-                scope_hash,
-                std::slice::from_ref(pattern),
-                quota,
-                window,
-            ),
-        )
-        .await?;
-        if quota > 0 && rows.len() >= quota {
-            notes_capped = true;
-        }
-        for row in rows {
-            if seen_notes.insert(text_field(&row, "id")) {
-                notes.push(row);
-            }
-        }
-    }
+    // Ordinary-note production fetch stays the single combined bounded
+    // fetch (LK-12B-QUAL-002): a per-pattern quota variant was measured
+    // in heldout_recall_bench and is retained there as an experimental
+    // comparison only — it is NOT production selection. Saturation of
+    // this combined fetch is disclosed via lanes_capped.
+    let notes = d1_rows(
+        env,
+        &store::search_memory_notes_between(scope_hash, &patterns, store::MAX_CANDIDATES, window),
+    )
+    .await?;
     // No extra title read for single-word, empty or sentence-length cues.
     let cue = query
         .trim()
@@ -838,7 +810,6 @@ async fn read_primary_recall(
     Ok(HostedRecallRows {
         beliefs,
         notes,
-        notes_capped,
         named,
         matched_by: NamedRecallMatch::Title,
     })

@@ -20,19 +20,21 @@
 //! fail the test, so a future improvement flips them visibly in the
 //! table instead of being blocked by a stale assertion.
 //!
-//! Fetch selection measured here is the worker's current ordinary-note
-//! fetch: per-pattern quota shares (`recall_pattern_quota`, shared with
-//! the worker) of the same total budget, unioned by id. Measured before
-//! adoption: quota rescued the unique-token non-title case (hb-07) at
-//! rank 1 with no regression on hb-01/hb-04; it cannot rescue hb-02,
-//! whose distractors share every pattern. Existing statements only —
-//! no new index, no provider.
+//! Fetch selection measured as PRODUCTION here is the single combined
+//! bounded fetch — the worker's current ordinary-note selection, kept
+//! as default under LK-12B-QUAL-002. The per-pattern quota method is
+//! retained ONLY as an experimental comparison printed per case
+//! (`quota-exp:` rows): it rescues the unique-token non-title case
+//! (hb-07) at rank 1 with no hb-01/hb-04 regression, cannot rescue
+//! hb-02 (distractors share every pattern), and costs up to 8 statements
+//! plus overlap-duplicate rows. Adoption beyond this bench requires
+//! that evidence to be judged sufficient — it is not production
+//! selection today. Existing statements only — no new index, no
+//! provider.
 //!
 //! Run: `cargo test -p lighting-store-d1 --test heldout_recall_bench -- --nocapture`
 
-use lantern_mcp_core::{
-    RecallCandidate, assemble_context, rank_recall, recall_pattern_quota, recall_query_patterns,
-};
+use lantern_mcp_core::{RecallCandidate, assemble_context, rank_recall, recall_query_patterns};
 use lighting_store_d1::{
     MAX_CANDIDATES, REMEMBER_ATTR_SCHEMA_SQL, REMEMBER_SCHEMA_SQL, SCHEMA_SQL,
     SOURCE_ALIAS_SCHEMA_SQL, SqlStatement, SqlValue, search_memory_notes,
@@ -94,6 +96,16 @@ fn read(db: &Connection, query: SqlStatement) -> Vec<RecallCandidate> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+/// Experimental per-pattern quota share, BENCH-ONLY (LK-12B-QUAL-002):
+/// production selection remains the single combined fetch. This helper
+/// exists solely so the comparison below measures the quota variant
+/// with the existing statements and no new index.
+fn quota_share(pattern_count: usize, cap: usize) -> usize {
+    cap.checked_div(pattern_count)
+        .map(|share| share.max(1))
+        .unwrap_or(0)
 }
 
 /// Deterministic filler: fixed-seed LCG over a word list deliberately
@@ -296,10 +308,11 @@ fn heldout_fetch_rank_benchmark_measures_distractor_paraphrase_multilingual_abst
             class: "distractor-fetch-cap-nontitle",
             query: "meridian calibration brass compass",
             gold: Some("target-deep"),
-            // Measured: the per-pattern quota fetch (now the worker's
-            // ordinary-note fetch) rescues this via its unique-token
-            // lane and ranks gold first. REQUIRED.
-            expect: Expect::RecallAt1,
+            // Measured: production combined fetch misses this non-title
+            // cue; the bench-only quota comparison below rescues it at
+            // rank 1 via its unique-token lane. REPORTED here (main
+            // lane), rescued only in the experimental comparison.
+            expect: Expect::KnownMiss,
         },
         Case {
             id: "hb-08",
@@ -326,25 +339,12 @@ fn heldout_fetch_rank_benchmark_measures_distractor_paraphrase_multilingual_abst
     let mut failures: Vec<String> = Vec::new();
     for case in &cases {
         let patterns = recall_query_patterns(case.query);
-        // RAW fetch first, exactly as the worker fetches this lane:
-        // per-pattern quota shares (`recall_pattern_quota`, shared with
-        // the worker) of the same total budget, unioned by id. Ids/count
-        // are captured before ranking; scope is asserted on these raw
-        // rows, not on ranked survivors.
-        let quota = recall_pattern_quota(patterns.len(), MAX_CANDIDATES);
+        // RAW fetch first, exactly as production fetches this lane: ONE
+        // combined bounded statement (LK-12B-QUAL-002 keeps this as the
+        // default selection). Ids/count are captured before ranking;
+        // scope is asserted on these raw rows, not ranked survivors.
         let fetch_started = Instant::now();
-        let mut seen = std::collections::HashSet::new();
-        let mut raw: Vec<RecallCandidate> = Vec::new();
-        for pattern in &patterns {
-            for row in read(
-                &db,
-                search_memory_notes(SCOPE, std::slice::from_ref(pattern), quota),
-            ) {
-                if seen.insert(row.id.clone()) {
-                    raw.push(row);
-                }
-            }
-        }
+        let raw = read(&db, search_memory_notes(SCOPE, &patterns, MAX_CANDIDATES));
         let fetch_ms = fetch_started.elapsed().as_millis();
         let raw_ids: Vec<String> = raw.iter().map(|c| c.id.clone()).collect();
         assert!(
@@ -365,6 +365,48 @@ fn heldout_fetch_rank_benchmark_measures_distractor_paraphrase_multilingual_abst
             .and_then(|gold| ranked_ids.iter().position(|id| *id == gold))
             .map(|position| position + 1);
         let top1 = ranked_ids.first().copied().unwrap_or("-");
+
+        // EXPERIMENTAL quota comparison (bench-only, never gated): fetch
+        // per pattern with an equal share of the same total budget,
+        // union by id, then rank. Reports raw union rows, statement
+        // count, overlap waste (per-pattern rows dropped as duplicates;
+        // high overlap = common-token patterns), gold rescue, and top-1.
+        let quota = quota_share(patterns.len(), MAX_CANDIDATES);
+        let mut seen = std::collections::HashSet::new();
+        let mut quota_rows: Vec<RecallCandidate> = Vec::new();
+        let mut per_pattern_rows = 0usize;
+        for pattern in &patterns {
+            let rows = read(
+                &db,
+                search_memory_notes(SCOPE, std::slice::from_ref(pattern), quota),
+            );
+            per_pattern_rows += rows.len();
+            for row in rows {
+                if seen.insert(row.id.clone()) {
+                    quota_rows.push(row);
+                }
+            }
+        }
+        let quota_gold_fetch = case
+            .gold
+            .is_some_and(|gold| quota_rows.iter().any(|r| r.id == gold));
+        let quota_ranked = rank_recall(quota_rows.clone(), case.query);
+        let quota_top1 = quota_ranked
+            .first()
+            .map(|r| r.candidate.id.as_str())
+            .unwrap_or("-");
+        let quota_gold_rank1 = case
+            .gold
+            .is_some_and(|gold| quota_ranked.first().is_some_and(|r| r.candidate.id == gold));
+        println!(
+            "  quota-exp: rows={} statements={} overlap_dropped={} gold_fetch={} gold_rank1={} top1={}",
+            quota_rows.len(),
+            patterns.len(),
+            per_pattern_rows - quota_rows.len(),
+            quota_gold_fetch,
+            quota_gold_rank1,
+            quota_top1
+        );
 
         println!(
             "{:<6} {:<22} {:>8} {:>10} {:>10} {:>6} {:>8}  {}",
