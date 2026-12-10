@@ -30,7 +30,12 @@ until that rebase is recorded here.
 - **LK-14 adaptive lessons (#46, merged):** structured, evidence-linked lesson
   applicability predicate in `lighting-core` (typed verdicts, observed-failure
   gate, evidence-link requirement, bounded metadata). It is a pure predicate:
-  it gates nothing in production until compiler wiring (DeepSeek PR-B).
+  it gates nothing in production until compiler wiring (DeepSeek PR-B #51,
+  pending merge: fixes a dead path where `lesson_applicability` was accepted
+  by the DTO but never attached by `remember_soft`; the compile boundary
+  verifies the outcome-evidence handle, including rejecting self-citation.
+  Limitation stated in #51: `retired_records` carries the retired value but
+  has no test yet.)
 - **Cloud deploy pipeline (#48, pending):** migrations before deploy with a
   never-downgrade 0001 guard and known-schema-state rejection; durable
   backup gate before remote migration; deployments-list active-traffic
