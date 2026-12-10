@@ -16,7 +16,7 @@ preparing this manifest.
 | LK-14 adaptive lesson predicate (#46) | `663d198` in master, plus #49 cleanup `419ddaf` | merged |
 | EW6 trusted scoped soft memory (#47) | merged as `87598fe` | merged |
 | Cloud deploy workflow hardening (#48) | merged as `0f07c193947427771439330b6a65269092a24bc1`, CI fully green at head `79a9dc5` | merged |
-| Adaptive applicability compiler wiring (PR-B, #51) | head `1700df1` on base `0f07c19`; hosted CI fully green (rust + public-image x2) | OPEN — include in 0.3.0 only if Lucy merges it before deployment; see limitation below |
+| Adaptive applicability compiler wiring (PR-B, #51) | head `872e75e` on base `0f07c19`; hosted CI fully green on both runs (rust 9m52s+9m46s, public-image 16m52s+17m28s) | OPEN — include in 0.3.0 only if Lucy merges it before deployment; see limitation below |
 | This manifest + version bump | this branch | prepared |
 
 The deployable release SHA is the merge commit of this PR onto
@@ -34,8 +34,20 @@ until that rebase is recorded here.
   pending merge: fixes a dead path where `lesson_applicability` was accepted
   by the DTO but never attached by `remember_soft`; the compile boundary
   verifies the outcome-evidence handle, including rejecting self-citation.
-  Limitation stated in #51: `retired_records` carries the retired value but
-  has no test yet.)
+  #51 repair also requires an actual outcome record for verified lesson
+  evidence (claim / Active non-stale belief / non-lesson memory item),
+  refuses citing another lesson as indirect self-attestation, refuses a
+  declared attribution that does not match the record's own attribution,
+  and labels `source`/`episode` handles as reference resolution rather
+  than a verified outcome. `LessonOfferDecision` gained `included`:
+  `offered` is eligibility, `included` is final selection, so a
+  budget-dropped lesson is disclosed rather than claimed.
+  `retired_records` is now end-to-end tested (`ew6_retired_disclosure.rs`:
+  retired value verbatim, non-active state, `retired_at`, the 512-char
+  bound and explicit truncation flag). Remaining limitation stated in #51:
+  the source/episode provenance-refusal branch has no end-to-end test
+  (it needs a record citing a stored source/episode); scope is
+  superseded beliefs only.)
 - **Cloud deploy pipeline (#48, merged):** migrations before deploy with a
   never-downgrade 0001 guard and known-schema-state rejection; durable
   backup gate before remote migration; deployments-list active-traffic
