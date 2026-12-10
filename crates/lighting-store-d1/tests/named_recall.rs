@@ -829,3 +829,35 @@ fn alias_statements_error_visibly_on_pre_0005_schema() {
     let migrated = open();
     assert!(alias_ids(&migrated, SCOPE, "Workshop Doctrine", None).is_empty());
 }
+
+#[test]
+fn source_bytes_is_scope_confined_for_section_and_get_source_reads() {
+    // EW5 lantern_get_section and lantern_get_source both resolve bytes
+    // through this one statement; a source owned by another scope must be
+    // invisible (zero rows), never served cross-scope.
+    let db = open();
+    note(&db, "guide", SCOPE, "Guide", "Exact body.", OLD, false);
+    let count = |scope: &str| {
+        let statement = lighting_store_d1::source_bytes("source-guide", scope);
+        let bindings = statement
+            .params
+            .iter()
+            .map(|value| match value {
+                SqlValue::Text(x) => Value::Text(x.clone()),
+                SqlValue::Integer(x) => Value::Integer(*x),
+                SqlValue::Real(x) => Value::Real(*x),
+                SqlValue::Null => Value::Null,
+            })
+            .collect::<Vec<_>>();
+        let mut prepared = db.prepare(&statement.sql).unwrap();
+        let mut rows = prepared.query(params_from_iter(bindings)).unwrap();
+        let mut found = 0usize;
+        while rows.next().unwrap().is_some() {
+            found += 1;
+        }
+        found
+    };
+    assert_eq!(count(SCOPE), 1);
+    assert_eq!(count("outside"), 0);
+    assert_eq!(count(""), 0);
+}

@@ -359,6 +359,7 @@ pub enum Tool {
     Correct,
     Remember,
     GetSource,
+    GetSection,
     ListNotes,
     AccessSet,
     AccessGet,
@@ -376,6 +377,7 @@ impl Tool {
             "lantern_correct" => Some(Self::Correct),
             "lantern_remember" => Some(Self::Remember),
             "lantern_get_source" => Some(Self::GetSource),
+            "lantern_get_section" => Some(Self::GetSection),
             "lantern_list_notes" => Some(Self::ListNotes),
             "lantern_access_set" => Some(Self::AccessSet),
             "lantern_access_get" => Some(Self::AccessGet),
@@ -398,6 +400,7 @@ impl Tool {
             Self::Correct => "lantern_correct",
             Self::Remember => "lantern_remember",
             Self::GetSource => "lantern_get_source",
+            Self::GetSection => "lantern_get_section",
             Self::ListNotes => "lantern_list_notes",
         }
     }
@@ -598,6 +601,20 @@ pub fn tool_catalog() -> Value {
                         "source_id": { "type": "string" }
                     },
                     "required": ["scope", "source_id"]
+                }
+            },
+            {
+                "name": "lantern_get_section",
+                "description": "Sections of one exact source whose Markdown heading matches the requested heading (trimmed, case/whitespace-folded exact equality via the native outline parser). Scope-confined exactly like lantern_get_source; every matching section is returned (ambiguous=true when more than one), each byte-bounded by max_bytes AND by a 256 KiB aggregate response cap (budget_truncated/omitted_sections disclose any cut). A section's next_offset is ABSOLUTE in the source: resume with lantern_get_source {offset, max_bytes} on the same source_id. Read-only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": scope_schema,
+                        "source_id": { "type": "string" },
+                        "heading": { "type": "string", "maxLength": 512 },
+                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                    },
+                    "required": ["scope", "source_id", "heading"]
                 }
             },
             {
@@ -1021,6 +1038,171 @@ pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
         offset,
         max_bytes,
     })
+}
+
+/// EW5 hosted section retrieval: one exact source, sections by heading.
+/// Reuses the native outline parser — the hosted surface gains no second
+/// Markdown authority.
+#[derive(Debug)]
+pub struct GetSectionArgs {
+    pub scope: Scope,
+    pub source_id: String,
+    pub heading: String,
+    pub max_bytes: usize,
+}
+
+/// Hard bound on sections returned for one heading cue. More matches than
+/// this are ambiguity the caller must narrow, not rows to enumerate.
+pub const MAX_SECTION_MATCHES: usize = 8;
+
+/// Default per-section byte bound when the caller supplies none.
+pub const DEFAULT_SECTION_MAX_BYTES: usize = 16_384;
+
+/// Hard aggregate bound on section text returned by one
+/// `lantern_get_section` call, across every matched section. The
+/// per-section `max_bytes` alone would allow `MAX_SECTION_MATCHES` ×
+/// 1 MiB in one response; this cap makes the worst case explicit and
+/// bounded regardless of duplicate-heading count.
+pub const MAX_SECTION_TOTAL_BYTES: usize = 262_144;
+
+pub fn parse_get_section(params: &Value) -> Result<GetSectionArgs, CoreError> {
+    let heading = require_text(params, "heading")?;
+    if heading.trim().is_empty() {
+        return Err(CoreError::Invalid("heading must not be blank".into()));
+    }
+    if heading.chars().count() > 512 {
+        return Err(CoreError::Invalid("heading capped at 512 chars".into()));
+    }
+    let max_bytes = match params.get("max_bytes") {
+        None | Some(Value::Null) => DEFAULT_SECTION_MAX_BYTES,
+        Some(Value::Number(n)) => {
+            // Validate in u64 BEFORE narrowing: on wasm32 `usize` is 32-bit
+            // and a wrapping cast would turn a huge value into a small cap
+            // (or zero) instead of refusing it.
+            let Some(value) = n.as_u64() else {
+                return Err(CoreError::Invalid("max_bytes must be a number".into()));
+            };
+            if value == 0 || value > 1_048_576 {
+                return Err(CoreError::Invalid("max_bytes must be 1..=1048576".into()));
+            }
+            value as usize
+        }
+        Some(_) => return Err(CoreError::Invalid("max_bytes must be a number".into())),
+    };
+    Ok(GetSectionArgs {
+        scope: require_scope(params)?,
+        source_id: require_text(params, "source_id")?,
+        heading,
+        max_bytes,
+    })
+}
+
+/// Canonical key for heading equality: trim, Unicode lowercase, collapse
+/// whitespace runs. Exact after folding — a different word is a different
+/// heading, never a fuzzy near-miss.
+pub fn section_heading_key(heading: &str) -> String {
+    heading
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One matched section's exact byte range in the source content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionHit {
+    pub heading: String,
+    pub level: u8,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Find every section whose heading equals the cue under
+/// [`section_heading_key`], in document order, capped at
+/// [`MAX_SECTION_MATCHES`]. Fenced-code heading lookalikes never match
+/// (the shared native parser owns that rule). Duplicate headings all
+/// match: ambiguity is reported by the caller, never resolved to the
+/// first or newest silently.
+pub fn find_sections(content: &str, heading: &str) -> Vec<SectionHit> {
+    let cue = section_heading_key(heading);
+    if cue.is_empty() {
+        return Vec::new();
+    }
+    lighting_core::parse_outline(content)
+        .headings
+        .into_iter()
+        .filter(|candidate| section_heading_key(&candidate.title) == cue)
+        .take(MAX_SECTION_MATCHES)
+        .map(|candidate| SectionHit {
+            heading: candidate.title,
+            level: candidate.level,
+            start_byte: candidate.start_byte,
+            end_byte: candidate.end_byte,
+        })
+        .collect()
+}
+
+/// One section prepared for the response: bounded text plus an ABSOLUTE
+/// continuation offset into the source content (`start_byte` + relative
+/// span end), so a caller resumes with
+/// `lantern_get_source {offset: next_offset, max_bytes}` on the same
+/// source — the section tool itself takes no offset and never slices
+/// relative to an unstable origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionOut {
+    pub hit: SectionHit,
+    pub text: String,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+}
+
+/// Aggregate-budget outcome for one `lantern_get_section` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionPlan {
+    pub sections: Vec<SectionOut>,
+    /// Sum of returned section text bytes; never exceeds
+    /// [`MAX_SECTION_TOTAL_BYTES`].
+    pub total_bytes: usize,
+    /// True when any section text was cut or any section was omitted by
+    /// the aggregate budget. The match-count cap is reported separately
+    /// by the caller (`matches` vs [`MAX_SECTION_MATCHES`]).
+    pub budget_truncated: bool,
+    /// Matched sections omitted entirely because the aggregate budget
+    /// was exhausted before them.
+    pub omitted_sections: usize,
+}
+
+/// Apply the per-section bound and the aggregate budget to matched
+/// sections, in document order. Allocation is greedy and disclosed:
+/// sections past the aggregate cap are counted in `omitted_sections`,
+/// never silently dropped, and a partially-funded section reports its
+/// absolute `next_offset` for `lantern_get_source` continuation.
+pub fn plan_sections(content: &str, hits: &[SectionHit], max_bytes: usize) -> SectionPlan {
+    let mut remaining = MAX_SECTION_TOTAL_BYTES;
+    let mut sections = Vec::with_capacity(hits.len());
+    let mut omitted_sections = 0usize;
+    for hit in hits {
+        if remaining == 0 {
+            omitted_sections += 1;
+            continue;
+        }
+        let section = &content[hit.start_byte..hit.end_byte];
+        let span = source_span(section, 0, max_bytes.min(remaining));
+        remaining -= span.text.len();
+        sections.push(SectionOut {
+            hit: hit.clone(),
+            text: span.text,
+            truncated: span.truncated,
+            next_offset: span.next_offset.map(|relative| hit.start_byte + relative),
+        });
+    }
+    let budget_truncated = omitted_sections > 0 || sections.iter().any(|section| section.truncated);
+    SectionPlan {
+        total_bytes: MAX_SECTION_TOTAL_BYTES - remaining,
+        sections,
+        budget_truncated,
+        omitted_sections,
+    }
 }
 
 #[derive(Debug)]
@@ -2322,9 +2504,10 @@ mod tests {
     fn catalog_lists_every_declared_tool() {
         let catalog = tool_catalog();
         let tools = catalog["tools"].as_array().expect("tools array");
-        // 8 memory tools + 4 ACCESS-001 §6 access-administration tools
-        // (set/get/list + the dedicated credential-binding surface).
-        assert_eq!(tools.len(), 12);
+        // 9 memory tools (incl. EW5 lantern_get_section) + 4 ACCESS-001 §6
+        // access-administration tools (set/get/list + the dedicated
+        // credential-binding surface).
+        assert_eq!(tools.len(), 13);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(Tool::from_name(name).is_some(), "unknown tool {name}");
@@ -2732,6 +2915,157 @@ mod tests {
         }))
         .expect("equal bounds allowed");
         assert!(equal.is_some());
+    }
+
+    #[test]
+    fn get_section_parses_and_refuses_blank_or_unbounded_cues() {
+        let parsed = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "  Rollback  Plan "
+        }))
+        .expect("section read");
+        // require_text trims the cue's edges; interior spacing is folded
+        // later by section_heading_key at match time.
+        assert_eq!(parsed.heading, "Rollback  Plan");
+        assert_eq!(parsed.max_bytes, DEFAULT_SECTION_MAX_BYTES);
+
+        let capped = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "Plan",
+            "max_bytes": 64
+        }))
+        .expect("capped section read");
+        assert_eq!(capped.max_bytes, 64);
+
+        for bad in [
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "   "}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "x".repeat(513)}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 0}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 1048577}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1"}),
+        ] {
+            assert!(parse_get_section(&bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn find_sections_matches_folded_headings_and_reports_every_duplicate() {
+        let content = "# Guide\n\nIntro.\n\n## Rollback Plan\n\nFirst rollback body.\n\n\
+                       ### Nested Detail\n\nChild.\n\n## Rollback  Plan\n\nSecond rollback body.\n\n\
+                       ```\n## Rollback Plan\n```\n\n#not-a-heading\n";
+        let hits = find_sections(content, "rollback plan");
+        assert_eq!(hits.len(), 2, "both duplicates, fenced lookalike excluded");
+        assert_eq!(hits[0].level, 2);
+        assert_eq!(hits[0].heading, "Rollback Plan");
+        let first_text = &content[hits[0].start_byte..hits[0].end_byte];
+        assert!(first_text.starts_with("## Rollback Plan"));
+        assert!(first_text.contains("Nested Detail"), "section spans nest");
+        let second_text = &content[hits[1].start_byte..hits[1].end_byte];
+        assert!(second_text.contains("Second rollback body."));
+        assert!(
+            second_text.contains("## Rollback Plan"),
+            "fenced lookalike stays body text, not a hit"
+        );
+
+        assert!(find_sections(content, "No Such Heading").is_empty());
+        assert!(
+            find_sections(content, "Rollback").is_empty(),
+            "exact, not prefix"
+        );
+        assert!(find_sections(content, "   ").is_empty());
+    }
+
+    #[test]
+    fn find_sections_caps_ambiguous_matches() {
+        let mut content = String::new();
+        for index in 0..MAX_SECTION_MATCHES + 4 {
+            content.push_str(&format!(
+                "## Repeat {index}\n\n## Repeat\n\nBody {index}.\n"
+            ));
+        }
+        let hits = find_sections(&content, "repeat");
+        assert_eq!(hits.len(), MAX_SECTION_MATCHES);
+    }
+
+    #[test]
+    fn get_section_refuses_u64_max_bytes_that_would_wrap_on_wasm32() {
+        // 2^32 + 5 wraps to 5 under a naive `as usize` on wasm32; the
+        // u64 range check must refuse it on every target.
+        for value in [4_294_967_301u64, u64::MAX, 1_048_577] {
+            let bad = json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "heading": "Plan",
+                "max_bytes": value
+            });
+            assert!(parse_get_section(&bad).is_err(), "must refuse {value}");
+        }
+        let neg = json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "Plan",
+            "max_bytes": -1
+        });
+        assert!(parse_get_section(&neg).is_err());
+    }
+
+    #[test]
+    fn plan_sections_caps_aggregate_bytes_and_discloses_omissions() {
+        // Eight duplicate headings, each section far larger than the
+        // per-section bound the caller asked for.
+        let mut content = String::new();
+        for index in 0..MAX_SECTION_MATCHES {
+            content.push_str(&format!(
+                "## Repeat\n\n{} {}\n\n",
+                "x".repeat(100_000),
+                index
+            ));
+        }
+        let hits = find_sections(&content, "repeat");
+        assert_eq!(hits.len(), MAX_SECTION_MATCHES);
+        let plan = plan_sections(&content, &hits, 1_048_576);
+        assert!(plan.total_bytes <= MAX_SECTION_TOTAL_BYTES);
+        assert_eq!(
+            plan.total_bytes,
+            plan.sections.iter().map(|s| s.text.len()).sum::<usize>()
+        );
+        assert!(plan.budget_truncated);
+        assert!(plan.omitted_sections > 0);
+        assert_eq!(plan.sections.len() + plan.omitted_sections, hits.len());
+        // The partially-funded section reports an absolute continuation.
+        let cut = plan
+            .sections
+            .iter()
+            .find(|s| s.truncated)
+            .expect("one section is cut by the aggregate cap");
+        let resume = cut.next_offset.expect("absolute resume offset");
+        assert_eq!(resume, cut.hit.start_byte + cut.text.len());
+        assert!(content.is_char_boundary(resume));
+    }
+
+    #[test]
+    fn plan_sections_multibyte_truncation_resumes_on_a_boundary() {
+        // "# Titre\n\n" is 9 bytes; each "é" is two more. A 14-byte cap
+        // requests mid-third-é (bytes 9..14) and must snap back to 13,
+        // with the absolute next_offset landing on the third é.
+        let content = "# Titre\n\néééééééé\n\n# Autre\n\nfin\n";
+        let hits = find_sections(content, "titre");
+        assert_eq!(hits.len(), 1);
+        let plan = plan_sections(content, &hits, 14);
+        assert_eq!(plan.sections.len(), 1);
+        assert!(plan.budget_truncated, "per-section cut is disclosed");
+        let section = &plan.sections[0];
+        assert!(section.truncated);
+        assert_eq!(section.text.len(), 13);
+        assert!(section.text.ends_with('é'));
+        let resume = section.next_offset.expect("resume");
+        assert_eq!(resume, hits[0].start_byte + 13);
+        assert!(content.is_char_boundary(resume));
+        assert!(content[resume..].starts_with('é'));
+        assert_eq!(plan.omitted_sections, 0);
+        assert!(plan.total_bytes <= MAX_SECTION_TOTAL_BYTES);
     }
 
     #[test]

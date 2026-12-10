@@ -20,10 +20,11 @@ use lantern_mcp_core::{
     ClientMsg, CoreError, NamedRecallMatch, PROTOCOL_VERSION, Principal, RecallCandidate,
     RecallKind, SERVER_NAME, SERVER_VERSION, ScoredRecall, Tool, advance_token,
     assemble_context_fallback, assemble_context_with_named, authenticate, canonical_from_millis,
-    classify_d1_error, deterministic_id, domain_refusal_result, escape_like, from_batch_refusal,
-    fuzzy_probe_patterns, load_credentials, merge_belief_payload, parse_client_msg, parse_context,
-    parse_correct, parse_get_source, parse_list_notes, parse_remember, parse_search, parse_why,
-    payload_hash, rank_recall_fuzzy, rank_recall_with_named, recall_source_id,
+    classify_d1_error, deterministic_id, domain_refusal_result, escape_like, find_sections,
+    from_batch_refusal, fuzzy_probe_patterns, load_credentials, merge_belief_payload,
+    parse_client_msg, parse_context, parse_correct, parse_get_section, parse_get_source,
+    parse_list_notes, parse_remember, parse_search, parse_why,
+    payload_hash, plan_sections, rank_recall_fuzzy, rank_recall_with_named, recall_source_id,
     remember_payload_hash, rpc_error, rpc_result, sha256_hex, source_span, tool_catalog,
 };
 use lighting_store_d1 as store;
@@ -571,6 +572,54 @@ async fn call_tool(
                     "next_offset": span.as_ref().and_then(|span| span.next_offset),
                     "truncated": span.as_ref().map(|span| span.truncated).unwrap_or(false)
                 },
+                "scope_hash": scope_hash
+            }))
+        }
+        Tool::GetSection => {
+            let args = parse_get_section(arguments)?;
+            lantern_mcp_core::authorize(principal, tool, Some(&args.scope))?;
+            let scope_hash = lighting_core::scope_hash(&args.scope);
+            // Same scope-confined exact-bytes read as lantern_get_source:
+            // a source with no note in this scope is NotFound, never a
+            // cross-scope oracle. Heading matching runs on the fetched
+            // bytes via the shared native outline parser (mcp-core).
+            let rows = d1_rows(env, &store::source_bytes(&args.source_id, &scope_hash)).await?;
+            let row = rows.first().cloned().ok_or(CoreError::NotFound)?;
+            let content = row
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let hits = find_sections(content, &args.heading);
+            // Aggregate budget lives in mcp-core (pure, unit-tested):
+            // total section text is capped regardless of duplicate count,
+            // cuts and omissions are disclosed, and every next_offset is
+            // absolute in this source for lantern_get_source continuation.
+            let plan = plan_sections(content, &hits, args.max_bytes);
+            let sections: Vec<Value> = plan
+                .sections
+                .iter()
+                .map(|section| {
+                    json!({
+                        "heading": section.hit.heading,
+                        "level": section.hit.level,
+                        "start_byte": section.hit.start_byte,
+                        "end_byte": section.hit.end_byte,
+                        "text": section.text,
+                        "truncated": section.truncated,
+                        "next_offset": section.next_offset,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "source_id": args.source_id,
+                "heading": args.heading,
+                "matches": hits.len(),
+                "match_cap_reached": hits.len() >= lantern_mcp_core::MAX_SECTION_MATCHES,
+                "ambiguous": hits.len() > 1,
+                "budget_truncated": plan.budget_truncated,
+                "omitted_sections": plan.omitted_sections,
+                "total_bytes_returned": plan.total_bytes,
+                "sections": sections,
                 "scope_hash": scope_hash
             }))
         }
@@ -1803,6 +1852,13 @@ mod enrollment_tests {
         assert!(lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&personal)).is_ok());
         assert!(
             lantern_mcp_core::authorize(&principal, Tool::GetSource, Some(&unrelated)).is_err()
+        );
+        // EW5 section retrieval is a scoped READ: same grant as get_source,
+        // refused for an ungranted scope and for the write-only surface.
+        assert!(!Tool::GetSection.is_write());
+        assert!(lantern_mcp_core::authorize(&principal, Tool::GetSection, Some(&personal)).is_ok());
+        assert!(
+            lantern_mcp_core::authorize(&principal, Tool::GetSection, Some(&unrelated)).is_err()
         );
         assert!(lantern_mcp_core::authorize(&principal, Tool::Remember, Some(&personal)).is_err());
         assert_eq!(
