@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-mcp-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "lighting-core",
  "lighting-store-d1",
