@@ -1,0 +1,221 @@
+{
+  "schema": "lantern-ew6-heldout-changed-state-v1",
+  "description": "Held-out comparison for EW6 compact project resumption. Two synthetic states of the SAME project are seeded in isolated stores: the snapshot state a handover document would have been written from, and the live state after that document was written. Fully synthetic; no private workshop content; no agent-availability language.",
+  "why": "A full handover is a document frozen at snapshot time. A bounded resumption envelope is compiled from live state. The held-out claim is that the frozen document keeps asserting stale values as current after the world moved, while the bounded envelope carries the corrected values and reports the retired claim as stale.",
+  "scope": { "project": "ew6-fixture" },
+  "out_of_scope": { "project": "ew6-other-project" },
+  "snapshot_state": {
+    "query": "bounded retrieval goal next",
+    "item_budget": 64,
+    "token_budget": 4000,
+    "sources": [
+      {
+        "id": "note-goal",
+        "title": "ew6/Goal Board.md",
+        "content": "# Goal Board\n\nGoal: finish the bounded retrieval slice with measured evidence.\n\n## Next\n- complete the resumption fixture and record token counts against the baseline.\n"
+      },
+      {
+        "id": "note-state",
+        "title": "ew6/Verified State.md",
+        "content": "# Verified State\n\n## Retrieval\n- bounded retrieval phrase search merged on the easy-wins candidate.\n\n## Limits\n- disclosure of truncation is preserved.\n"
+      }
+    ],
+    "beliefs": [
+      {
+        "reference": "s-goal",
+        "subject_key": "ew6.project",
+        "predicate_key": "goal",
+        "current_value": "finish the bounded retrieval slice with measured evidence",
+        "state": "Active"
+      },
+      {
+        "reference": "s-branch",
+        "subject_key": "ew6.project",
+        "predicate_key": "target_branch",
+        "current_value": "bounded retrieval branch ew6/resumption-fixture at d2e7232",
+        "state": "Active"
+      },
+      {
+        "reference": "s-gate",
+        "subject_key": "ew6.project",
+        "predicate_key": "verified_gate",
+        "current_value": "bounded retrieval candidate gate green at d2e7232",
+        "state": "Active"
+      },
+      {
+        "reference": "s-tool-version",
+        "subject_key": "ew6.toolchain",
+        "predicate_key": "tool_version",
+        "current_value": "bounded retrieval toolchain pinned at 3.3.0",
+        "state": "Active"
+      },
+      {
+        "reference": "s-endpoint",
+        "subject_key": "ew6.collector",
+        "predicate_key": "collector_endpoint",
+        "current_value": "bounded retrieval collector probe /health/live",
+        "state": "Active"
+      }
+    ],
+    "memory_items": [
+      {
+        "kind": "open_loop",
+        "content": "next: compare bounded resumption against the full handover and record bounded retrieval token counts",
+        "source_id": "note-goal",
+        "salience": 0.9
+      },
+      {
+        "kind": "lesson",
+        "content": "lesson: bounded retrieval disclosure must report truncation instead of dropping rows",
+        "source_id": "note-state",
+        "salience": 0.7
+      }
+    ],
+    "bulk": {
+      "beliefs": 40,
+      "content_seed": "bounded retrieval bulk"
+    }
+  },
+  "live_state": {
+    "query": "bounded retrieval goal next",
+    "item_budget": 32,
+    "token_budget": 3000,
+    "sources": [
+      {
+        "id": "note-goal",
+        "title": "ew6/Goal Board.md",
+        "content": "# Goal Board\n\nGoal: finish the bounded retrieval slice with measured evidence.\n\n## Next\n- compare bounded resumption against the full handover and record token counts.\n"
+      },
+      {
+        "id": "note-state",
+        "title": "ew6/Verified State.md",
+        "content": "# Verified State\n\n## Retrieval\n- bounded retrieval phrase search merged on the easy-wins candidate.\n\n## Toolchain\n- bounded retrieval toolchain re-pinned after the tool upgrade.\n"
+      }
+    ],
+    "beliefs": [
+      {
+        "reference": "l-goal",
+        "subject_key": "ew6.project",
+        "predicate_key": "goal",
+        "current_value": "finish the bounded retrieval slice with measured evidence",
+        "state": "Active"
+      },
+      {
+        "reference": "l-branch",
+        "subject_key": "ew6.project",
+        "predicate_key": "target_branch",
+        "current_value": "bounded retrieval branch ew6/resumption-fixture at 5c65dd7",
+        "state": "Active"
+      },
+      {
+        "reference": "l-gate",
+        "subject_key": "ew6.project",
+        "predicate_key": "verified_gate",
+        "current_value": "bounded retrieval candidate gate green at 5c65dd7",
+        "state": "Active"
+      },
+      {
+        "reference": "l-tool-version-retired",
+        "subject_key": "ew6.toolchain",
+        "predicate_key": "tool_version",
+        "current_value": "bounded retrieval toolchain pinned at 3.3.0",
+        "state": "Superseded"
+      },
+      {
+        "reference": "l-tool-version",
+        "subject_key": "ew6.toolchain",
+        "predicate_key": "tool_version",
+        "current_value": "bounded retrieval toolchain pinned at 4.0.1",
+        "state": "Active"
+      },
+      {
+        "reference": "l-endpoint-retired",
+        "subject_key": "ew6.collector",
+        "predicate_key": "collector_endpoint",
+        "current_value": "bounded retrieval collector probe /health/live",
+        "state": "Superseded"
+      },
+      {
+        "reference": "l-endpoint",
+        "subject_key": "ew6.collector",
+        "predicate_key": "collector_endpoint",
+        "current_value": "bounded retrieval collector probe /health/ready",
+        "state": "Active"
+      },
+      {
+        "reference": "l-prerequisite",
+        "subject_key": "ew6.project",
+        "predicate_key": "prerequisite",
+        "current_value": "bounded retrieval prerequisite: run cargo fmt --all before pushing the resumption branch",
+        "state": "Active"
+      }
+    ],
+    "memory_items": [
+      {
+        "kind": "open_loop",
+        "content": "next: push the bounded resumption comparison and report measured token counts",
+        "source_id": "note-goal",
+        "salience": 0.9
+      },
+      {
+        "kind": "lesson",
+        "content": "lesson: bounded retrieval disclosure must report truncation instead of dropping rows",
+        "source_id": "note-state",
+        "salience": 0.7
+      }
+    ]
+  },
+  "out_of_scope_beliefs": [
+    {
+      "reference": "x-other",
+      "subject_key": "ew6.other",
+      "predicate_key": "other_project_value",
+      "current_value": "bounded retrieval does not belong to this project at all",
+      "state": "Active"
+    }
+  ],
+  "out_of_scope_sources": [
+    {
+      "id": "x-note-foreign",
+      "title": "Other Project/Retrieval Notes.md",
+      "content": "# Other Project\n\n## Retrieval\n- bounded retrieval belongs to another project entirely and must never be resumed here.\n"
+    }
+  ],
+  "out_of_scope_memory_items": [
+    {
+      "kind": "open_loop",
+      "content": "next: bounded retrieval belongs to another project entirely; do not resume it here",
+      "source_id": "x-note-foreign",
+      "salience": 0.95
+    },
+    {
+      "kind": "lesson",
+      "content": "lesson: bounded retrieval foreign project must not be resumed in this envelope",
+      "source_id": "x-note-foreign",
+      "salience": 0.9
+    }
+  ],
+  "expect": {
+    "whitelisted_fields": [
+      "goal",
+      "verified_state",
+      "next_actions",
+      "provenance",
+      "prerequisites",
+      "stale"
+    ],
+    "stale_values_in_frozen_handover": ["3.3.0", "/health/live"],
+    "corrected_values_in_live_state": ["4.0.1", "/health/ready"],
+    "required_prerequisite_terms": ["cargo fmt"],
+    "required_next_action_terms": ["resumption"],
+    "reported_stale_refs": ["l-tool-version-retired", "l-endpoint-retired"],
+    "provenance_all_sources": ["note-goal", "note-state"],
+    "out_of_scope_terms": [
+      "does not belong to this project",
+      "another project entirely",
+      "foreign project must not be resumed"
+    ],
+    "min_token_reduction_ratio": 2,
+    "note": "stale_values_in_frozen_handover must still be present in the handover text taken from the snapshot state, and must be absent from the bounded envelope's verified state. This is the correctness claim, not a recall claim."
+  }
+}

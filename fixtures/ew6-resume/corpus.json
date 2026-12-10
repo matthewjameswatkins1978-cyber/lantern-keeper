@@ -1,0 +1,82 @@
+{
+  "format": "lanternbench-ew6-resume-v1",
+  "description": "Synthetic fresh-session resumption scenario for LK-EW6 preparation. Fully synthetic; no private workshop content; deliberately contains NO agent-availability language so a whitelist-closed envelope can be proven incapable of inferring live agent status.",
+  "scope": { "project": "ew6-fixture" },
+  "query": "bounded retrieval goal next",
+  "sources": [
+    {
+      "id": "note-goal",
+      "title": "ew6/Goal Board.md",
+      "content": "# Goal Board\n\nGoal: finish the bounded retrieval slice with measured evidence.\n\n## Next\n- complete the resumption fixture and record token counts against the baseline.\n"
+    },
+    {
+      "id": "note-state",
+      "title": "ew6/Verified State.md",
+      "content": "# Verified State\n\n- bounded phrase search merged on the easy-wins candidate.\n- export mirror completeness preserved.\n"
+    }
+  ],
+  "beliefs": [
+    {
+      "reference": "b-goal",
+      "subject_key": "ew6.project",
+      "predicate_key": "goal",
+      "current_value": "finish the bounded retrieval slice with measured evidence",
+      "state": "Active"
+    },
+    {
+      "reference": "b-branch",
+      "subject_key": "ew6.project",
+      "predicate_key": "target_branch",
+      "current_value": "ew6/resumption-fixture - the bounded retrieval candidate branch",
+      "state": "Active"
+    },
+    {
+      "reference": "b-verified",
+      "subject_key": "ew6.project",
+      "predicate_key": "verified_gate",
+      "current_value": "combined candidate gate green at 5b89232 for the bounded retrieval slice",
+      "state": "Active"
+    },
+    {
+      "reference": "b-stale-deadline",
+      "subject_key": "ew6.project",
+      "predicate_key": "old_deadline",
+      "current_value": "ship on the superseded november date",
+      "state": "Superseded"
+    }
+  ],
+  "memory_items": [
+    {
+      "kind": "open_loop",
+      "content": "next: record envelope token counts against the baseline",
+      "source_id": "note-goal",
+      "salience": 0.9
+    },
+    {
+      "kind": "lesson",
+      "content": "lesson: disclose truncation instead of dropping rows silently",
+      "source_id": "note-state",
+      "salience": 0.7
+    },
+    {
+      "kind": "idea",
+      "content": "idea: keep the resume envelope whitelist closed",
+      "source_id": null,
+      "salience": 0.5
+    }
+  ],
+  "bulk": {
+    "beliefs": 40,
+    "items": 8,
+    "content_seed": "retrieval knowledge"
+  },
+  "expect": {
+    "goal_predicate": "goal",
+    "verified_predicates": ["target_branch", "verified_gate"],
+    "stale_predicate": "old_deadline",
+    "next_marker": "record envelope token counts",
+    "provenance_source": "note-goal",
+    "whitelisted_fields": ["goal", "verified_state", "next_actions", "provenance", "stale"],
+    "availability_terms": ["agent_online", "agent_offline", "status_running", "worker_idle", "session_busy"]
+  }
+}
