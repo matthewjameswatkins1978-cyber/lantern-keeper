@@ -14,7 +14,7 @@ preparing this manifest.
 |---|---|---|
 | Preparation base (master) | `419ddaf` (#49 cleanup merged) | merged |
 | LK-14 adaptive lesson predicate (#46) | `663d198` in master | merged |
-| EW6 trusted scoped soft memory (#47) | pending Lucy integration | OPEN at preparation |
+| EW6 trusted scoped soft memory (#47) | head `fe4d0b7` on base `419ddaf`, CI fully green (rust + public-image), MERGEABLE at preparation | merge commit TBD — record it here at merge; do not deploy from the head SHA |
 | Cloud deploy workflow hardening (#48) | `79a9dc5` head at preparation | OPEN, CI pending at preparation |
 | This manifest + version bump | this branch | prepared |
 
