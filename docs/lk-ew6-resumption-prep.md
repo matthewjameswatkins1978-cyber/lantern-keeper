@@ -97,3 +97,42 @@ bulk fixture (observed 13.4%).
   unproven (the contract's fresh-session cross-model test is a later step and
   must never infer live agent availability).
 - Envelope JSON is a candidate shape, not an accepted API.
+
+## Held-out comparison after live change (second slice)
+
+Added `crates/lighting-service/tests/ew6_heldout_resumption.rs` with
+`fixtures/ew6-resume/heldout-changed-state.json`. Two states of the same project
+are seeded in isolated stores: the state a handover document would have been
+written from, and live state after a tool upgrade and an endpoint change, with
+retired claims retained as superseded history and one belief belonging to a
+different project.
+
+Three arms are compiled through existing code, then reported:
+
+| arm | what it is | recorded defect |
+| --- | --- | --- |
+| A | frozen handover text from snapshot state (`compile_context`) | still asserts the two retired values as current |
+| B | `compile_context_scoped` over live state | correct scope and stale reporting, but `soft_memories = 0`: the scoped entry point passes `memories: Vec::new()`, so no lessons, prerequisites or next action |
+| C | `compile_context` over live state | carries the soft-memory lane, but scope only boosts a match, so the other project's belief entered the pack |
+
+Recorded run (`--nocapture`):
+
+```
+armA_frozen_handover tokens=1896 asserts_retired_values=2
+armB_scoped current_beliefs=6 soft_memories=0 open_loops=0
+armC_unscoped current_beliefs=7 soft_memories=2 out_of_scope_leaked=["does not belong to this project"]
+composed_envelope tokens=357 ratio=5.31 verified_items=4 stale_reported=2 prerequisites=1 next_actions=1
+```
+
+The bounded envelope is therefore **composed** in the harness: beliefs and stale
+reporting from B, the soft-memory lane from C. Gated: corrected values present,
+retired values absent, one value per predicate, retired records reported as
+stale, prerequisites and next action present, provenance resolving to seeded
+sources, no out-of-scope belief, and at least a 2x token reduction (observed
+5.31x). The two arm defects above are printed, never required, so a future
+improvement cannot fail this run.
+
+Productisation finding: **neither existing entry point is sufficient on its own**
+for compact resumption. A scoped compile that also carries the soft-memory lane
+is the missing capability; it is a production change and needs its own reviewed
+slice.
