@@ -44,6 +44,9 @@ use uuid::Uuid;
 const HOLDER: &str = "holder-alpha";
 const FAILURE: &str = "deploy-gate-revert";
 const PREREQUISITE: &str = "release-candidate";
+/// The attribution recorded on the evidence records this file captures. A
+/// declared attribution must match it, so prose alone cannot verify an outcome.
+const ATTRIBUTION: &str = "matthew";
 
 fn test_path() -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -151,7 +154,7 @@ fn applicability(handle: Option<&str>) -> LessonApplicability {
         exceptions: Vec::new(),
         verified_outcome: Some("pinned rollback restored traffic".to_owned()),
         outcome_evidence: handle.map(|handle| OutcomeEvidence {
-            attributed_to: "release-receipt".to_owned(),
+            attributed_to: ATTRIBUTION.to_owned(),
             evidence_handle: handle.to_owned(),
         }),
         revision: 1,
@@ -256,6 +259,10 @@ async fn applicability_survives_the_compile_boundary()
     assert_eq!(check.resolved_kind.as_deref(), Some("memory_item"));
     assert_eq!(check.evidence_handle, first_handle);
     assert_eq!(check.unverified_reason, None);
+    assert!(
+        decision.included,
+        "a lesson that reached soft_memories must be marked included: {decision:?}"
+    );
     assert!(
         pack.soft_memories
             .iter()
@@ -442,6 +449,189 @@ async fn verification_budget_stops_claims_it_did_not_check()
         pack.lesson_decisions.len(),
         offered,
         exhausted
+    );
+    Ok(())
+}
+
+/// Only a record that can carry the outcome may evidence it.
+///
+/// The boundary resolves handles inside this pack's own authorized evidence, so
+/// a lesson must not be able to satisfy its own claim: not by citing another
+/// structured lesson (a second claim is not an outcome record), not by naming a
+/// record whose recorded attribution contradicts the assertion, and not by
+/// leaving attribution blank. `source`/`episode` references resolve provenance
+/// only, and are labelled as such rather than trusted as an outcome.
+///
+/// This file also separates eligibility from inclusion: a lesson the predicate
+/// and boundary accept but the token budget then drops is reported as
+/// `offered: true, included: false`, never as an offer the reader never saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_must_be_a_bound_outcome_record()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = harness().await?;
+    let authorised = scope(&[("project", "binding")]);
+    let receipt = capture_evidence(&harness, authorised.clone(), "release receipt").await?;
+    let receipt_handle = format!("memory_item:{}", receipt.id);
+
+    // A second structured lesson is another claim, not an outcome record.
+    let other_lesson = capture_lesson(
+        &harness,
+        authorised.clone(),
+        "lesson: an unrelated claim with no outcome",
+        applicability(None),
+    )
+    .await?;
+    let other_handle = format!("memory_item:{}", other_lesson.id);
+
+    let cites_lesson = capture_lesson(
+        &harness,
+        authorised.clone(),
+        "lesson: cites another lesson as its outcome",
+        applicability(Some(&other_handle)),
+    )
+    .await?;
+    let mut mismatched_applicability = applicability(Some(&receipt_handle));
+    mismatched_applicability.outcome_evidence = Some(OutcomeEvidence {
+        attributed_to: "release-receipt".to_owned(),
+        evidence_handle: receipt_handle.clone(),
+    });
+    let mismatched = capture_lesson(
+        &harness,
+        authorised.clone(),
+        "lesson: attributes the outcome to a handle nobody recorded",
+        mismatched_applicability,
+    )
+    .await?;
+    let mut unattributed_applicability = applicability(Some(&receipt_handle));
+    unattributed_applicability.outcome_evidence = Some(OutcomeEvidence {
+        attributed_to: "   ".to_owned(),
+        evidence_handle: receipt_handle.clone(),
+    });
+    // A lesson that leaves attribution blank never reaches the boundary: capture
+    // refuses it, so no unattributed outcome claim can be stored at all.
+    let unattributed = capture_lesson(
+        &harness,
+        authorised.clone(),
+        "lesson: leaves the outcome unattributed",
+        unattributed_applicability,
+    )
+    .await;
+    let refusal = unattributed
+        .err()
+        .ok_or("blank outcome attribution must be refused at capture")?;
+    assert!(
+        refusal.to_string().contains("blank"),
+        "an unattributed outcome claim is refused at capture: {refusal}"
+    );
+    let eligible_lesson = capture_lesson(
+        &harness,
+        authorised.clone(),
+        "lesson: pin the rollback target before touching traffic",
+        applicability(Some(&receipt_handle)),
+    )
+    .await?;
+
+    let pack = harness
+        .service
+        .compile_context_scoped(request(
+            authorised.clone(),
+            Some(HOLDER),
+            Some(task_context(Some(FAILURE))),
+            16,
+        ))
+        .await?;
+
+    for (memory, expected) in [
+        (&cites_lesson, "cites another structured lesson"),
+        (&mismatched, "does not match the attribution recorded"),
+    ] {
+        let decision = pack
+            .lesson_decisions
+            .iter()
+            .find(|decision| decision.memory_item_id == memory.id.to_string())
+            .ok_or("every structured lesson must be disclosed with a reason")?;
+        assert!(
+            !decision.offered,
+            "a lesson must not evidence its outcome out of band: {decision:?}"
+        );
+        match decision.blocked.as_ref() {
+            Some(LessonBlocked::OutcomeEvidenceUnverified { detail }) => assert!(
+                detail.contains(expected),
+                "expected detail containing {expected:?}, got {detail:?}"
+            ),
+            other => panic!("expected OutcomeEvidenceUnverified, got {other:?}"),
+        }
+        assert!(
+            !decision.included,
+            "a blocked lesson is not included either: {decision:?}"
+        );
+    }
+
+    let eligible = pack
+        .lesson_decisions
+        .iter()
+        .find(|decision| decision.memory_item_id == eligible_lesson.id.to_string())
+        .ok_or("the bound-attribution lesson must be disclosed")?;
+    assert!(
+        eligible.offered && eligible.included,
+        "a lesson whose attribution matches the record is offered and included: {eligible:?}"
+    );
+    assert!(
+        pack.soft_memories
+            .iter()
+            .any(|memory| memory.id == eligible_lesson.id),
+        "the included lesson must appear in soft_memories"
+    );
+
+    // Eligibility is decided before selection, so a budget can accept a lesson
+    // and then not select it. A lesson whose own text cannot fit the token
+    // budget must still be disclosed as eligible-but-not-included rather than
+    // rounded up into an offer the reader never received.
+    let oversized = capture_lesson(
+        &harness,
+        authorised.clone(),
+        &format!(
+            "lesson: pin the rollback target before touching traffic {}",
+            "detail ".repeat(4_000)
+        ),
+        applicability(Some(&receipt_handle)),
+    )
+    .await?;
+    let mut tight = request(
+        authorised,
+        Some(HOLDER),
+        Some(task_context(Some(FAILURE))),
+        16,
+    );
+    tight.token_budget = 128;
+    let pack = harness.service.compile_context_scoped(tight).await?;
+    let decision = pack
+        .lesson_decisions
+        .iter()
+        .find(|decision| decision.memory_item_id == oversized.id.to_string())
+        .ok_or("the oversized lesson must still be disclosed")?;
+    assert!(
+        decision.offered,
+        "the predicate and the boundary both accept it: {decision:?}"
+    );
+    assert!(
+        !decision.included,
+        "a lesson that cannot fit the token budget is not included: {decision:?}"
+    );
+    assert!(
+        decision.blocked.is_none(),
+        "a budget exclusion is not an evidence block: {decision:?}"
+    );
+    assert!(
+        !pack
+            .soft_memories
+            .iter()
+            .any(|memory| memory.id == oversized.id),
+        "a lesson excluded by the budget must not appear in soft_memories: {:?}",
+        pack.soft_memories
+            .iter()
+            .map(|memory| memory.id.to_string())
+            .collect::<Vec<_>>()
     );
     Ok(())
 }

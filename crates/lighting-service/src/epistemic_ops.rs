@@ -1893,7 +1893,12 @@ struct EvidenceSet<'a> {
     claim_ids: BTreeSet<&'a str>,
     /// belief id -> (recorded stale, still recorded current)
     beliefs: &'a BTreeMap<String, (bool, bool)>,
-    memory_item_ids: BTreeSet<String>,
+    /// memory item id -> (is itself a structured lesson, recorded attribution)
+    memory_items: BTreeMap<String, (bool, Vec<String>)>,
+    /// recorded attribution handles, keyed by `<kind>:<id>`; a declared
+    /// attribution must match one of these, so free caller text cannot
+    /// manufacture a verified outcome.
+    attributions: BTreeMap<String, Vec<String>>,
     source_ids: &'a BTreeSet<String>,
     episode_ids: &'a BTreeSet<String>,
 }
@@ -1926,7 +1931,8 @@ fn verify_outcome_evidence(
         unverified_reason: None,
     };
     let handle = declared.evidence_handle.trim();
-    if declared.attributed_to.trim().is_empty() {
+    let attribution = declared.attributed_to.trim().to_owned();
+    if attribution.is_empty() {
         check.unverified_reason =
             Some("outcome evidence is not attributed to any actor or receipt".to_owned());
         return check;
@@ -1939,12 +1945,18 @@ fn verify_outcome_evidence(
     };
     let kind = kind.trim().to_ascii_lowercase();
     let id = id.trim();
+    let bind = |kind: &str, recorded: &[String]| -> Option<String> {
+        bind_attribution(&attribution, handle, kind, recorded)
+    };
     let reason = match kind.as_str() {
-        "claim" => (!evidence.claim_ids.contains(id)).then(|| {
-            format!("evidence handle '{handle}' does not resolve to a claim in this corpus")
-        }),
+        "claim" => match evidence.claim_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to a claim in this corpus"
+            )),
+            true => bind("claim", recorded_attribution(evidence, handle)),
+        },
         "belief" => match evidence.beliefs.get(id) {
-            Some((false, true)) => None,
+            Some((false, true)) => bind("belief", recorded_attribution(evidence, handle)),
             Some((true, _)) => Some(format!(
                 "evidence handle '{handle}' resolves to a belief recorded as stale"
             )),
@@ -1962,15 +1974,37 @@ fn verify_outcome_evidence(
                 "evidence handle '{handle}' cites the lesson itself"
             ))
         }
-        "memory_item" => (!evidence.memory_item_ids.contains(id)).then(|| {
-            format!("evidence handle '{handle}' does not resolve to a memory item in this corpus")
-        }),
-        "source" => (!evidence.source_ids.contains(id)).then(|| {
-            format!("evidence handle '{handle}' does not resolve to a source in this corpus")
-        }),
-        "episode" => (!evidence.episode_ids.contains(id)).then(|| {
-            format!("evidence handle '{handle}' does not resolve to an episode in this corpus")
-        }),
+        "memory_item" => match evidence.memory_items.get(id) {
+            None => Some(format!(
+                "evidence handle '{handle}' does not resolve to a memory item in this corpus"
+            )),
+            // Indirect self-attestation: a second structured lesson is another
+            // claim, not an outcome record, so citing one proves nothing about
+            // the outcome this lesson asserts.
+            Some((true, _)) => Some(format!(
+                "evidence handle '{handle}' cites another structured lesson, which is a claim rather than an outcome record"
+            )),
+            Some((false, recorded)) => bind("memory_item", recorded),
+        },
+        // A source or episode reference establishes where a record came from.
+        // It is reference resolution, not a verified outcome, and is labelled
+        // as such rather than trusted.
+        "source" => match evidence.source_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to a source in this corpus"
+            )),
+            true => Some(format!(
+                "evidence handle '{handle}' resolves to a source, which records provenance rather than an outcome"
+            )),
+        },
+        "episode" => match evidence.episode_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to an episode in this corpus"
+            )),
+            true => Some(format!(
+                "evidence handle '{handle}' resolves to an episode, which records provenance rather than an outcome"
+            )),
+        },
         other => Some(format!(
             "evidence handle kind '{other}' cannot be verified at the compile boundary"
         )),
@@ -1980,6 +2014,74 @@ fn verify_outcome_evidence(
         None => check.resolved_kind = Some(kind),
     }
     check
+}
+
+/// The attribution handles recorded on a memory item, owner first.
+fn memory_attribution(memory: &MemoryItem) -> Vec<String> {
+    let mut handles = Vec::new();
+    for candidate in [
+        memory.originator_actor_id.clone(),
+        memory.transmitter_actor_id.clone(),
+        memory.holder_actor_id.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique(&mut handles, candidate);
+    }
+    handles
+}
+
+/// The attribution handles recorded on a claim, originator first.
+fn claim_attribution(claim: &Claim) -> Vec<String> {
+    let mut handles = Vec::new();
+    push_unique(&mut handles, claim.originator_actor_id.clone());
+    for candidate in [
+        claim.transmitter_actor_id.clone(),
+        claim.holder_actor_id.clone(),
+        Some(claim.speaker_actor_id.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique(&mut handles, candidate);
+    }
+    handles
+}
+
+/// The attribution handles recorded on a resolved evidence record.
+fn recorded_attribution<'a>(evidence: &'a EvidenceSet<'_>, handle: &str) -> &'a [String] {
+    evidence
+        .attributions
+        .get(handle)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Bind a declared attribution to the attribution recorded on the resolved
+/// record.
+///
+/// The lesson author's text alone is not evidence: when nothing recorded on the
+/// resolved record matches it, the handle is unattributed resolution rather
+/// than a verified outcome. A record that declares no attribution can never be
+/// used as outcome evidence, because there is nothing to bind it to.
+fn bind_attribution(
+    declared: &str,
+    handle: &str,
+    kind: &str,
+    recorded: &[String],
+) -> Option<String> {
+    if recorded.is_empty() {
+        return Some(format!(
+            "evidence handle '{handle}' resolves to a {kind} that declares no attribution"
+        ));
+    }
+    if recorded.iter().any(|candidate| candidate == declared) {
+        return None;
+    }
+    Some(format!(
+        "attribution '{declared}' does not match the attribution recorded on '{handle}'"
+    ))
 }
 
 fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
@@ -2067,13 +2169,42 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             episode_evidence.insert(episode_id.clone());
         }
     }
+    // Attribution is bound from the records themselves, never from lesson prose:
+    // a declared attribution that matches nothing recorded on the resolved
+    // record cannot turn a reference into a verified outcome.
+    let memory_evidence: BTreeMap<String, (bool, Vec<String>)> = all_memories
+        .iter()
+        .map(|memory| {
+            (
+                memory.id.to_string(),
+                (
+                    memory.lesson_applicability.is_some(),
+                    memory_attribution(memory),
+                ),
+            )
+        })
+        .collect();
+    let mut attributions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for claim in &claims {
+        attributions.insert(format!("claim:{}", claim.id), claim_attribution(claim));
+    }
+    for memory in &all_memories {
+        attributions.insert(
+            format!("memory_item:{}", memory.id),
+            memory_attribution(memory),
+        );
+    }
+    for (_, _, belief) in &belief_candidates {
+        attributions.insert(
+            format!("belief:{}", belief.id),
+            vec![belief.holder_key.clone()],
+        );
+    }
     let evidence = EvidenceSet {
         claim_ids: claims.iter().map(|claim| claim.id.as_str()).collect(),
         beliefs: &belief_evidence,
-        memory_item_ids: all_memories
-            .iter()
-            .map(|memory| memory.id.to_string())
-            .collect(),
+        memory_items: memory_evidence,
+        attributions,
         source_ids: &source_evidence,
         episode_ids: &episode_evidence,
     };
@@ -2118,6 +2249,7 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             lesson_decisions.push(LessonOfferDecision {
                 memory_item_id,
                 offered: false,
+                included: false,
                 verdict: None,
                 blocked: Some(LessonBlocked::UnauthorizedRead),
                 outcome_evidence: None,
@@ -2129,6 +2261,7 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             lesson_decisions.push(LessonOfferDecision {
                 memory_item_id,
                 offered: false,
+                included: false,
                 verdict: Some(verdict),
                 blocked: None,
                 outcome_evidence: None,
@@ -2166,6 +2299,7 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         lesson_decisions.push(LessonOfferDecision {
             memory_item_id,
             offered,
+            included: false,
             verdict: Some(verdict),
             blocked,
             outcome_evidence: check,
@@ -2276,6 +2410,19 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             selected_memories.push(memory);
             estimated_token_usage = estimated_token_usage.saturating_add(item_tokens);
         }
+    }
+
+    // `offered` is eligibility, decided before selection; `included` is what the
+    // reader actually receives. A lesson dropped by an item or token budget is
+    // reported as eligible-but-not-included rather than silently omitted or
+    // claimed as offered.
+    let included_lesson_ids: BTreeSet<String> = selected_memories
+        .iter()
+        .filter(|memory| memory.lesson_applicability.is_some())
+        .map(|memory| memory.id.to_string())
+        .collect();
+    for decision in &mut lesson_decisions {
+        decision.included = included_lesson_ids.contains(&decision.memory_item_id);
     }
 
     let selected_ids = selected_beliefs

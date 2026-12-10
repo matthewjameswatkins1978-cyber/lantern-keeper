@@ -627,9 +627,18 @@ pub const MAX_RETIRED_VALUE_CHARS: usize = 512;
 pub struct LessonOfferDecision {
     pub memory_item_id: String,
     /// True only when the predicate returned `Applicable` *and* the handle
-    /// check verified. This is the sole path by which a structured lesson
-    /// reaches `soft_memories`.
+    /// check verified: the lesson is *eligible* for this pack.
+    ///
+    /// Eligibility is decided before item/token selection, so this flag alone
+    /// never claims the lesson reached the reader; [Self::included] is the
+    /// selection outcome. Both are disclosed so a pack can never report an
+    /// offer that no reader ever saw.
     pub offered: bool,
+    /// True only when this lesson actually appears in `soft_memories` after
+    /// item and token selection. An eligible lesson dropped by a budget is
+    /// `offered: true, included: false` rather than a silent omission.
+    #[serde(default)]
+    pub included: bool,
     /// Typed predicate verdict, when the predicate was consulted at all.
     #[serde(default)]
     pub verdict: Option<ApplicabilityVerdict>,
@@ -662,7 +671,9 @@ pub struct OutcomeEvidenceCheck {
     pub evidence_handle: String,
     /// Who or what the outcome is attributed to, as declared.
     pub attributed_to: String,
-    /// Evidence kind the handle resolved to (`source`), when it verified.
+    /// Evidence kind the handle resolved to (`claim`, `belief` or
+    /// `memory_item`), when it verified. A `source` or `episode` handle
+    /// resolves provenance only and never verifies an outcome.
     #[serde(default)]
     pub resolved_kind: Option<String>,
     /// Why the handle did not verify; `None` means verified.
