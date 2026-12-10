@@ -142,6 +142,7 @@ async fn seed() -> Result<Ready, Box<dyn std::error::Error + Send + Sync>> {
         let stored = service
             .remember_soft(MemoryItemRequest {
                 kind: kind_of(item["kind"].as_str().expect("kind")),
+                lesson_applicability: None,
                 content: item["content"].as_str().expect("content").to_owned(),
                 source_id: None,
                 episode_id: linked.then(|| episode.id().as_str().to_owned()),
@@ -173,6 +174,7 @@ async fn seed() -> Result<Ready, Box<dyn std::error::Error + Send + Sync>> {
         let stored = service
             .remember_soft(MemoryItemRequest {
                 kind: MemoryItemKind::Lesson,
+                lesson_applicability: None,
                 content: format!("bounded retrieval cap filler for {reference}"),
                 source_id: None,
                 episode_id: None,
@@ -430,6 +432,7 @@ async fn run_authorization_gates() -> Result<(), Box<dyn std::error::Error + Sen
             service
                 .compile_context_scoped(ContextCompileRequest {
                     query: "bounded retrieval lesson".to_owned(),
+                    task_context: None,
                     actor,
                     project_hints: Vec::new(),
                     scope,

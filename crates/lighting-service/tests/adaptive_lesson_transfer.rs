@@ -269,6 +269,7 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
         let pack = service
             .compile_context(ContextCompileRequest {
                 query: task.query.clone(),
+                task_context: None,
                 actor: Some("lk13-harness".to_owned()),
                 project_hints: Vec::new(),
                 scope: BTreeMap::new(),

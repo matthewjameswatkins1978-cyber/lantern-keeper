@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use lighting_core::{
-    Belief, Claim, DimensionDefinition, Frame, GraphRelation, MemoryItem, MemoryItemKind,
-    PredicateDefinition, PredicateDefinitionStatus, PredicateStatus, Stance, TrustClass,
+    Belief, Claim, DimensionDefinition, Frame, GraphRelation, LessonApplicability, MemoryItem,
+    MemoryItemKind, PredicateDefinition, PredicateDefinitionStatus, PredicateStatus, Stance,
+    TrustClass,
 };
 use serde::{Deserialize, Serialize};
 
@@ -155,6 +156,10 @@ pub struct MemoryItemRequest {
     /// Holders explicitly granted read access in addition to the owner.
     #[serde(default)]
     pub visible_to_holders: Vec<String>,
+    /// Structured lesson applicability (LK-14). Omitted means an unstructured
+    /// record: no applicability claim is made and the predicate is not consulted.
+    #[serde(default)]
+    pub lesson_applicability: Option<LessonApplicability>,
     #[serde(default = "default_salience")]
     pub salience: f32,
 }
@@ -184,6 +189,32 @@ pub struct ContextCompileRequest {
     pub item_budget: usize,
     #[serde(default = "default_context_token_budget")]
     pub token_budget: usize,
+    /// Structured task context the caller declares for lesson applicability.
+    /// Omitted means no structured lesson can be offered as `Applicable`: the
+    /// predicate fails closed on undeclared context rather than inferring it
+    /// from the query text.
+    #[serde(default)]
+    pub task_context: Option<CompileTaskContext>,
+}
+
+/// Structured task context a caller declares for lesson applicability
+/// (LK-14 / EW6 PR-B). The task cue is the compile `query`; everything the
+/// predicate reads must be declared here rather than inferred from prose.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompileTaskContext {
+    /// Tool in use, when the task declares one.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// Exact declared tool version, when the tool is version-pinned.
+    #[serde(default)]
+    pub tool_version: Option<String>,
+    /// The observed failure code, when a failure has actually been observed.
+    /// Absence is unknown, not a match.
+    #[serde(default)]
+    pub observed_failure: Option<String>,
+    /// Facts the task declares as met.
+    #[serde(default)]
+    pub facts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
