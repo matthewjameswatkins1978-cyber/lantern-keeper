@@ -36,7 +36,7 @@ until that rebase is recorded here.
   verifies the outcome-evidence handle, including rejecting self-citation.
   Limitation stated in #51: `retired_records` carries the retired value but
   has no test yet.)
-- **Cloud deploy pipeline (#48, pending):** migrations before deploy with a
+- **Cloud deploy pipeline (#48, merged):** migrations before deploy with a
   never-downgrade 0001 guard and known-schema-state rejection; durable
   backup gate before remote migration; deployments-list active-traffic
   pinning with compare-before-restore rollback and post-rollback
