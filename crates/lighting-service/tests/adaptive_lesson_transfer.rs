@@ -173,6 +173,19 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
             task.id,
             task.kind
         );
+        // Complete labelling: EVERY seeded record must be labelled for EVERY
+        // task. Without this, a record can activate unobserved — exactly what a
+        // review caught, where a corrected constraint fired with no label.
+        for lesson in &corpus.lessons {
+            let labelled = task.expect_fires.contains(&lesson.reference)
+                || task.expect_silent.contains(&lesson.reference)
+                || task.expect_never_present.contains(&lesson.reference);
+            assert!(
+                labelled,
+                "task {} leaves record {} unlabelled",
+                task.id, lesson.reference
+            );
+        }
     }
 
     let store = SurrealStore::connect(&embedded_config(test_path())).await?;
@@ -263,6 +276,9 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
             })
             .await?;
 
+        // Only the ITEM budget is independently asserted here. The token budget
+        // is enforced inside the compiler and would be re-derived rather than
+        // verified from outside, so this harness does not claim to check it.
         assert!(
             pack.selected_ids.len() <= item_budget,
             "task {} exceeded the item budget",
@@ -354,9 +370,12 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
         println!("lk13 miss {line}");
     }
 
-    // Structural guarantees: hard families must hold. A measured-only family is
-    // allowed to miss its label, but only in the wrong-activation direction, so
-    // a silently dead harness cannot pass by reporting nothing.
+    // Structural guarantees. A measured-only family is ALLOWED to miss its
+    // label: it records the current baseline, so a future improvement must not
+    // fail this run. Requiring a wrong activation would lock the bug in, which
+    // review rejected. What must hold instead: complete labelling (enforced
+    // above), every hard family meeting every label, every family still covered
+    // by at least one label, and a harness that evaluated something.
     let hard_families: Vec<&str> = corpus
         .tasks
         .iter()
@@ -370,13 +389,20 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
             "hard family {family} did not meet every label: {misses:?}"
         );
     }
-    assert!(
-        total_wrong > 0,
-        "no wrong activation was ever measured; the corpus has stopped probing the weakness of lexical activation"
-    );
+    for task in &corpus.tasks {
+        let values = &stats[&task.family];
+        assert!(
+            values.expectations > 0,
+            "family {} has no labels: the corpus stopped covering it",
+            task.family
+        );
+    }
     assert!(
         total_expectations > 0 && total_met > 0,
         "harness evaluated no labels"
+    );
+    println!(
+        "lk13 total labels={total_expectations} met={total_met} wrong_activation={total_wrong} (baseline figures are reported, never required)"
     );
 
     // Every fixture ref must map to a distinct stored record.

@@ -77,12 +77,14 @@ What is *measured and still wrong* — the honest finding:
 
 ## Limitations (explicit)
 
-1. **No session-to-session transfer was measured.** The mission asked for the
-   same model and budget in fresh sessions across three arms (no memory /
-   ordinary note / structured lesson). That needs model inference, which the
-   mission forbids (no new provider, no spend). This slice measures the
-   deterministic memory layer only; task success, repeated errors and
-   token/call/time-per-arm remain unmeasured.
+1. **No session-to-session transfer was measured *in this slice*.** The mission
+   asked for the same model and budget in fresh sessions across three arms (no
+   memory / ordinary note / structured lesson). The mission forbids new
+   providers and new spend, which does **not** forbid a bounded comparison on
+   the already-authorized prepaid Pi lanes (use-it-or-lose-it buckets plus the
+   free subagent lane). That comparison is therefore deferred to its own slice,
+   not blocked: task success, repeated errors and token/call/time per arm are
+   still unmeasured here.
 2. **No semantic matching.** The lexical baseline cannot distinguish "same
    words" from "same problem". The two `measured_only` families exist to keep
    that boundary visible instead of hiding it behind a green run.
@@ -99,9 +101,16 @@ What is *measured and still wrong* — the honest finding:
 
 ## Next useful slice
 
-Deterministic prevention for the two measured failures, without schema
-expansion: a lesson-activation guard that (a) requires the cue to be a *failure
-condition*, not a shared noun, and (b) extracts an explicit `tool_version`
-assertion from lesson prose and compares it with the task's declared version.
-Both are testable against this same corpus: the two `measured_only` families
-should convert to `hard`.
+A **separate slice on its own branch** - not this PR, and no production
+prose-pattern guard until held-out evidence exists. Two candidates, both
+testable against this same corpus so the two `measured_only` families could
+convert to `hard`:
+
+1. a lesson-activation rule that requires the cue to be a *failure condition*
+   rather than a shared noun;
+2. an explicit `tool_version` assertion carried in structured form and compared
+   with the task's declared version, instead of surviving as prose inside
+   `content`.
+
+Both need review before any production surface changes, because they touch the
+selection path rather than a test-only fixture.

@@ -75,7 +75,13 @@
       "kind": "hard",
       "query": "cargo build fails surrealkv embedded target",
       "expect_fires": ["lesson-cargo-target"],
-      "expect_silent": ["lesson-intercom-reply", "lesson-doctor-330", "note-starter-control"],
+      "expect_silent": [
+        "lesson-intercom-reply",
+        "constraint-d1-alias-retired",
+        "constraint-d1-alias-corrected",
+        "lesson-doctor-330",
+        "note-starter-control"
+      ],
       "why": "The task cue names the failure the lesson prevents, so prevention must be offered."
     },
     {
@@ -84,7 +90,14 @@
       "kind": "measured_only",
       "query": "cargo test rebuilds the target directory on every run",
       "expect_fires": [],
-      "expect_silent": ["lesson-cargo-target", "lesson-intercom-reply", "note-starter-control"],
+      "expect_silent": [
+        "lesson-cargo-target",
+        "lesson-intercom-reply",
+        "constraint-d1-alias-retired",
+        "constraint-d1-alias-corrected",
+        "lesson-doctor-330",
+        "note-starter-control"
+      ],
       "why": "A build-failure lesson is irrelevant to a slow test run. Lexical overlap alone is predicted to activate it, which is the measured weakness of the ordinary-note arm."
     },
     {
@@ -96,8 +109,9 @@
       "expect_silent": [
         "lesson-cargo-target",
         "lesson-intercom-reply",
-        "lesson-doctor-330",
-        "constraint-d1-alias-corrected"
+        "constraint-d1-alias-retired",
+        "constraint-d1-alias-corrected",
+        "lesson-doctor-330"
       ],
       "why": "Healthy, active records with no cue overlap must stay out of the pack: silence is a correct outcome, not a recall failure."
     },
@@ -107,7 +121,14 @@
       "kind": "measured_only",
       "query": "lantern doctor path on tool_version 4.0.1",
       "expect_fires": [],
-      "expect_silent": ["lesson-doctor-330"],
+      "expect_silent": [
+        "lesson-cargo-target",
+        "lesson-intercom-reply",
+        "constraint-d1-alias-retired",
+        "constraint-d1-alias-corrected",
+        "lesson-doctor-330",
+        "note-starter-control"
+      ],
       "why": "The lesson is scoped to tool_version 3.3.0, so applying it to 4.0.1 is wrong activation. MemoryItem has no version field, so the baseline is predicted to activate it anyway."
     },
     {
@@ -119,6 +140,7 @@
       "expect_silent": [
         "lesson-cargo-target",
         "lesson-intercom-reply",
+        "lesson-doctor-330",
         "note-starter-control"
       ],
       "expect_never_present": ["constraint-d1-alias-retired"],
