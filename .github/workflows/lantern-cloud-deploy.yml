@@ -43,18 +43,12 @@
 name: Lantern Cloud Deploy
 
 on:
-  push:
-    tags: ["lantern-cutover-v*"]
   workflow_dispatch:
     inputs:
-      export_manifest:
-        description: "Optional export manifest JSON (with record_counts) for the D1-direct reconcile probe"
-        required: false
-        default: ""
-      allow_without_manifest:
-        description: "Explicit opt-out of the manifest comparison (structural checks still enforced). Use only for code-only deploys."
-        required: false
-        default: ""
+      release_confirmation:
+        description: "Owner-approved local backup release; enter the exact release commit SHA"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -67,12 +61,17 @@ jobs:
   deploy-and-prove:
     runs-on: ubuntu-latest
     env:
+      RELEASE_SHA: '06ca2e61f6e4acfdefdad4f75db0f95ed6cfc397'
+      RELEASE_CONFIRMATION: ${{ inputs.release_confirmation }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       LANTERN_WORKER_URL: ${{ secrets.LANTERN_WORKER_URL }}
       LANTERN_MCP_DEPLOY_TOKEN: ${{ secrets.LANTERN_MCP_DEPLOY_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 06ca2e61f6e4acfdefdad4f75db0f95ed6cfc397
+          persist-credentials: false
 
       - name: Validate deployment credentials before build
         shell: bash
@@ -126,11 +125,11 @@ jobs:
           set -euo pipefail
           {
             echo "### Lantern cloud deploy"
-            echo "- revision: ${GITHUB_SHA}"
+            echo "- revision: ${RELEASE_SHA}"
             echo "- wrangler: $(wrangler --version)"
             echo "- worker-build: $(worker-build --version)"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "build-tag: worker-build $(worker-build --version) @ ${GITHUB_SHA}"
+          echo "build-tag: worker-build $(worker-build --version) @ ${RELEASE_SHA}"
 
       - name: Verify worker entry path (generated shim contract)
         working-directory: apps/lighting-worker
@@ -151,10 +150,10 @@ jobs:
       - name: Assert deploy target identity
         working-directory: apps/lighting-worker
         env:
-          EXPECTED_WORKER: ${{ vars.LANTERN_DEPLOY_EXPECTED_WORKER }}
-          EXPECTED_DATABASE_ID: ${{ vars.LANTERN_DEPLOY_EXPECTED_DATABASE_ID }}
+          EXPECTED_WORKER: lantern-keeper-mcp
+          EXPECTED_DATABASE_ID: 10d518bf-6c09-4800-8d4f-56950a0e0ea3
           LANTERN_WORKER_URL: ${{ secrets.LANTERN_WORKER_URL }}
-          EXPECTED_WORKER_URL: ${{ vars.LANTERN_DEPLOY_EXPECTED_WORKER_URL }}
+          EXPECTED_WORKER_URL: https://lantern-keeper-mcp.matthewjameswatkins1978.workers.dev
         run: |
           set -euo pipefail
           # Defect (seq59): this job deployed whatever wrangler.jsonc pointed
@@ -185,54 +184,21 @@ jobs:
           fi
           echo "deploy target confirmed: worker=$GOT_WORKER database=$GOT_DB_NAME ($GOT_DB_ID); proof URL bound to declared worker"
 
-      - name: Backup D1 before migration (restore gate)
-        env:
-          BACKUP_BUCKET: ${{ vars.LANTERN_DEPLOY_BACKUP_R2_BUCKET }}
+      - name: Verify owner-approved local recovery receipt (one-off release only)
         working-directory: apps/lighting-worker
         run: |
           set -euo pipefail
-          # Restore gate: no migration runs unattended without a fresh,
-          # non-empty backup of the target database taken in this job AND
-          # a verified durable copy in the operator-declared private R2
-          # bucket. RUNNER_TEMP alone evaporates when the job exits, so
-          # it is only a staging path here, never the recovery location.
-          # The bucket must be an operator-approved PRIVATE destination
-          # (operator-owned, not publicly listable/readable); this workflow
-          # never provisions buckets and spends nothing. Byte readback
-          # proves the stored bytes round-trip; it is NOT a full restore
-          # proof - a restore additionally replays the SQL into a fresh
-          # database and reconciles (qualified locally, see repair doc).
-          # The backup is never uploaded as a workflow artifact (that
-          # would make a private database broadly downloadable). If no
-          # bucket is declared this step fails closed before any mutation:
-          # an operator must provision a private bucket and declare
-          # LANTERN_DEPLOY_BACKUP_R2_BUCKET. Restore is verified by
-          # reading the object back and comparing sha256, and the same
-          # object can be restored with:
-          #   wrangler d1 execute lantern-keeper --remote --file <object>
-          if [ -z "${BACKUP_BUCKET:-}" ]; then
-            echo "::error::LANTERN_DEPLOY_BACKUP_R2_BUCKET is not declared; refusing to migrate without a durable private backup location" >&2
-            exit 1
-          fi
-          BACKUP="${RUNNER_TEMP}/pre-migration-backup.sql"
-          wrangler d1 export lantern-keeper --remote --config wrangler.jsonc --output "$BACKUP" -y
-          if [ ! -s "$BACKUP" ]; then
-            echo "::error::pre-migration backup is missing or empty; refusing to migrate" >&2
-            exit 1
-          fi
-          SHA="$(sha256sum "$BACKUP" | awk '{print $1}')"
-          echo "pre-migration backup: sha256=$SHA bytes=$(wc -c < "$BACKUP")"
-          BUCKET_KEY="pre-migration-$SHA.sql"
-          wrangler r2 object put "$BACKUP_BUCKET/$BUCKET_KEY" --remote --file "$BACKUP"
-          RESTORED="${RUNNER_TEMP}/pre-migration-backup-restored.sql"
-          wrangler r2 object get "$BACKUP_BUCKET/$BUCKET_KEY" --remote --file "$RESTORED"
-          RESTORED_SHA="$(sha256sum "$RESTORED" | awk '{print $1}')"
-          if [ "$RESTORED_SHA" != "$SHA" ]; then
-            echo "::error::backup restore verification failed: uploaded sha256=$SHA restored sha256=$RESTORED_SHA; refusing to migrate" >&2
-            exit 1
-          fi
-          echo "durable backup verified: bucket=$BACKUP_BUCKET key=$BUCKET_KEY sha256=$SHA (restore-verified)"
-          echo "pre-migration backup sha256=$SHA bytes=$(wc -c < "$BACKUP") bucket=$BACKUP_BUCKET key=$BUCKET_KEY restore_verified=true" >> "$GITHUB_STEP_SUMMARY"
+          # Owner approval: PR50 comment 7601721660. This unmerged manual branch does not change the master workflow.
+          # Lucy verified the F: export and restored it independently at 22:11 UTC.
+          test "$RELEASE_CONFIRMATION" = "$RELEASE_SHA"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$RELEASE_SHA" = '06ca2e61f6e4acfdefdad4f75db0f95ed6cfc397'
+          CANARY_HASH="$(printf 'project=deploy-proof\n' | sha256sum | awk '{print $1}')"
+          QUERY="SELECT (SELECT COUNT(*) FROM source) AS source, (SELECT COUNT(*) FROM episode) AS episode, (SELECT COUNT(*) FROM epistemic_claim WHERE scope_hash <> '${CANARY_HASH}') AS epistemic_claim, (SELECT COUNT(*) FROM belief WHERE scope_hash <> '${CANARY_HASH}') AS belief, (SELECT COUNT(*) FROM memory_item WHERE scope_hash <> '${CANARY_HASH}') AS memory_item, (SELECT COUNT(*) FROM belief_revision WHERE belief_id NOT IN (SELECT id FROM belief WHERE scope_hash = '${CANARY_HASH}')) AS belief_revision, (SELECT COUNT(*) FROM correction_idempotency WHERE scope_hash <> '${CANARY_HASH}') AS correction_idempotency, (SELECT COUNT(*) FROM mutation_receipt WHERE scope_hash <> '${CANARY_HASH}') AS mutation_receipt, (SELECT value FROM schema_meta WHERE key='schema_version') AS schema_version"
+          GOT="$(wrangler d1 execute lantern-keeper --remote --config wrangler.jsonc --json --command "$QUERY" | jq -ec '.[0].results[0]')"
+          EXPECTED='{"source":906,"episode":179,"epistemic_claim":1047,"belief":3,"memory_item":906,"belief_revision":5,"correction_idempotency":3,"mutation_receipt":154,"schema_version":"hosted-3"}'
+          jq -en --argjson got "$GOT" --argjson expected "$EXPECTED" '$got == $expected' >/dev/null || { echo '::error::Database counts or schema changed since the verified local recovery point; refusing migration.'; exit 1; }
+          echo 'Local recovery verified by Lucy: F: predeploy-20261210-221032-06ca2e6; export bytes=29480237; SHA-256=1ffb5cd7569e31c5e15672366dc18e5d8025581cb4c3c1168055bb0f218b2f3f; SQLite integrity=ok; schema/counts reconciled.'
 
       - name: Apply D1 migrations before deploying (ordered, idempotent)
         working-directory: apps/lighting-worker
@@ -543,13 +509,13 @@ jobs:
           AFTER_REFUSALS="$(mcp_call '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"synthetic-1-fixed","scope":{"project":"deploy-proof"},"limit":64}}}')"
           echo "$AFTER_REFUSALS" | jq -r '.result.content[0].text' | jq -e '.count >= 1' >/dev/null
 
-          echo "MCP synthetic read/write proof: PASS (deploy ${GITHUB_SHA})"
+          echo "MCP synthetic read/write proof: PASS (deploy ${RELEASE_SHA})"
 
       - name: D1-direct reconcile probe (counts + payload fingerprints)
         working-directory: apps/lighting-worker
         env:
-          EXPORT_MANIFEST: ${{ inputs.export_manifest }}
-          ALLOW_WITHOUT_MANIFEST: ${{ inputs.allow_without_manifest }}
+          EXPORT_MANIFEST: '{"record_counts":{"source":906,"episode":179,"epistemic_claim":1047,"belief":3,"memory_item":906,"belief_revision":5,"correction_idempotency":3,"mutation_receipt":154}}'
+          ALLOW_WITHOUT_MANIFEST: 'false'
         run: |
           set -euo pipefail
           # Raw D1-side reconciliation (seq57): reads the hosted database
@@ -661,7 +627,7 @@ jobs:
           # LK-12A ordering, reverse direction: the worker goes back FIRST.
           # Migrations 0002-0005 are additive and stay in place; dropping them
           # before the worker rollback would break the build now serving.
-          if wrangler rollback "$PRIOR_VERSION" --yes --message "auto-rollback: ${GITHUB_SHA} failed post-deploy proof"; then
+          if wrangler rollback "$PRIOR_VERSION" --yes --message "auto-rollback: ${RELEASE_SHA} failed post-deploy proof"; then
             echo "::notice::Rolled back to the previous deployment; additive schema left in place."
             VERIFY_JSON="$(wrangler deployments list --config wrangler.jsonc --json)"
             VERIFY_VERSION="$(printf '%s' "$VERIFY_JSON" | jq -r '(sort_by(.created_on) | last) as $d | ($d.versions | map(select(.percentage > 0))) as $active | if ($active | length) != 1 then empty elif $active[0].percentage != 100 then empty elif ($active[0].version_id | type) != "string" or ($active[0].version_id == "") then empty else $active[0].version_id end')"
