@@ -100,7 +100,11 @@ headings by trimmed Unicode-lowercase/whitespace-folded equality. Every
 matching section is returned (capped at eight) with `ambiguous: true`
 when the heading repeats — duplicates are disclosed, never resolved to
 the first. Each section's text is byte-bounded via the existing
-`source_span` (UTF-8-safe, resumable), default 16 KiB, max 1 MiB. A
+`source_span` (UTF-8-safe, resumable), default 16 KiB per section, max
+1 MiB per section — and a hard 256 KiB aggregate cap across all sections
+in one response (`budget_truncated`/`omitted_sections` disclose any cut;
+`next_offset` is absolute in the source, resumed via `lantern_get_source`
+with that offset on the same `source_id`). A
 heading absent from an existing source is an honest zero-match, not an
 error; a source outside the caller's scope stays `NotFound`, exactly as
 `lantern_get_source`. Fenced-code heading lookalikes cannot match.
