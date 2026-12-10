@@ -1,135 +1,114 @@
-# LK-EW6 — smallest scoped soft-memory solution (proposal only)
+# LK-EW6 — scoped soft memory: proposal v2 (after review hold)
 
-Status: **proposal, no code, nothing productised.** Branch
-`lk/ew6-scoped-soft-memory-proposal` from `master @ e167b9e`. This document
-exists so the scope gap measured on `ew6/resumption-fixture` (PR #42) can be
-reviewed before anyone writes production behaviour.
+Status: **proposal only, no code, nothing productised, no migration, no deploy.**
+Branch `lk/ew6-scoped-soft-memory-proposal`, based on `master @ 92b023f`
+(EW6 comparison merged). Supersedes v1 of this document, which proposed inferring
+scope from `Episode → Project` links. Review halted that: **an association link
+is not an authorization and a project name is not a scope.** This revision
+records what the code actually does, then proposes the smallest binding that is
+explicit and trusted instead of inferred.
 
-## The gap, with measured evidence
+## What v1 got wrong, and why
 
-`ew6/resumption-fixture @ dd81fc1` seeded a foreign source note, a foreign open
-loop and a foreign lesson alongside a foreign belief and measured what the
-current code does:
+v1 assumed `EpisodeProjectLink` implied project ownership. It does not. What the
+repository actually models is *association strength*:
 
-```
-armB_scoped   current_beliefs=6 soft_memories=0 open_loops=0
-armC_unscoped current_beliefs=7 soft_memories=4
-composed_envelope_scope_safe=false
-  leaked_foreign_terms=["another project entirely"]
-  foreign_handles_in_provenance=1
-```
+| finding | exact reference |
+| --- | --- |
+| Link kind is association strength, not authority: `Primary`, `Secondary`, `Possible` | `crates/lighting-core/src/memory_path.rs:357-361` |
+| A caller chooses the kind freely, from a plain string | `crates/lighting-service/src/episode_association_ops.rs:65` (`link_project`), kind parsed from `"primary" \| "secondary" \| "possible"` |
+| That path verifies only that the Episode and the Project exist — it checks **no** authority, principal or scope | same function; a `rg` for `authority\|principal\|scope_hash` in `episode_association_ops.rs` and `project_ops.rs` returns nothing |
+| Links are created from three ordinary service paths, not a trusted capture gate | `project_ops.rs:202` and `:275` (`add_file`, `record_result`, both `Primary`), `episode_association_ops.rs:104` (arbitrary kind) |
+| An Episode may hold several links, so ownership is not exclusive | `memory_path.rs:465` `list_episode_project_links` returns `Vec<EpisodeProjectLink>`; `:485` `list_project_episode_links` traverses per project |
+| Nothing enforces that `MemoryItem.source_id` agrees with the Episode's `SourceRange` | `MemoryItem` at `crates/lighting-core/src/epistemic.rs:391-407`; `Episode` holds `source_range` (`memory_path.rs:250`), no consistency check exists between them |
+| Holder is recorded but **not** used by selection, so "private" is not enforced today | `MemoryItem.holder_actor_id` (`epistemic.rs:396`); selection uses content only: `epistemic_ops.rs:2249` `memory_relevance_details` |
+| Scope is an open key/value map with canonical forms, not a fixed `project` key | `normalize_scope` `epistemic.rs:885`, `scope_hash` `:862`, `scopes_overlap` `:907` — and an absent dimension is *generic* and overlaps anything |
 
-Two facts, both from code rather than inference:
+Conclusion: inferring scope from a link or a project name would grant access from
+data an untrusted caller can mint. **Not proven, therefore rejected.**
 
-1. `EpistemicService::compile_context_scoped` passes `memories: Vec::new()` into
-   `compile_select`, so the scope-aware pack has **no soft-memory lane**.
-2. `compile_context` does load soft memories, but `belief_relevance_details`
-   only **boosts** a matching scope (`+3` per matching key); a non-matching
-   scope is never excluded, and soft memories are not scoped at all
-   (`memory_relevance_details` has no scope input).
+## Proposed binding v2 — explicit scope on the soft-memory record
 
-So a client that composes the two lanes — the only way to get a bounded envelope
-today — inherits unscoped lessons, open loops, source handles and provenance
-sections. PR #42 reports that as a defect instead of presenting it as an answer.
+Mirror the semantics `Belief` and `Claim` already use, rather than inventing a
+second notion of scope:
 
-## Why no safe mapping exists today
+1. **Store scope on the item.** `MemoryItem` gains `scope: Scope` plus the
+   canonical `scope_hash` derived through the existing `scope_hash` /
+   `normalize_scope` functions (`epistemic.rs:862`, `:885`). This is a small
+   additive field, written by the trusted capture path, not inferred.
+2. **Bound the read.** Replace the unbounded scan with a scoped query:
+   `search_memory_items_scoped(&MemoryItemSearch, &Scope, limit)` — a bounded
+   query shape beside the existing `MemoryItemSearch` (`epistemic.rs:633-637`,
+   which today has no scope input and treats `limit: 0` as unbounded).
+3. **Match full scope, not one key.** Selection compares the whole normalised
+   scope using `scopes_overlap` semantics, or exact `scope_hash` equality when
+   the caller requires an exact match. A `{"project": "x"}`-only comparison is
+   explicitly not sufficient: other keys (`workspace`, `os`, `actor`, …) are
+   valid dimensions and an absent dimension is generic.
+4. **Fail closed for the unlinked legacy corpus.** Items without a recorded
+   scope are excluded from scoped envelopes. They remain visible to unscoped
+   reads. No migration, no backfill, no deploy — the consequence is stated, not
+   hidden: legacy soft memory simply cannot appear in a scoped resumption
+   envelope until it is re-captured with scope.
+5. **Honest bound, no invented count.** The scoped query returns an explicit
+   `capped: bool` (and the requested limit) when more rows exist than the bound.
+   v1's `suppressed` figure was wrong: the 50-link traversal bound is a property
+   of the *episode* graph, not a count of suppressed memories, so deriving a
+   count from it would have been fabricated.
 
-| record | scope carried | evidence pointing at a project |
-| --- | --- | --- |
-| `Belief` / `Claim` | `Scope` map + `scope_hash` | direct |
-| `Source` | **none** (`id, kind, title, content, fingerprint, created_at, previous_version_id`) | none |
-| `Episode` | **none** (`id, title, source_range`) | `EpisodeProjectLink { episode_id, project_id, kind }` via `list_project_episode_links` |
-| `MemoryItem` | **none** (`episode_id, source_id, kind, content, originator/transmitter/holder actor, salience, pinned, archived, ...`) | only indirectly, through `episode_id` |
+No new store, no new provider, no background agent, no new record type. One
+field, one bounded query, existing scope helpers.
 
-Kind is not a proxy: a foreign lesson and a foreign open loop are
-indistinguishable from ours by `kind` alone. Holder actor is not a proxy: the
-fixture uses `shared:matthew-lucy`, which names people, not a project.
-
-## Proposed smallest solution
-
-**Scope soft memory by the project ownership of its evidence episode, using the
-existing `MemoryPathRepository` graph. No new store, no new record type, no
-schema change.**
-
-### Mechanics
-
-1. Resolve the requested scope to a `ProjectId`. The `Scope` map already carries
-   `{"project": "<name>"}`; resolve the name to an existing `Project` through the
-   project service that already exists (`list_projects` / `get_project`). If the
-   name does not resolve to exactly one project, **fail closed**: the scoped
-   envelope carries no soft memories and reports why.
-2. Enumerate the project's episodes with the existing bounded traversal
-   `list_project_episode_links(project_id)` (hard limit 50, documented order).
-3. Include a `MemoryItem` only when `item.episode_id` resolves to one of those
-   episodes **and** `item.archived == false`. Memory items whose `episode_id` is
-   `None`, unknown, or outside the project are **excluded**, never included by
-   default.
-4. Disclose the bound: if the project has episodes beyond the 50-link limit, the
-   envelope reports `suppressed` (same honesty rule the existing envelope already
-   uses for `verified_state`), rather than silently truncating.
-
-### Cost
-
-One bounded graph traversal (≤50 links) plus the memory-item scan that already
-happens in `compile_context`. No new index, no new query shape, no new
-dependency.
-
-### Why this shape
-
-- It uses the ownership semantics the repository already models (`Project`,
-  `Episode`, `EpisodeProjectLink`) instead of inventing a scope column.
-- It is deterministic and model-free, so a held-out fixture can gate it.
-- It fails closed: unlinked or unknown-evidence memories disappear from a scoped
-  envelope rather than defaulting to visible.
-
-## Rejected alternatives
+## Why not the safer-looking alternatives
 
 | alternative | why rejected |
 | --- | --- |
-| Scope by `holder_actor_id` / `originator_actor_id` | actor strings name people or shared identities, not projects; two projects share the same holder |
-| Scope by `source_id` | `Source` carries no scope, so this only moves the gap |
-| Add a `scope` field to `MemoryItem` | schema expansion; the mission asks for the smallest solution first |
-| Client-side filtering by content/path heuristics | not trust-bearing; a foreign lesson could pass by wording |
-| Keep composing unscoped memories | measured as unsafe; leaks foreign open loops and provenance handles |
+| Infer from `Episode → Project` links | measured above: association, caller-chosen, multi-valued, unauthorised, no source/episode consistency |
+| Infer from the `{"project": …}` scope key alone | other scope dimensions are valid and absent ones are generic (`scopes_overlap`, `epistemic.rs:907`) |
+| Infer from `holder_actor_id` | holder is recorded but not enforced by selection, and `shared:matthew-lucy` names people, not projects |
+| Carry `Source` scope instead | `Source` has no scope (`crates/lighting-core/src/source.rs:164-172`) |
+| Keep the client composition | PR #42 measured `composed_envelope_scope_safe=false` with foreign open loop, source handle and provenance section |
 
-## Prerequisite this exposes
+## Adversarial fixture plan (before any implementation)
 
-Soft memories only become scopeable if capture records `episode_id`. Today
-`remember_soft` accepts `episode_id` and `source_id`, but a capture path that
-leaves `episode_id` empty produces memories that can never be scoped and would
-simply vanish from scoped envelopes. That is the honest consequence of failing
-closed, and it needs an explicit decision: either capture starts linking the
-episode, or unlinked soft memory is declared native-only.
+Extends `fixtures/ew6-resume/heldout-changed-state.json` and
+`crates/lighting-service/tests/ew6_heldout_resumption.rs`; no new harness.
 
-## Test plan (extends the existing fixture, no new harness)
-
-On `ew6/resumption-fixture`, once the scoped path carries soft memories:
-
-1. arm B must report `soft_memories >= 2` and at least one open loop;
-2. `composed_envelope_scope_safe` must become `true` with an empty
-   `leaked_foreign_terms` and `foreign_handles_in_provenance == 0`;
-3. a project-scoped envelope must still not carry the foreign note, lesson or
-   open loop, while an unscoped read still can (the difference is the point);
-4. an unlinked memory item must be absent from the scoped envelope and present
-   in an unscoped one;
-5. `suppressed` must be non-zero when the episode-link bound is exceeded.
-
-Because the current fixture reports the leak rather than requiring it, all five
-steps are compatible with today's green run: they become gates only when the
-production change lands in its own reviewed PR.
+1. **Two projects, one episode.** Episode `P` linked `Primary` to project A and
+   `Possible` to project B. A resume in A must not see B's items and vice versa.
+2. **Unauthorised link.** An episode linked by a caller with no authority claim
+   (the `link_project` path today) must not confer scoped visibility at all.
+3. **Source/episode disagreement.** A `MemoryItem` whose `source_id` differs from
+   its episode's `SourceRange` source must be excluded or refused at capture.
+4. **Holder split.** `private:matthew` versus `shared:matthew-lucy` items with
+   identical content: the envelope must state which holder it serves and must not
+   silently merge them.
+5. **Full scope keys.** Identical `project` with differing `workspace`: exact
+   matching must separate them; generic-absent scope must overlap per
+   `scopes_overlap`, and the test must assert which rule applies.
+6. **Legacy unlinked item.** Present in an unscoped read, absent from a scoped
+   envelope, with the absence explained rather than counted as suppression.
+7. **Cap honesty.** More items than the query bound: the envelope reports
+   `capped: true` and never a fabricated `suppressed` number.
+8. **Foreign evidence.** The existing foreign source, lesson and open loop must
+   stay out of the scoped envelope while remaining visible unscoped.
+9. **Unchanged neighbours.** `ew6_resumption_fixture` and the PR #42 comparison
+   stay green, with `composed_envelope_scope_safe=false` until the binding lands.
 
 ## Non-goals
 
-No change to `compile_context`, `compile_context_scoped`, the hosted worker
-(which enforces scope in SQL and never calls either), retrieval ranking, or the
-MCP surface. No deployment. No migration. No new store or provider.
+No change to `compile_context` / `compile_context_scoped` beyond the bounded
+soft-memory read, no hosted-worker change (it enforces scope in SQL), no
+retrieval-ranking change, no MCP surface change, no migration of existing
+records, no deployment.
 
 ## Questions for review
 
-1. Is `Episode → Project` ownership the intended authority for soft memory, or
-   should a `MemoryItem` require its own explicit link?
-2. Should the scoped compile return an explicit
-   `reason`/`suppressed_soft_memories` count, or fail closed with an empty lane
-   and no explanation?
-3. Is the 50-link traversal bound acceptable for a resumption envelope, or does
-   this need a project-scoped memory query instead (larger change)?
+1. Is an explicit `scope` field on `MemoryItem` acceptable, or should scope live
+   in a separate trusted binding record written only by a specific capture path?
+2. Should a scoped resume serve one holder only, or may it merge `shared:` items
+   across holders when the scope matches?
+3. Exact `scope_hash` equality or `scopes_overlap` semantics for resumption —
+   and if overlap, how is "generic" scope prevented from widening a private one?
+4. Is `capped: bool` sufficient disclosure, or must the bounded query also report
+   the true total (a second count query) so truncation is visible as a number?
