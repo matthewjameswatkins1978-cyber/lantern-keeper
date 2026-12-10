@@ -196,6 +196,12 @@ jobs:
           # a verified durable copy in the operator-declared private R2
           # bucket. RUNNER_TEMP alone evaporates when the job exits, so
           # it is only a staging path here, never the recovery location.
+          # The bucket must be an operator-approved PRIVATE destination
+          # (operator-owned, not publicly listable/readable); this workflow
+          # never provisions buckets and spends nothing. Byte readback
+          # proves the stored bytes round-trip; it is NOT a full restore
+          # proof - a restore additionally replays the SQL into a fresh
+          # database and reconciles (qualified locally, see repair doc).
           # The backup is never uploaded as a workflow artifact (that
           # would make a private database broadly downloadable). If no
           # bucket is declared this step fails closed before any mutation:
@@ -293,11 +299,18 @@ jobs:
             echo "::error::could not derive known schema_version states from the migrations" >&2
             exit 1
           fi
+          # Exact line membership (KNOWN_STATES is newline-separated; a
+          # space-padded case pattern would miss interior states).
+          marker_is_known() {
+            printf '%s\n' "$KNOWN_STATES" | grep -Fxq -- "$1"
+          }
           if [ -n "$CURRENT_MARKER" ]; then
-            case " $KNOWN_STATES " in
-              *" $CURRENT_MARKER "*) ;;
-              *) echo "::error::unknown/future schema_version '$CURRENT_MARKER' (known: $(echo $KNOWN_STATES)); refusing to mutate" >&2; exit 1 ;;
-            esac
+            KNOWN_HIT=0
+            if marker_is_known "$CURRENT_MARKER"; then KNOWN_HIT=1; fi
+            if [ "$KNOWN_HIT" != "1" ]; then
+              echo "::error::unknown/future schema_version '$CURRENT_MARKER'; refusing to mutate" >&2
+              exit 1
+            fi
           fi
           echo "pre-migration schema marker: ${CURRENT_MARKER:-<absent/fresh>}"
           applied=0

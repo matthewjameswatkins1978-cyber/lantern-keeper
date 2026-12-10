@@ -152,6 +152,8 @@ def main() -> int:
         failures.append("the backup gate does not fail closed when no durable bucket is declared")
     if "EXPECTED_WORKER_URL" not in identity_step or "!= \"$EXPECTED_WORKER_URL\"" not in identity_step:
         failures.append("the proof URL is not bound by exact equality to the declared origin")
+    if "grep -Fxq" not in migrations_step:
+        failures.append("known-state membership is not exact-line (grep -Fxq); newline-separated states would miss interior matches")
     if "KNOWN_STATES" not in migrations_step or "unknown/future schema_version" not in migrations_step:
         failures.append("the migration step does not reject unknown/future schema markers before mutating")
     if 'CURRENT_MARKER="$(schema_marker)" ||' not in migrations_step:

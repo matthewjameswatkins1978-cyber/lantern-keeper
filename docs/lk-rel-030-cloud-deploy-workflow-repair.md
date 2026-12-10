@@ -138,6 +138,11 @@ Disposable local Worker/D1 only (wrangler 4.168.0 dev --local, fresh persist dir
 | Named-document recall (#36) | native title/alias lane exists in service recall | hosted search is the #36 defect site | fixtures/recall-doctrine-001/acceptance-v1.json (unexecuted acceptance) |
 | Backup/restore | local SurrealKV files (operator-held) | D1 export (workflow gate added); restore = SQL import rehearsed locally | local dump/import equality above |
 
+## LK-REL-030-B addendum (Lucy second HOLD; final fix: exact-line known-state membership)
+
+- Known-state membership now uses exact-line matching (`grep -Fxq` over the newline-separated derived set); the prior space-padded case pattern could miss interior states. `scripts/test-known-schema-states.py` executes the extracted workflow shell for hosted-1/2/3 (allowed) and hosted-9/trailing-space/case variants (refused): PASS. Replaying 0004+0005 twice on a disposable hosted-3 copy leaves the marker at hosted-3 (no regression).
+- Backup destination contract: the R2 bucket must be operator-approved and private (operator-owned, not publicly accessible); the workflow provisions nothing and spends nothing, and fails closed until `LANTERN_DEPLOY_BACKUP_R2_BUCKET` is declared. Byte readback (sha256 round-trip) is a durability check, not a full restore proof; full restore evidence is the local fresh-database import + reconcile recorded above.
+
 ## LK-REL-030-B addendum (Lucy second HOLD)
 
 - Active traffic is read from `wrangler deployments list --json` (latest deployment by created_on; exactly one version at 100% required, split/unknown fails closed), never from `versions list` (uploads are not traffic). Deploy pins the active version before deploying and refuses without one; rollback compares live active traffic to the pin (unchanged = no-op even when a new version was merely uploaded), restores only the pinned version, then re-reads deployments and verifies the pin is active at 100%. Fake-wrangler harness (`scripts/test-deploy-rollback-fakes.py`) covers post-change restore+verify, upload-only no-op, no-marker no-op, and split-traffic refusal: PASS.
