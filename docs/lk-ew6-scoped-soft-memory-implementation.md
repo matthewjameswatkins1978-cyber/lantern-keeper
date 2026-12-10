@@ -23,6 +23,73 @@ verified results from limitations.
 - No automatic backfill: unbound records remain visible to the existing unscoped
   path only.
 
+### 1.1 Capture identity is not content (Lucy's HOLD on `693f6fd`)
+
+The first revision derived `dedupe_key` from `kind` + `content` only, and the
+Surreal store looked that key up **globally** and returned the decoded row before
+any scope or holder check. Lucy's independent review found the consequence:
+identical text captured in another scope or by another holder could return the
+wrong record, and an unbound legacy row could swallow a newly bound capture (or be
+swallowed by one). Reproduced by inspection, then fixed at the identity, not at
+the call site:
+
+- `MemoryItem::new` now derives `dedupe_key` from the whole capture:
+  `kind`, normalized `scope_key`, `holder_actor_id`, the sorted
+  `visible_to_holders`, and the content, joined with `\u{1f}`. Content is the last
+  field, so content may contain the separator without ambiguity, and no legacy
+  `Kind|content` key can collide with a new key.
+- Unbound and legacy captures carry `-` in the absent identity fields, so a
+  pre-binding row keeps its original content-only key and can never absorb a bound
+  capture. There is still no backfill.
+- `MemoryItem::shares_capture_identity` compares the same identity as a set, so
+  collection order cannot fork or falsely collide an identity.
+- `store_memory_item` still looks the key up, but a row that does not share the
+  capture identity is **refused** with `IdentityMismatch` instead of returned. That
+  is fail-closed: the caller gets an integrity error, never another principal's
+  record.
+- `EpistemicService::remember_soft` re-checks the returned item against the capture
+  it submitted, so a future store cannot silently reintroduce a global-content
+  replay.
+
+ACL-change semantics are therefore additive and honest: capturing the same text
+with a changed `visible_to_holders` creates a **new** record with the new ACL and
+leaves the earlier record's ACL untouched. A replay never rewrites an ACL and never
+inherits one. Revoking a holder rewrites nothing either — a revocation is a new
+capture plus archiving, not a silent overwrite of recorded authority.
+
+`scoped_soft_memory_capture_identity` records the cases Lucy asked for on one
+store, with computed expectations: identical-text replay → same row;
+same text across scope, holder and ACL → distinct rows; bound versus unbound →
+distinct rows with the unbound one staying unbound; and authorization following
+each row's own stored ACL (`stored_rows=5 identical_text_rows=5
+distinct_identities=5 replay_pairs=2`).
+
+### 1.2 Trust boundary: native capture inputs versus the hosted surface
+
+`remember_soft` is a native service API. Its authority-bearing inputs — `scope`,
+`holder_actor_id`, `visible_to_holders` — are trusted local caller inputs, exactly
+like every other native `EpistemicService` mutation; the trust boundary is the
+local process and the operator running it, not the JSON body. This is stated
+plainly rather than dressed up as hosted enforcement:
+
+- the hosted MCP surface cannot reach these APIs at all. `lighting-worker` depends
+  on `lighting-core` and `lighting-store-d1`, never on `lighting-service`, so no
+  network request can supply a holder, widen a grant, or fall back to an unscoped
+  read. `scoped_soft_memory_capture_identity` asserts that dependency absence from
+  the worker manifest, so the boundary is a compile-time property of the deployed
+  graph;
+- the hosted remember path binds actor and scope itself from the authenticated
+  principal (`apps/lighting-worker/src/lib.rs::remember`, whose idempotency
+  composite key is principal + `scope_hash` + idempotency key), so it never accepts
+  a caller-chosen holder. Hosted identity was never the faulty global-content key;
+- reads are fail-closed even natively: there is no unscoped fallback from a scoped
+  read anywhere in the path.
+
+The remaining native risk is the one every local authority-bearing API carries: an
+operator who runs the CLI/service can bind whatever scope they are authorized to
+use. That is an operator-authority question, not a request-spoofing one, and it is
+out of scope for this PR.
+
 ## 2. Bounded before materialization
 
 - `Search`-style unbounded reads are no longer used by the scoped path. The Surreal
@@ -126,6 +193,16 @@ action. Both arms were correct about the unchanged goal.
   SurrealDB 4.0.1 server (`ws://127.0.0.1:8000`). The installed `surreal` here is
   3.3.0 and `scripts/start-surreal.ps1` correctly refuses it, so those three tests
   were not run.
+- After the capture-identity fix in this PR (section 1.1) these suites were
+  re-run with `CARGO_BUILD_JOBS=4` and `RUST_MIN_STACK=33554432`:
+  `scoped_soft_memory_capture_identity` 2/2 (new),
+  `scoped_soft_memory_authorization` 1/1 (20 expectations),
+  `memory_contract_fixtures` 5/5, `scoped_context_m1` 11/11,
+  `ew6_heldout_resumption` 1/1, `ew6_resumption_fixture` 1/1,
+  `storage_contract_m1` 15 passed / 5 ignored (the ignored ones are the
+  live-server cases). `cargo fmt --all -- --check` clean;
+  `cargo clippy -p lighting-core -p lighting-store-surreal -p lighting-service
+  --all-targets -- -D warnings` clean.
 - Two suites need a larger test-thread stack on Windows and overflow at the default
   size: `ew6_resumption_fixture` (now sized explicitly in this branch) and
   `lighting --bin lighting bridge_github::tests::test_executor_observed_hash_precondition_conflict`
@@ -135,9 +212,17 @@ action. Both arms were correct about the unchanged goal.
 
 ## 6. Open items
 
-- Retired-value disclosure in the compact envelope (section 4).
+- Retired-value disclosure in the compact envelope (section 4). A struct-level fix
+  is prepared on the stacked PR-B branch (`RetiredRecord` carrying the bounded
+  retired value, explicit truncation flag, state, stale detail, provenance and
+  `retired_at`); it is not part of this PR, and the id-only `omitted_stale_ids`
+  view remains until it lands.
 - Lesson applicability (`LessonApplicability::assess`) is wired in PR-B only after
   scope and holder authorization, and must verify the outcome evidence handle at the
   compile boundary before an `Applicable` lesson is offered.
+- Capture-identity keys changed shape for memory items only. Claims and relations
+  keep their existing dedupe keys. Any consumer that reconstructs or asserts a
+  memory-item `dedupe_key` must use `MemoryItem::new` output rather than formatting
+  `kind|content`.
 - The hosted/Worker lane qualification for the same bound is part of the release
   audit (#45), not this PR.

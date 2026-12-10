@@ -28,6 +28,8 @@ pub enum SurrealEpistemicError {
     Decode(#[source] serde_json::Error),
     #[error("epistemic record payload is missing")]
     MissingPayload,
+    #[error("epistemic dedupe key matched a different capture identity: {detail}")]
+    IdentityMismatch { detail: String },
     #[error("{context} was rejected at statement {statement} and rolled back: {detail}")]
     StatementRejected {
         context: &'static str,
@@ -666,7 +668,24 @@ impl EpistemicRepository for SurrealEpistemicRepository {
             .await
             .map_err(operation)?
         {
-            return decode(existing).map_err(operation);
+            let existing: MemoryItem = decode(existing).map_err(operation)?;
+            // The dedupe key is the full capture identity (kind, scope, holder,
+            // visible holders, content). A row that does not share that identity
+            // is never returned for this capture, even if the stored key
+            // collides: handing one scope or holder another capture's record is
+            // the defect this guard exists to make impossible. Refusing here is
+            // fail-closed — the caller gets an integrity error, never another
+            // principal's record.
+            if !existing.shares_capture_identity(&item) {
+                return Err(operation(SurrealEpistemicError::IdentityMismatch {
+                    detail: format!(
+                        "dedupe key collides with a different capture (stored {}, incoming {})",
+                        existing.id.as_str(),
+                        item.id.as_str()
+                    ),
+                }));
+            }
+            return Ok(existing);
         }
         let payload = serde_json::to_string(&item)
             .map_err(|error| operation(SurrealEpistemicError::Encode(error)))?;

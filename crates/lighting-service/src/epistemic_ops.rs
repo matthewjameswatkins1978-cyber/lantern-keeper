@@ -1113,6 +1113,30 @@ impl EpistemicService {
             .map_err(map_repository_error)
     }
 
+    /// Capture one soft memory item.
+    ///
+    /// # Trust boundary
+    ///
+    /// This is a *native* service API. Its authority-bearing inputs —
+    /// `scope`, `holder_actor_id` and `visible_to_holders` — are trusted local
+    /// caller inputs, exactly like every other native `EpistemicService`
+    /// mutation: the trust boundary is the local process and the operator
+    /// running it, not the JSON body. Two consequences are deliberate and must
+    /// not be described as hosted enforcement:
+    ///
+    /// * the hosted MCP surface does not route here at all — `lighting-worker`
+    ///   depends on `lighting-core` and `lighting-store-d1`, never on
+    ///   `lighting-service`, so no network request can reach this method to
+    ///   spoof a holder, widen a grant or fall back to an unscoped read
+    ///   (`scoped_soft_memory_capture_identity` asserts that dependency
+    ///   absence);
+    /// * the hosted remember path binds actor and scope itself, from the
+    ///   authenticated principal (`principal.principal` plus the authorized
+    ///   `scope_hash` in its idempotency composite key), so it never accepts a
+    ///   caller-chosen holder.
+    ///
+    /// Reads, by contrast, are fail-closed even natively: an unscoped read
+    /// never substitutes for an unauthorized scoped read.
     pub async fn remember_soft(
         &self,
         request: MemoryItemRequest,
@@ -1131,10 +1155,22 @@ impl EpistemicService {
             created_at: Utc::now(),
         })
         .map_err(map_domain_error)?;
-        self.repo
+        // Store dedupe is capture identity, not content alone: verify that what
+        // came back is the capture this caller submitted, so a replay can never
+        // hand this caller another scope's or holder's record. A store that
+        // returns a different identity is refused rather than trusted.
+        let submitted = item.clone();
+        let stored = self
+            .repo
             .store_memory_item(item)
             .await
-            .map_err(map_repository_error)
+            .map_err(map_repository_error)?;
+        if !stored.shares_capture_identity(&submitted) {
+            return Err(EpistemicOperationError::Invalid(
+                "memory store returned a record with a different capture identity".to_owned(),
+            ));
+        }
+        Ok(stored)
     }
 
     pub async fn search_soft(

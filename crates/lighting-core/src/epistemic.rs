@@ -437,7 +437,17 @@ impl MemoryItem {
         };
         let visible_to_holders = normalize_holders(input.visible_to_holders)?;
         let scope_key = scope.as_ref().map(scope_hash);
-        let dedupe_key = format!("{:?}|{}", input.kind, content);
+        // Dedupe identity is the whole capture, not the content: identical text
+        // captured in another scope, by another holder, or with another visible
+        // holder set is a different record that must never resolve to this
+        // record's row.
+        let dedupe_key = capture_dedupe_key(
+            input.kind,
+            scope_key.as_deref(),
+            input.holder_actor_id.as_deref(),
+            &visible_to_holders,
+            &content,
+        );
         Ok(Self {
             id: MemoryItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| EpistemicError::Identifier)?,
@@ -467,6 +477,25 @@ impl MemoryItem {
     pub fn with_lesson_applicability(mut self, applicability: Option<LessonApplicability>) -> Self {
         self.lesson_applicability = applicability;
         self
+    }
+
+    /// True when `other` is the same capture: identical kind, content,
+    /// normalized scope, holder and visible holders.
+    ///
+    /// Stores use this to refuse returning a different capture's row for a
+    /// replayed capture. Visible holders are compared as sets, matching the
+    /// order-insensitive identity key, so collection order can never fork or
+    /// falsely collide a capture identity.
+    pub fn shares_capture_identity(&self, other: &Self) -> bool {
+        let mut mine = self.visible_to_holders.clone();
+        let mut theirs = other.visible_to_holders.clone();
+        mine.sort();
+        theirs.sort();
+        self.kind == other.kind
+            && self.content == other.content
+            && self.scope_key == other.scope_key
+            && self.holder_actor_id == other.holder_actor_id
+            && mine == theirs
     }
 }
 
@@ -753,6 +782,39 @@ fn normalize_holders(holders: Vec<String>) -> Result<Vec<String>, EpistemicError
         }
     }
     Ok(normalized)
+}
+
+/// Separator inside [`capture_dedupe_key`]. Content is the final field, so
+/// content may contain the separator without ambiguity; the leading identity
+/// fields never do, and no legacy `Kind|content` key can collide with a new one.
+const CAPTURE_IDENTITY_SEPARATOR: char = '\u{1f}';
+
+/// The capture identity of a memory item: kind, normalized scope, holder,
+/// visible holders, and content.
+///
+/// Store-level dedupe uses this identity rather than content alone, because
+/// content alone is not an identity: the same sentence captured in another
+/// scope, by another holder, or with another visible-holder set is a different
+/// record, and a replay must never resolve to another capture's row. Unbound
+/// and legacy captures carry `-` in the absent identity fields; pre-binding rows
+/// keep their original content-only keys, so a legacy row can never absorb a
+/// newly bound capture and a bound capture can never be swallowed by one.
+fn capture_dedupe_key(
+    kind: MemoryItemKind,
+    scope_key: Option<&str>,
+    holder_actor_id: Option<&str>,
+    visible_to_holders: &[String],
+    content: &str,
+) -> String {
+    let mut holders = visible_to_holders.to_vec();
+    holders.sort();
+    format!(
+        "capture{sep}{kind:?}{sep}{scope}{sep}{holder}{sep}{holders}{sep}{content}",
+        sep = CAPTURE_IDENTITY_SEPARATOR,
+        scope = scope_key.unwrap_or("-"),
+        holder = holder_actor_id.unwrap_or("-"),
+        holders = holders.join(","),
+    )
 }
 
 #[derive(Clone, Debug, Default)]
