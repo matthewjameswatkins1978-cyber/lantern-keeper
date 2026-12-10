@@ -711,12 +711,27 @@ async fn read_primary_recall(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if !alias_cue.is_empty() && alias_cue.chars().count() <= 120 {
+    if !alias_cue.is_empty() && alias_cue.chars().count() <= store::MAX_ALIAS_CHARS {
+        // Migration 0005 must be applied before this worker (see the
+        // migration header): a missing `source_alias` table fails the
+        // search closed with an explicit message, never a silent miss.
         let aliases = d1_rows(
             env,
             &store::search_note_aliases(scope_hash, &alias_cue, window),
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            let detail = format!("{error} {error:?}");
+            if detail.contains("source_alias") || detail.contains("no such table") {
+                CoreError::Storage(
+                    "source_alias schema missing: apply migration 0005 before \
+                     deploying this worker (alias lane is fail-closed)"
+                        .into(),
+                )
+            } else {
+                error
+            }
+        })?;
         if !aliases.is_empty() {
             return Ok(HostedRecallRows {
                 beliefs: Vec::new(),

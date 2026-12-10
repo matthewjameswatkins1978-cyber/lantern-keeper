@@ -638,6 +638,11 @@ pub fn search_note_titles(
     SqlStatement::new(sql, params)
 }
 
+/// Maximum normalized alias length in characters. Registration and lookup
+/// share this one bound (the worker's cue gate uses the same constant), so
+/// an alias that could never be probed can never be registered either.
+pub const MAX_ALIAS_CHARS: usize = 120;
+
 /// Canonical form for an explicit alias: Unicode lowercase with every
 /// whitespace run collapsed to one space and edges trimmed. This is an
 /// exact-equality key, not a fuzzy or substring match: dropped accents,
@@ -655,7 +660,13 @@ pub fn normalize_alias(alias: &str) -> String {
 /// Register one explicit alias for a source inside one scope. Registration
 /// is idempotent (`INSERT OR IGNORE` on the composite key) and creates no
 /// authority: it only makes this exact normalized name resolvable later.
-/// An alias that normalizes to empty registers nothing.
+/// The statement itself enforces the pairing: it inserts only when an
+/// active (unarchived) note with this source already exists **in this same
+/// scope** — a mismatched scope, a missing source, or an archived target
+/// inserts nothing. An alias normalizing to empty or longer than
+/// [`MAX_ALIAS_CHARS`] likewise registers nothing. The builder has no
+/// database handle, so enforcement lives in the executed statement, not in
+/// caller discipline. Executing against a pre-0005 schema errors visibly.
 pub fn register_source_alias(
     scope_hash: &str,
     alias: &str,
@@ -663,7 +674,7 @@ pub fn register_source_alias(
     created_at: &str,
 ) -> SqlStatement {
     let alias_norm = normalize_alias(alias);
-    if alias_norm.is_empty() {
+    if alias_norm.is_empty() || alias_norm.chars().count() > MAX_ALIAS_CHARS {
         return SqlStatement::new(
             "INSERT OR IGNORE INTO source_alias (scope_hash, alias_norm, source_id, created_at) SELECT ?1, ?2, ?3, ?4 WHERE 0",
             vec![
@@ -675,7 +686,7 @@ pub fn register_source_alias(
         );
     }
     SqlStatement::new(
-        "INSERT OR IGNORE INTO source_alias (scope_hash, alias_norm, source_id, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO source_alias (scope_hash, alias_norm, source_id, created_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM memory_item m WHERE m.scope_hash = ?1 AND m.source_id = ?3 AND m.archived = 0 AND m.kind = 'note')",
         vec![
             scope_hash.into(),
             alias_norm.into(),
@@ -685,28 +696,32 @@ pub fn register_source_alias(
     )
 }
 
-/// Resolve an explicit alias inside the authorised scope: an indexed
-/// exact-equality point lookup on `source_alias`, joined to the scoped
-/// note projection. It never scans source titles or note bodies, never
-/// crosses scope (alias scope, note scope, and caller scope must agree),
-/// and returns every in-scope source the alias points at — capped at
-/// [`MAX_TITLE_CANDIDATES`], newest first only as a display order, never
-/// as a canonicality claim. More than one row is ambiguity the caller
-/// must disclose, not a version to pick silently.
+/// Resolve an explicit alias inside the authorised scope: an alias-first
+/// indexed exact-equality point lookup (`CROSS JOIN` pins `source_alias`
+/// as the outer loop — the planner may not flip it behind a scope scan),
+/// then a scoped source lookup per alias row via
+/// `memory_item_source_scope`. It never scans source titles or note
+/// bodies, never crosses scope (alias scope, note scope, and caller scope
+/// must agree), and returns every in-scope source the alias points at —
+/// capped at [`MAX_TITLE_CANDIDATES`], newest first only as a display
+/// order, never as a canonicality claim. More than one row is ambiguity
+/// the caller must disclose, not a version to pick silently. Aliases
+/// normalizing to empty or longer than [`MAX_ALIAS_CHARS`] resolve to
+/// nothing, matching registration.
 pub fn search_note_aliases(
     scope_hash: &str,
     alias: &str,
     window: Option<&RecordedWindow>,
 ) -> SqlStatement {
     let alias_norm = normalize_alias(alias);
-    if alias_norm.is_empty() {
+    if alias_norm.is_empty() || alias_norm.chars().count() > MAX_ALIAS_CHARS {
         return SqlStatement::new(
             "SELECT id, content, created_at, source_id FROM memory_item WHERE 0",
             vec![],
         );
     }
     let mut sql = String::from(
-        "SELECT m.id, m.content, m.created_at, m.source_id FROM source_alias a INNER JOIN memory_item m ON m.source_id = a.source_id WHERE a.scope_hash = ? AND a.alias_norm = ? AND m.scope_hash = a.scope_hash AND m.archived = 0 AND m.kind = 'note'",
+        "SELECT m.id, m.content, m.created_at, m.source_id FROM source_alias a CROSS JOIN memory_item m ON m.source_id = a.source_id WHERE a.scope_hash = ? AND a.alias_norm = ? AND m.scope_hash = a.scope_hash AND m.archived = 0 AND m.kind = 'note'",
     );
     let mut params = vec![scope_hash.into(), alias_norm.into()];
     push_window(&mut sql, &mut params, "m.created_at", window);
