@@ -359,6 +359,7 @@ pub enum Tool {
     Correct,
     Remember,
     GetSource,
+    GetSection,
     ListNotes,
     AccessSet,
     AccessGet,
@@ -376,6 +377,7 @@ impl Tool {
             "lantern_correct" => Some(Self::Correct),
             "lantern_remember" => Some(Self::Remember),
             "lantern_get_source" => Some(Self::GetSource),
+            "lantern_get_section" => Some(Self::GetSection),
             "lantern_list_notes" => Some(Self::ListNotes),
             "lantern_access_set" => Some(Self::AccessSet),
             "lantern_access_get" => Some(Self::AccessGet),
@@ -398,6 +400,7 @@ impl Tool {
             Self::Correct => "lantern_correct",
             Self::Remember => "lantern_remember",
             Self::GetSource => "lantern_get_source",
+            Self::GetSection => "lantern_get_section",
             Self::ListNotes => "lantern_list_notes",
         }
     }
@@ -598,6 +601,20 @@ pub fn tool_catalog() -> Value {
                         "source_id": { "type": "string" }
                     },
                     "required": ["scope", "source_id"]
+                }
+            },
+            {
+                "name": "lantern_get_section",
+                "description": "Sections of one exact source whose Markdown heading matches the requested heading (trimmed, case/whitespace-folded exact equality via the native outline parser). Scope-confined exactly like lantern_get_source; every matching section is returned (ambiguous=true when more than one), each byte-bounded by max_bytes. Read-only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": scope_schema,
+                        "source_id": { "type": "string" },
+                        "heading": { "type": "string", "maxLength": 512 },
+                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                    },
+                    "required": ["scope", "source_id", "heading"]
                 }
             },
             {
@@ -1021,6 +1038,96 @@ pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
         offset,
         max_bytes,
     })
+}
+
+/// EW5 hosted section retrieval: one exact source, sections by heading.
+/// Reuses the native outline parser — the hosted surface gains no second
+/// Markdown authority.
+#[derive(Debug)]
+pub struct GetSectionArgs {
+    pub scope: Scope,
+    pub source_id: String,
+    pub heading: String,
+    pub max_bytes: usize,
+}
+
+/// Hard bound on sections returned for one heading cue. More matches than
+/// this are ambiguity the caller must narrow, not rows to enumerate.
+pub const MAX_SECTION_MATCHES: usize = 8;
+
+/// Default per-section byte bound when the caller supplies none.
+pub const DEFAULT_SECTION_MAX_BYTES: usize = 16_384;
+
+pub fn parse_get_section(params: &Value) -> Result<GetSectionArgs, CoreError> {
+    let heading = require_text(params, "heading")?;
+    if heading.trim().is_empty() {
+        return Err(CoreError::Invalid("heading must not be blank".into()));
+    }
+    if heading.chars().count() > 512 {
+        return Err(CoreError::Invalid("heading capped at 512 chars".into()));
+    }
+    let max_bytes = match params.get("max_bytes") {
+        None | Some(Value::Null) => DEFAULT_SECTION_MAX_BYTES,
+        Some(Value::Number(n)) => {
+            let value = n.as_u64().unwrap_or_default() as usize;
+            if value == 0 || value > 1_048_576 {
+                return Err(CoreError::Invalid("max_bytes must be 1..=1048576".into()));
+            }
+            value
+        }
+        Some(_) => return Err(CoreError::Invalid("max_bytes must be a number".into())),
+    };
+    Ok(GetSectionArgs {
+        scope: require_scope(params)?,
+        source_id: require_text(params, "source_id")?,
+        heading,
+        max_bytes,
+    })
+}
+
+/// Canonical key for heading equality: trim, Unicode lowercase, collapse
+/// whitespace runs. Exact after folding — a different word is a different
+/// heading, never a fuzzy near-miss.
+pub fn section_heading_key(heading: &str) -> String {
+    heading
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One matched section's exact byte range in the source content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionHit {
+    pub heading: String,
+    pub level: u8,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Find every section whose heading equals the cue under
+/// [`section_heading_key`], in document order, capped at
+/// [`MAX_SECTION_MATCHES`]. Fenced-code heading lookalikes never match
+/// (the shared native parser owns that rule). Duplicate headings all
+/// match: ambiguity is reported by the caller, never resolved to the
+/// first or newest silently.
+pub fn find_sections(content: &str, heading: &str) -> Vec<SectionHit> {
+    let cue = section_heading_key(heading);
+    if cue.is_empty() {
+        return Vec::new();
+    }
+    lighting_core::parse_outline(content)
+        .headings
+        .into_iter()
+        .filter(|candidate| section_heading_key(&candidate.title) == cue)
+        .take(MAX_SECTION_MATCHES)
+        .map(|candidate| SectionHit {
+            heading: candidate.title,
+            level: candidate.level,
+            start_byte: candidate.start_byte,
+            end_byte: candidate.end_byte,
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -2319,9 +2426,10 @@ mod tests {
     fn catalog_lists_every_declared_tool() {
         let catalog = tool_catalog();
         let tools = catalog["tools"].as_array().expect("tools array");
-        // 8 memory tools + 4 ACCESS-001 §6 access-administration tools
-        // (set/get/list + the dedicated credential-binding surface).
-        assert_eq!(tools.len(), 12);
+        // 9 memory tools (incl. EW5 lantern_get_section) + 4 ACCESS-001 §6
+        // access-administration tools (set/get/list + the dedicated
+        // credential-binding surface).
+        assert_eq!(tools.len(), 13);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(Tool::from_name(name).is_some(), "unknown tool {name}");
@@ -2729,6 +2837,78 @@ mod tests {
         }))
         .expect("equal bounds allowed");
         assert!(equal.is_some());
+    }
+
+    #[test]
+    fn get_section_parses_and_refuses_blank_or_unbounded_cues() {
+        let parsed = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "  Rollback  Plan "
+        }))
+        .expect("section read");
+        // require_text trims the cue's edges; interior spacing is folded
+        // later by section_heading_key at match time.
+        assert_eq!(parsed.heading, "Rollback  Plan");
+        assert_eq!(parsed.max_bytes, DEFAULT_SECTION_MAX_BYTES);
+
+        let capped = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "Plan",
+            "max_bytes": 64
+        }))
+        .expect("capped section read");
+        assert_eq!(capped.max_bytes, 64);
+
+        for bad in [
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "   "}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "x".repeat(513)}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 0}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 1048577}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1"}),
+        ] {
+            assert!(parse_get_section(&bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn find_sections_matches_folded_headings_and_reports_every_duplicate() {
+        let content = "# Guide\n\nIntro.\n\n## Rollback Plan\n\nFirst rollback body.\n\n\
+                       ### Nested Detail\n\nChild.\n\n## Rollback  Plan\n\nSecond rollback body.\n\n\
+                       ```\n## Rollback Plan\n```\n\n#not-a-heading\n";
+        let hits = find_sections(content, "rollback plan");
+        assert_eq!(hits.len(), 2, "both duplicates, fenced lookalike excluded");
+        assert_eq!(hits[0].level, 2);
+        assert_eq!(hits[0].heading, "Rollback Plan");
+        let first_text = &content[hits[0].start_byte..hits[0].end_byte];
+        assert!(first_text.starts_with("## Rollback Plan"));
+        assert!(first_text.contains("Nested Detail"), "section spans nest");
+        let second_text = &content[hits[1].start_byte..hits[1].end_byte];
+        assert!(second_text.contains("Second rollback body."));
+        assert!(
+            second_text.contains("## Rollback Plan"),
+            "fenced lookalike stays body text, not a hit"
+        );
+
+        assert!(find_sections(content, "No Such Heading").is_empty());
+        assert!(
+            find_sections(content, "Rollback").is_empty(),
+            "exact, not prefix"
+        );
+        assert!(find_sections(content, "   ").is_empty());
+    }
+
+    #[test]
+    fn find_sections_caps_ambiguous_matches() {
+        let mut content = String::new();
+        for index in 0..MAX_SECTION_MATCHES + 4 {
+            content.push_str(&format!(
+                "## Repeat {index}\n\n## Repeat\n\nBody {index}.\n"
+            ));
+        }
+        let hits = find_sections(&content, "repeat");
+        assert_eq!(hits.len(), MAX_SECTION_MATCHES);
     }
 
     #[test]

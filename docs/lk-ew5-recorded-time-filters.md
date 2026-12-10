@@ -88,3 +88,21 @@ crates, worker workspace `check --tests` clean.
 `git log origin/lk/easy-wins-candidate..lk/ew5-temporal-spans` shows only the EW5
 delta; the branch's base contains EW1/EW2 by design, and should not be re-read as
 part of this change.
+
+## Addendum — hosted section retrieval (the next increment above, delivered)
+
+`lantern_get_section` (candidate, not deployed) closes the "no
+heading/section retrieval" exclusion using the **same** native outline
+parser (`lighting_core::parse_outline`) — no second Markdown authority on
+the hosted surface, and no schema change: the worker fetches exact bytes
+through the existing scope-confined `source_bytes` read, then matches
+headings by trimmed Unicode-lowercase/whitespace-folded equality. Every
+matching section is returned (capped at eight) with `ambiguous: true`
+when the heading repeats — duplicates are disclosed, never resolved to
+the first. Each section's text is byte-bounded via the existing
+`source_span` (UTF-8-safe, resumable), default 16 KiB, max 1 MiB. A
+heading absent from an existing source is an honest zero-match, not an
+error; a source outside the caller's scope stays `NotFound`, exactly as
+`lantern_get_source`. Fenced-code heading lookalikes cannot match.
+Proof: mcp-core parse/match/cap tests (54 lib tests green), worker
+native + wasm32 checks green; no deploy, no production write.
