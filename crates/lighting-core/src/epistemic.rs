@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::adaptive_lesson::LessonApplicability;
+use crate::adaptive_lesson::{ApplicabilityVerdict, LessonApplicability};
 use crate::{
     BeliefId, BeliefRevisionId, ClaimId, ContextPackId, MemoryItemId, ProposalId, TraceId,
 };
@@ -586,6 +586,19 @@ pub struct ContextPack {
     /// invents a suppressed total.
     #[serde(default)]
     pub soft_memory_capped: bool,
+    /// Structured-lesson offer decisions (LK-14 / EW6 PR-B). Every candidate
+    /// lesson that declared structured applicability is listed with the typed
+    /// predicate verdict and the compile-boundary evidence check. A lesson
+    /// appears in `soft_memories` only when `offered` is true; everything else
+    /// is disclosed here rather than silently dropped.
+    #[serde(default)]
+    pub lesson_decisions: Vec<LessonOfferDecision>,
+    /// Records that were candidates for this pack and are deliberately not
+    /// offered as current, carrying the retired value itself (bounded), why it
+    /// was retired, and the claims/sources that establish it. `omitted_stale_ids`
+    /// remains the id-only view.
+    #[serde(default)]
+    pub retired_records: Vec<RetiredRecord>,
     #[serde(default)]
     pub source_refs: Vec<String>,
     #[serde(default)]
@@ -597,6 +610,103 @@ pub struct ContextPack {
     pub sections: Vec<ContextSection>,
     #[serde(default)]
     pub retrieval_trace: ContextTrace,
+}
+
+/// Bound on retired records disclosed per pack.
+pub const MAX_RETIRED_RECORDS: usize = 8;
+/// Bound on a disclosed retired value, in characters. Longer values are
+/// truncated with an explicit marker and a `truncated` flag, never summarised.
+pub const MAX_RETIRED_VALUE_CHARS: usize = 512;
+
+/// One structured lesson considered for this pack.
+///
+/// The predicate in [`crate::adaptive_lesson`] decides applicability; the
+/// compile boundary decides whether the outcome evidence handle actually
+/// verifies. Both are disclosed so an exclusion is never silent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonOfferDecision {
+    pub memory_item_id: String,
+    /// True only when the predicate returned `Applicable` *and* the handle
+    /// check verified. This is the sole path by which a structured lesson
+    /// reaches `soft_memories`.
+    pub offered: bool,
+    /// Typed predicate verdict, when the predicate was consulted at all.
+    #[serde(default)]
+    pub verdict: Option<ApplicabilityVerdict>,
+    /// Why an otherwise-applicable lesson was not offered here.
+    #[serde(default)]
+    pub blocked: Option<LessonBlocked>,
+    /// Compile-boundary check of the declared outcome evidence handle.
+    #[serde(default)]
+    pub outcome_evidence: Option<OutcomeEvidenceCheck>,
+}
+
+/// Compile-boundary reason for not offering a structured lesson.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LessonBlocked {
+    /// Structured lessons require an authorized, scope-bound read. The native
+    /// fetch-all compile path has no identified holder, so it offers none.
+    UnauthorizedRead,
+    /// The predicate said `Applicable`, but the declared outcome evidence
+    /// handle did not verify against an existing evidence record.
+    OutcomeEvidenceUnverified { detail: String },
+    /// The per-pack handle-verification budget was exhausted before this
+    /// lesson, so its handle is unverified rather than assumed good.
+    VerificationBudgetExhausted,
+}
+
+/// Result of the mandatory compile-boundary evidence-handle check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeEvidenceCheck {
+    /// The handle exactly as declared by the lesson.
+    pub evidence_handle: String,
+    /// Who or what the outcome is attributed to, as declared.
+    pub attributed_to: String,
+    /// Evidence kind the handle resolved to (`source`), when it verified.
+    #[serde(default)]
+    pub resolved_kind: Option<String>,
+    /// Why the handle did not verify; `None` means verified.
+    #[serde(default)]
+    pub unverified_reason: Option<String>,
+}
+
+impl OutcomeEvidenceCheck {
+    pub fn verified(&self) -> bool {
+        self.unverified_reason.is_none()
+    }
+}
+
+/// A record that was a candidate for this pack and is deliberately not offered
+/// as current. Carries the retired value and its provenance so a reader can say
+/// *what* was retired, not merely which id was skipped.
+///
+/// Every field is copied from the record itself or from the claims/sources that
+/// establish it: nothing here is inferred, summarised or reformatted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredRecord {
+    pub id: String,
+    /// Record kind, `belief` today.
+    pub kind: String,
+    /// The retired value, truncated to [`MAX_RETIRED_VALUE_CHARS`].
+    pub retired_value: String,
+    /// True when `retired_value` was truncated to the bound above.
+    #[serde(default)]
+    pub truncated: bool,
+    /// The record's own recorded state (`active`, `disputed`, `superseded`,
+    /// `archived`).
+    pub state: String,
+    /// The record's own stale flag.
+    #[serde(default)]
+    pub stale: bool,
+    /// The record's own `stale_reason`, verbatim, when recorded.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Claim and source/episode ids that establish the retired value.
+    #[serde(default)]
+    pub provenance: Vec<String>,
+    /// When the record stopped being current, when the record says so.
+    #[serde(default)]
+    pub retired_at: Option<DateTime<Utc>>,
 }
 
 /// One query-overlapping section of a source outline.

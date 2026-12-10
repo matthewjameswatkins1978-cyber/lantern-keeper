@@ -258,6 +258,7 @@ async fn section_ranking_corpus_baseline() -> Result<(), Box<dyn Error>> {
                     .ok_or_else(|| format!("{}: context query needs text", query.id))?;
                 let request = ContextCompileRequest {
                     query: text.to_owned(),
+                    task_context: None,
                     actor: Some("bench".to_owned()),
                     project_hints: Vec::new(),
                     scope: query.scope.clone().unwrap_or_default(),
@@ -559,6 +560,7 @@ Other rows without the target identifier.
 
     let context_request = |query: &str, project: &str| ContextCompileRequest {
         query: query.to_owned(),
+        task_context: None,
         actor: Some("bench".to_owned()),
         project_hints: Vec::new(),
         scope: BTreeMap::from([("project".to_owned(), project.to_owned())]),

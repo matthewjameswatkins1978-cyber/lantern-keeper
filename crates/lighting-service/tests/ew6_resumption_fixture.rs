@@ -64,6 +64,7 @@ fn fixture_scope() -> Scope {
 fn request(query: &str) -> ContextCompileRequest {
     ContextCompileRequest {
         query: query.to_owned(),
+        task_context: None,
         actor: Some("ew6-fixture".to_owned()),
         project_hints: Vec::new(),
         scope: fixture_scope(),
@@ -177,6 +178,7 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
         service
             .remember_soft(lighting_service::epistemic_dto::MemoryItemRequest {
                 kind,
+                lesson_applicability: None,
                 content: item["content"].as_str().expect("content").to_owned(),
                 source_id,
                 episode_id: None,
@@ -225,6 +227,7 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
         service
             .remember_soft(lighting_service::epistemic_dto::MemoryItemRequest {
                 kind: bulk_kinds[index % bulk_kinds.len()],
+                lesson_applicability: None,
                 content: format!("{seed_text} follow-up {index}"),
                 source_id: None,
                 episode_id: None,

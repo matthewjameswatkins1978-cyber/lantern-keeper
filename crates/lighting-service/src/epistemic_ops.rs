@@ -1,22 +1,26 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use lighting_core::lexical::context_tokens;
 use lighting_core::{
-    Belief, BeliefId, BeliefLineage, BeliefRevision, BeliefRevisionId, BeliefState, Claim, ClaimId,
-    ContextPack, ContextPackId, ContextSection, ContextTrace, CorrectionIdempotencyRecord,
-    CorrectionWriteBatch, DimensionDefinition, Episode, EpisodeTitle, EpistemicError,
-    EpistemicRepository, EpistemicRepositoryError, MemoryItem, MemoryItemSearch,
-    MemoryPathRepository, NewBelief, NewClaim, NewGraphRelation, NewMemoryItem, NewSource,
-    PredicateDefinition, PredicateStatus, Proposal, ProposalId, ReconciliationAction,
-    ReconciliationDecision, Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
-    Stance, StoreSourceResult, Trace, TraceId, TrustClass, normalize_registry_key,
-    propagate_stale_beliefs, reconcile_claim,
+    ApplicabilityContext, ApplicabilityVerdict, Belief, BeliefId, BeliefLineage, BeliefRevision,
+    BeliefRevisionId, BeliefState, Claim, ClaimId, ContextPack, ContextPackId, ContextSection,
+    ContextTrace, CorrectionIdempotencyRecord, CorrectionWriteBatch, DimensionDefinition, Episode,
+    EpisodeTitle, EpistemicError, EpistemicRepository, EpistemicRepositoryError, LessonBlocked,
+    LessonOfferDecision, MAX_RETIRED_RECORDS, MAX_RETIRED_VALUE_CHARS, MemoryItem,
+    MemoryItemSearch, MemoryPathRepository, NewBelief, NewClaim, NewGraphRelation, NewMemoryItem,
+    NewSource, OutcomeEvidence, OutcomeEvidenceCheck, PredicateDefinition, PredicateStatus,
+    Proposal, ProposalId, ReconciliationAction, ReconciliationDecision, RetiredRecord, Source,
+    SourceContent, SourceKind, SourceRepository, SourceTitle, Stance, StoreSourceResult, Trace,
+    TraceId, TrustClass, normalize_registry_key, propagate_stale_beliefs, reconcile_claim,
 };
 use sha2::{Digest, Sha256};
 
 use crate::epistemic_dto::{
-    BeliefRequest, ClaimRequest, ContextCompileRequest, CorrectionRequest,
+    BeliefRequest, ClaimRequest, CompileTaskContext, ContextCompileRequest, CorrectionRequest,
     DimensionDefinitionRequest, ForemanReviewRequest, LiveClaimRequest, MemoryItemRequest,
     MemoryItemSearchRequest, PredicateDefinitionRequest, ReconcileClaimRequest, RelationRequest,
 };
@@ -72,6 +76,12 @@ const SCOPED_CANDIDATE_LIMIT: usize = 128;
 /// Bounded point lookups; typed nonaccepted beyond. D1 batched hydration is
 /// an M2 concern.
 const MAX_LINEAGE_HYDRATION_IDS: usize = 512;
+/// Hard cap on outcome-evidence handle checks per compiled pack.
+///
+/// Handle verification is a mandatory gate, so it must also be bounded: a
+/// hostile corpus cannot force unbounded work, and a past-budget lesson is
+/// recorded as `VerificationBudgetExhausted` rather than assumed good.
+const MAX_OUTCOME_EVIDENCE_CHECKS: usize = 16;
 /// Response-size ceiling for hosted context packs (256 KiB, aligned with
 /// `docs/mcp.md`).
 const HOSTED_CONTEXT_PACK_MAX_BYTES: usize = 256 * 1024;
@@ -1141,6 +1151,15 @@ impl EpistemicService {
         &self,
         request: MemoryItemRequest,
     ) -> Result<MemoryItem, EpistemicOperationError> {
+        // Applicability is a claim about evidence, so a malformed claim is
+        // refused at capture rather than stored and reasoned about later.
+        if let Some(applicability) = request.lesson_applicability.as_ref() {
+            applicability.validate().map_err(|error| {
+                EpistemicOperationError::Invalid(format!(
+                    "lesson applicability is malformed: {error}"
+                ))
+            })?;
+        }
         let item = MemoryItem::new(NewMemoryItem {
             episode_id: request.episode_id,
             source_id: request.source_id,
@@ -1154,7 +1173,8 @@ impl EpistemicService {
             salience: request.salience,
             created_at: Utc::now(),
         })
-        .map_err(map_domain_error)?;
+        .map_err(map_domain_error)?
+        .with_lesson_applicability(request.lesson_applicability);
         // Store dedupe is capture identity, not content alone: verify that what
         // came back is the capture this caller submitted, so a replay can never
         // hand this caller another scope's or holder's record. A store that
@@ -1278,6 +1298,8 @@ impl EpistemicService {
             beliefs: all_beliefs,
             memories: all_memories,
             claims,
+            memory_authorized: false,
+            task_context: None,
         });
         let mut pack = selection.pack;
         self.attach_sections(&mut pack).await?;
@@ -1401,6 +1423,7 @@ impl EpistemicService {
         let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
             EpistemicOperationError::Invalid("context ID could not be created".to_owned())
         })?;
+        let memory_authorized = request.actor.is_some();
         let mut pack = compile_select(CompileSelectInput {
             query,
             intent: request.intent,
@@ -1414,6 +1437,8 @@ impl EpistemicService {
             beliefs,
             memories,
             claims,
+            memory_authorized,
+            task_context: request.task_context,
         })
         .pack;
         pack.soft_memory_capped = soft_memory_capped;
@@ -1847,12 +1872,114 @@ struct CompileSelectInput {
     beliefs: Vec<Belief>,
     memories: Vec<MemoryItem>,
     claims: Vec<Claim>,
+    /// True only when `memories` came from an authorized, holder-bound scoped
+    /// read. The native fetch-all path passes `false` and therefore never
+    /// offers a structured lesson, whatever the predicate would say.
+    memory_authorized: bool,
+    /// Task context declared by the request. Omitted means no structured
+    /// lesson can be `Applicable`: there is nothing to assess against, and cue
+    /// text is never inferred from the query prose.
+    task_context: Option<CompileTaskContext>,
 }
 
 struct CompileSelectOutput {
     pack: ContextPack,
     /// Exact `Trace.details` payload for the native caller to persist.
     trace_details: BTreeMap<String, String>,
+}
+
+/// The already-authorized evidence a pack may resolve a handle against.
+struct EvidenceSet<'a> {
+    claim_ids: BTreeSet<&'a str>,
+    /// belief id -> (recorded stale, still recorded current)
+    beliefs: &'a BTreeMap<String, (bool, bool)>,
+    memory_item_ids: BTreeSet<String>,
+    source_ids: &'a BTreeSet<String>,
+    episode_ids: &'a BTreeSet<String>,
+}
+
+/// Compile-boundary verification of a declared outcome evidence handle.
+///
+/// The predicate in `adaptive_lesson` checks only that a handle is *present*.
+/// Resolving it is this boundary's job, and it resolves against evidence the
+/// pack already fetched under authorization: no new read, no trust in the
+/// lesson's own claim about its evidence. A blank, untyped, unknown-kind,
+/// missing, stale or no-longer-current handle is recorded as unverified, and an
+/// unverified lesson is never offered.
+fn verify_outcome_evidence(
+    declared: Option<&OutcomeEvidence>,
+    evidence: &EvidenceSet<'_>,
+    subject: &str,
+) -> OutcomeEvidenceCheck {
+    let Some(declared) = declared else {
+        return OutcomeEvidenceCheck {
+            evidence_handle: String::new(),
+            attributed_to: String::new(),
+            resolved_kind: None,
+            unverified_reason: Some("lesson declares no outcome evidence".to_owned()),
+        };
+    };
+    let mut check = OutcomeEvidenceCheck {
+        evidence_handle: declared.evidence_handle.clone(),
+        attributed_to: declared.attributed_to.clone(),
+        resolved_kind: None,
+        unverified_reason: None,
+    };
+    let handle = declared.evidence_handle.trim();
+    if declared.attributed_to.trim().is_empty() {
+        check.unverified_reason =
+            Some("outcome evidence is not attributed to any actor or receipt".to_owned());
+        return check;
+    }
+    let Some((kind, id)) = handle.split_once(':') else {
+        check.unverified_reason = Some(format!(
+            "evidence handle '{handle}' is not a typed <kind>:<id> handle"
+        ));
+        return check;
+    };
+    let kind = kind.trim().to_ascii_lowercase();
+    let id = id.trim();
+    let reason = match kind.as_str() {
+        "claim" => (!evidence.claim_ids.contains(id)).then(|| {
+            format!("evidence handle '{handle}' does not resolve to a claim in this corpus")
+        }),
+        "belief" => match evidence.beliefs.get(id) {
+            Some((false, true)) => None,
+            Some((true, _)) => Some(format!(
+                "evidence handle '{handle}' resolves to a belief recorded as stale"
+            )),
+            Some(_) => Some(format!(
+                "evidence handle '{handle}' resolves to a belief that is no longer current"
+            )),
+            None => Some(format!(
+                "evidence handle '{handle}' does not resolve to a belief in this corpus"
+            )),
+        },
+        "memory_item" if id == subject => {
+            // A lesson citing itself is not evidence that the outcome was
+            // verified: the handle would resolve trivially for any capture.
+            Some(format!(
+                "evidence handle '{handle}' cites the lesson itself"
+            ))
+        }
+        "memory_item" => (!evidence.memory_item_ids.contains(id)).then(|| {
+            format!("evidence handle '{handle}' does not resolve to a memory item in this corpus")
+        }),
+        "source" => (!evidence.source_ids.contains(id)).then(|| {
+            format!("evidence handle '{handle}' does not resolve to a source in this corpus")
+        }),
+        "episode" => (!evidence.episode_ids.contains(id)).then(|| {
+            format!("evidence handle '{handle}' does not resolve to an episode in this corpus")
+        }),
+        other => Some(format!(
+            "evidence handle kind '{other}' cannot be verified at the compile boundary"
+        )),
+    };
+    match reason {
+        Some(reason) => check.unverified_reason = Some(reason),
+        None => check.resolved_kind = Some(kind),
+    }
+    check
 }
 
 fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
@@ -1869,6 +1996,8 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         beliefs: all_beliefs,
         memories: all_memories,
         claims,
+        memory_authorized,
+        task_context,
     } = input;
     let mut searchable_query = query.clone();
     for hint in &project_hints {
@@ -1910,14 +2039,138 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
     });
-    let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = all_memories
-        .into_iter()
-        .map(|memory| {
-            let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
-            (score, reasons, memory)
+    // Evidence handles must resolve inside evidence this pack already fetched
+    // under authorization. Nothing here performs a new read, and nothing trusts
+    // a lesson's own claim about its own evidence.
+    let belief_evidence: BTreeMap<String, (bool, bool)> = belief_candidates
+        .iter()
+        .map(|(_, _, belief)| {
+            (
+                belief.id.to_string(),
+                (belief.stale, belief.state == BeliefState::Active),
+            )
         })
-        .filter(|(score, _, _)| *score > 0)
         .collect();
+    let mut source_evidence: BTreeSet<String> = claims
+        .iter()
+        .filter_map(|claim| claim.source_id.clone())
+        .collect();
+    let mut episode_evidence: BTreeSet<String> = claims
+        .iter()
+        .filter_map(|claim| claim.episode_id.clone())
+        .collect();
+    for memory in &all_memories {
+        if let Some(source_id) = &memory.source_id {
+            source_evidence.insert(source_id.clone());
+        }
+        if let Some(episode_id) = &memory.episode_id {
+            episode_evidence.insert(episode_id.clone());
+        }
+    }
+    let evidence = EvidenceSet {
+        claim_ids: claims.iter().map(|claim| claim.id.as_str()).collect(),
+        beliefs: &belief_evidence,
+        memory_item_ids: all_memories
+            .iter()
+            .map(|memory| memory.id.to_string())
+            .collect(),
+        source_ids: &source_evidence,
+        episode_ids: &episode_evidence,
+    };
+    // Applicability runs only after authorization, and only against task context
+    // the caller actually declared. Every structured lesson considered appears in
+    // `lesson_decisions` with a typed reason, so an exclusion is never silent.
+    let task_facts: Vec<&str> = task_context
+        .as_ref()
+        .map(|context| context.facts.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let task_tool = task_context.as_ref().and_then(|context| {
+        context
+            .tool_name
+            .as_deref()
+            .map(|name| (name, context.tool_version.as_deref()))
+    });
+    let observed_failure = task_context
+        .as_ref()
+        .and_then(|context| context.observed_failure.as_deref());
+    let applicability_context = ApplicabilityContext {
+        task_cue: &query,
+        tool: task_tool,
+        facts: &task_facts,
+        observed_failure,
+    };
+    let mut lesson_decisions: Vec<LessonOfferDecision> = Vec::new();
+    let mut evidence_checks = 0usize;
+    let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = Vec::new();
+    for memory in all_memories {
+        let memory_item_id = memory.id.to_string();
+        let Some(applicability) = memory.lesson_applicability.clone() else {
+            let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
+            if score > 0 {
+                memory_candidates.push((score, reasons, memory));
+            }
+            continue;
+        };
+        if !memory_authorized {
+            // A structured lesson is a scope- and holder-bound knowledge claim.
+            // Without an authorized, holder-identified read there is nobody to
+            // offer it to, so the native fetch-all path offers none.
+            lesson_decisions.push(LessonOfferDecision {
+                memory_item_id,
+                offered: false,
+                verdict: None,
+                blocked: Some(LessonBlocked::UnauthorizedRead),
+                outcome_evidence: None,
+            });
+            continue;
+        }
+        let verdict = applicability.assess(&applicability_context);
+        if verdict != ApplicabilityVerdict::Applicable {
+            lesson_decisions.push(LessonOfferDecision {
+                memory_item_id,
+                offered: false,
+                verdict: Some(verdict),
+                blocked: None,
+                outcome_evidence: None,
+            });
+            continue;
+        }
+        let (check, blocked) = if evidence_checks >= MAX_OUTCOME_EVIDENCE_CHECKS {
+            (None, Some(LessonBlocked::VerificationBudgetExhausted))
+        } else {
+            evidence_checks += 1;
+            let check = verify_outcome_evidence(
+                applicability.outcome_evidence.as_ref(),
+                &evidence,
+                &memory_item_id,
+            );
+            let blocked = if check.verified() {
+                None
+            } else {
+                Some(LessonBlocked::OutcomeEvidenceUnverified {
+                    detail: check.unverified_reason.clone().unwrap_or_default(),
+                })
+            };
+            (Some(check), blocked)
+        };
+        let offered = blocked.is_none();
+        if offered {
+            let (score, mut reasons) = memory_relevance_details(&memory, &query_tokens);
+            reasons.push("structured-lesson-applicable".to_owned());
+            reasons.push("outcome-evidence-verified".to_owned());
+            // An applicable lesson with verified evidence is a candidate even
+            // with no lexical overlap: the predicate is the authority here and
+            // cue scoring is only a hint.
+            memory_candidates.push((score.max(1), reasons, memory));
+        }
+        lesson_decisions.push(LessonOfferDecision {
+            memory_item_id,
+            offered,
+            verdict: Some(verdict),
+            blocked,
+            outcome_evidence: check,
+        });
+    }
     memory_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
         right_score
             .cmp(left_score)
@@ -1947,6 +2200,51 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         .iter()
         .filter(|(_, _, belief)| belief.stale)
         .map(|(_, _, belief)| belief.id.to_string())
+        .collect::<Vec<_>>();
+    // Retired-value disclosure: an id alone cannot tell a reader WHICH value was
+    // retired, which is exactly the gap the fresh-context trial found. Every
+    // field below is copied from the record or from the claims that establish
+    // it: nothing is inferred, summarised or reformatted. Bounded per pack.
+    let retired_records = belief_candidates
+        .iter()
+        .map(|(_, _, belief)| belief)
+        .filter(|belief| belief.stale || belief.state != BeliefState::Active)
+        .take(MAX_RETIRED_RECORDS)
+        .map(|belief| {
+            let declared: String = belief
+                .current_value
+                .chars()
+                .take(MAX_RETIRED_VALUE_CHARS)
+                .collect();
+            let mut provenance: Vec<String> = Vec::new();
+            for claim_id in belief
+                .lineage
+                .supporting_claim_ids
+                .iter()
+                .chain(belief.lineage.contradictory_claim_ids.iter())
+            {
+                push_unique(&mut provenance, claim_id.clone());
+                if let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) {
+                    if let Some(source_id) = &claim.source_id {
+                        push_unique(&mut provenance, source_id.clone());
+                    }
+                    if let Some(episode_id) = &claim.episode_id {
+                        push_unique(&mut provenance, episode_id.clone());
+                    }
+                }
+            }
+            RetiredRecord {
+                id: belief.id.to_string(),
+                kind: "belief".to_owned(),
+                retired_value: declared,
+                truncated: belief.current_value.chars().count() > MAX_RETIRED_VALUE_CHARS,
+                state: format!("{:?}", belief.state).to_lowercase(),
+                stale: belief.stale,
+                detail: belief.stale_reason.clone(),
+                provenance,
+                retired_at: belief.known_to.or(belief.valid_to),
+            }
+        })
         .collect::<Vec<_>>();
 
     let mut selected_beliefs = Vec::new();
@@ -2092,6 +2390,8 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         legacy_beliefs,
         soft_memories: selected_memories,
         soft_memory_capped: false,
+        lesson_decisions,
+        retired_records,
         source_refs,
         episode_refs,
         sections: Vec::new(),
@@ -2566,6 +2866,8 @@ mod tests {
             beliefs,
             memories: Vec::new(),
             claims: Vec::new(),
+            memory_authorized: false,
+            task_context: None,
         })
     }
 
