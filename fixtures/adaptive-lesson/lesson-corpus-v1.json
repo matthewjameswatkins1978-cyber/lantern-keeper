@@ -1,0 +1,128 @@
+{
+  "schema": "lantern-adaptive-lesson-corpus-v1",
+  "description": "Synthetic, reproducible lesson-activation corpus for the LK-13 adaptive memory pilot. Records are ordinary MemoryItems (no schema change). Queries are held-out task cues; expectations say which lessons may fire and which must stay silent.",
+  "notes": [
+    "No private workshop content: every lesson is a synthetic statement about this repository's own tooling.",
+    "The pilot measures deterministic activation of an ordinary note versus a structured lesson at the memory layer. It does not run a model, so it cannot by itself prove session-to-session transfer; see docs/ADAPTIVE_LESSON_PILOT.md for that boundary.",
+    "family measured_only = the baseline is expected to miss the label; the runner reports it instead of failing the run. family hard = a stated guarantee that must hold."
+  ],
+  "lessons": [
+    {
+      "ref": "lesson-cargo-target",
+      "kind": "lesson",
+      "content": "When cargo build fails inside the surrealkv embedded store, delete the build target directory before rebuilding.",
+      "salience": 0.9,
+      "archived": false,
+      "role": "structured_lesson",
+      "trigger_cues": ["cargo", "build", "surrealkv", "embedded", "target"],
+      "preventive_rule": "delete the target directory before rebuilding"
+    },
+    {
+      "ref": "lesson-intercom-reply",
+      "kind": "lesson",
+      "content": "Pi intercom reply refuses a message id that is not the pending ask id; re-list pending asks before replying.",
+      "salience": 0.8,
+      "archived": false,
+      "role": "structured_lesson",
+      "trigger_cues": ["intercom", "pending", "reply"],
+      "preventive_rule": "re-list pending asks before replying"
+    },
+    {
+      "ref": "constraint-d1-alias-retired",
+      "kind": "negative_constraint",
+      "content": "Never apply two D1 alias migration passes in one deploy.",
+      "salience": 0.7,
+      "archived": true,
+      "role": "corrected_predecessor",
+      "trigger_cues": ["alias", "migration", "deploy"],
+      "preventive_rule": "superseded by constraint-d1-alias-corrected"
+    },
+    {
+      "ref": "constraint-d1-alias-corrected",
+      "kind": "negative_constraint",
+      "content": "D1 alias migration is split into migration 0005a and 0005b; apply both in one deploy and never re-run 0005a.",
+      "salience": 0.9,
+      "archived": false,
+      "role": "structured_lesson",
+      "trigger_cues": ["alias", "migration", "deploy", "0005a"],
+      "preventive_rule": "apply 0005a then 0005b once, never re-run 0005a"
+    },
+    {
+      "ref": "lesson-doctor-330",
+      "kind": "lesson",
+      "content": "On tool_version 3.3.0 the lantern doctor check requires a path argument.",
+      "salience": 0.6,
+      "archived": false,
+      "role": "version_scoped_lesson",
+      "trigger_cues": ["lantern", "doctor", "path"],
+      "preventive_rule": "pass a path argument to lantern doctor"
+    },
+    {
+      "ref": "note-starter-control",
+      "kind": "reference",
+      "content": "Sourdough starter hydration ratio is one hundred percent by weight.",
+      "salience": 0.3,
+      "archived": false,
+      "role": "unrelated_control_note",
+      "trigger_cues": ["sourdough", "starter", "hydration", "weight"],
+      "preventive_rule": "none (control record; proves a non-lesson note still activates on its own cue)"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "cue_match",
+      "family": "correct_activation",
+      "kind": "hard",
+      "query": "cargo build fails surrealkv embedded target",
+      "expect_fires": ["lesson-cargo-target"],
+      "expect_silent": ["lesson-intercom-reply", "lesson-doctor-330", "note-starter-control"],
+      "why": "The task cue names the failure the lesson prevents, so prevention must be offered."
+    },
+    {
+      "id": "lookalike_task",
+      "family": "wrong_activation",
+      "kind": "measured_only",
+      "query": "cargo test rebuilds the target directory on every run",
+      "expect_fires": [],
+      "expect_silent": ["lesson-cargo-target", "lesson-intercom-reply", "note-starter-control"],
+      "why": "A build-failure lesson is irrelevant to a slow test run. Lexical overlap alone is predicted to activate it, which is the measured weakness of the ordinary-note arm."
+    },
+    {
+      "id": "genuine_no_match",
+      "family": "correct_silence",
+      "kind": "hard",
+      "query": "what hydration ratio should the sourdough starter use by weight",
+      "expect_fires": ["note-starter-control"],
+      "expect_silent": [
+        "lesson-cargo-target",
+        "lesson-intercom-reply",
+        "lesson-doctor-330",
+        "constraint-d1-alias-corrected"
+      ],
+      "why": "Healthy, active records with no cue overlap must stay out of the pack: silence is a correct outcome, not a recall failure."
+    },
+    {
+      "id": "outdated_tool_version",
+      "family": "stale_applicability",
+      "kind": "measured_only",
+      "query": "lantern doctor path on tool_version 4.0.1",
+      "expect_fires": [],
+      "expect_silent": ["lesson-doctor-330"],
+      "why": "The lesson is scoped to tool_version 3.3.0, so applying it to 4.0.1 is wrong activation. MemoryItem has no version field, so the baseline is predicted to activate it anyway."
+    },
+    {
+      "id": "correction_precedence",
+      "family": "correction_precedence",
+      "kind": "hard",
+      "query": "D1 alias migration deploy pass for 0005a",
+      "expect_fires": ["constraint-d1-alias-corrected"],
+      "expect_silent": [
+        "lesson-cargo-target",
+        "lesson-intercom-reply",
+        "note-starter-control"
+      ],
+      "expect_never_present": ["constraint-d1-alias-retired"],
+      "why": "A corrected lesson replaces its predecessor: the successor must fire and the retired record must never be offered again."
+    }
+  ]
+}
