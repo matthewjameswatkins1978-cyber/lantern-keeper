@@ -38,12 +38,20 @@ Legacy cutover flag stays **false**. Do not re-enable it.
 
 ## 2. Backup first (existing route, proven tonight)
 
-Run the one-script backup (daily + pre-upgrade trigger; no daemon):
+Run the one-script backup (daily + pre-upgrade trigger; no daemon) **from the $FINAL_SHA checkout** — its manifest records `git_head`; proceed only if that equals $FINAL_SHA and the export is fresh from this step (earlier preparation exports do not satisfy this gate):
 
 ```
 $env:LANTERN_BACKUP_PASSPHRASE = '<owner passphrase, alphanumeric>'
 powershell -File scripts\lantern-backup.ps1   # add -UploadDrive only if an rclone gdrive remote exists
 ```
+
+Key custody: the passphrase lives only in the owner's environment /
+password manager (never in this repo, manifest, or logs). Tonight's
+proof-run encrypted archives used throwaway session passphrases that
+were never stored: those .7z files are unrecoverable and must not be
+treated as backups (their plaintext SQL/ZIP siblings are the proven
+copies and are retained untouched). Production runs must use the
+owner-held passphrase so the encrypted copy is actually recoverable.
 
 Tonight's proven result (2026-12-10): authenticated remote export
 29,459,567 bytes, sha256
@@ -57,6 +65,14 @@ identical sha256 and re-imports to the same counts. Note: wrangler-local
 CLI `.read` into a fresh local DB file (script does this). Production
 currently has **no `source_alias` table** (0005 not yet applied) — expected;
 step 3 applies it.
+
+Gate precision: this F-archive route does NOT satisfy the workflow
+bucket gate and is not off-device durability. Use it for a manual run
+only with Lucy's explicit acceptance recorded in the release PR; the
+workflow itself stays fail-closed until the bucket variable is declared.
+The native-store snapshot in the zip is a live file copy excluding LOCK
+with no quiesce — it is **not** a proven consistent native restore
+(only the D1 export/restore above is proven).
 
 Off-device copy status: the private Drive folder "Lantern Keeper Backups"
 (id `1WwCwSSzci1hD7pGZzTzln0X8TDyDZ_Iw`) exists, but `rclone listremotes`
