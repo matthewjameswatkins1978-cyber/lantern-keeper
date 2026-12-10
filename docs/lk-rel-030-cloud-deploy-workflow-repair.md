@@ -138,6 +138,13 @@ Disposable local Worker/D1 only (wrangler 4.168.0 dev --local, fresh persist dir
 | Named-document recall (#36) | native title/alias lane exists in service recall | hosted search is the #36 defect site | fixtures/recall-doctrine-001/acceptance-v1.json (unexecuted acceptance) |
 | Backup/restore | local SurrealKV files (operator-held) | D1 export (workflow gate added); restore = SQL import rehearsed locally | local dump/import equality above |
 
+## LK-REL-030-B addendum (Lucy second HOLD)
+
+- Active traffic is read from `wrangler deployments list --json` (latest deployment by created_on; exactly one version at 100% required, split/unknown fails closed), never from `versions list` (uploads are not traffic). Deploy pins the active version before deploying and refuses without one; rollback compares live active traffic to the pin (unchanged = no-op even when a new version was merely uploaded), restores only the pinned version, then re-reads deployments and verifies the pin is active at 100%. Fake-wrangler harness (`scripts/test-deploy-rollback-fakes.py`) covers post-change restore+verify, upload-only no-op, no-marker no-op, and split-traffic refusal: PASS.
+- Backup durability: the pre-migration export now must be uploaded to the operator-declared private R2 bucket (`LANTERN_DEPLOY_BACKUP_R2_BUCKET`) and read back with sha256 equality before any mutation; RUNNER_TEMP is staging only and the backup is never a workflow artifact. Undeclared bucket = fail closed (documented operator follow-up).
+- Proof origin is bound by exact equality to declared `LANTERN_DEPLOY_EXPECTED_WORKER_URL` (no prefix matching).
+- Known schema states only: the migration step derives known markers from the checked-in migrations (hosted-1/2/3) and refuses any other/future marker before mutating (proven locally with marker hosted-9 on a disposable copy). Probe failures are captured outside condition contexts with explicit fail-closed handling (no swallowed conditional failures).
+
 ## What this does NOT prove
 
 - **Nothing was deployed.** The proof steps (health, search, correction, replay,

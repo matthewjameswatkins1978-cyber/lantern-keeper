@@ -132,16 +132,30 @@ def main() -> int:
         failures.append("0001 is not guarded against replaying over an existing schema marker (downgrade risk)")
     if "EXPECTED_SCHEMA" not in migrations_step:
         failures.append("the migration step does not assert the derived schema_version afterwards")
-    if "versions list" not in deploy_step or "lantern-prior-version" not in deploy_step:
-        failures.append("the deploy step does not pin the exact prior version before deploying")
-    if deploy_step.index("versions list") > deploy_step.index("wrangler deploy"):
-        failures.append("the prior version is captured only after deploy starts")
+    if "deployments list" not in deploy_step or "lantern-prior-version" not in deploy_step:
+        failures.append("the deploy step does not pin the exact prior ACTIVE deployment before deploying")
+    if "wrangler versions list" in deploy_step or "wrangler versions list" in rollback_step:
+        failures.append("deploy/rollback still reads traffic from versions list (uploads are not traffic)")
+    if deploy_step.index("wrangler deployments list") > deploy_step.index("wrangler deploy --config"):
+        failures.append("the prior deployment is captured only after deploy starts")
+    if "percentage" not in deploy_step or "percentage" not in rollback_step:
+        failures.append("active-traffic parsing does not enforce a single 100% deployment (split/unknown must fail closed)")
     if "CURRENT_VERSION" not in rollback_step or "Traffic unchanged" not in rollback_step:
         failures.append("the rollback step does not compare live traffic against the pin before restoring")
     if 'wrangler rollback "$PRIOR_VERSION"' not in rollback_step:
         failures.append("the rollback step does not restore the exact pinned prior version")
-    if "LANTERN_WORKER_URL" not in identity_step or "EXPECTED_WORKER" not in identity_step.split("LANTERN_WORKER_URL")[-1]:
-        failures.append("the proof URL is not bound to the declared deploy target")
+    if "VERIFY_VERSION" not in rollback_step:
+        failures.append("the rollback step does not verify active traffic after restoring")
+    if "d1 export" not in backup_step or "r2 object put" not in backup_step or "restore verification failed" not in backup_step:
+        failures.append("the backup gate has no durable bucket upload + restore verification")
+    if "LANTERN_DEPLOY_BACKUP_R2_BUCKET" not in backup_step:
+        failures.append("the backup gate does not fail closed when no durable bucket is declared")
+    if "EXPECTED_WORKER_URL" not in identity_step or "!= \"$EXPECTED_WORKER_URL\"" not in identity_step:
+        failures.append("the proof URL is not bound by exact equality to the declared origin")
+    if "KNOWN_STATES" not in migrations_step or "unknown/future schema_version" not in migrations_step:
+        failures.append("the migration step does not reject unknown/future schema markers before mutating")
+    if 'CURRENT_MARKER="$(schema_marker)" ||' not in migrations_step:
+        failures.append("conditional probe failures can still be swallowed in the migration step")
     if "--remote" not in migrations_step:
         failures.append("the migration step does not target the deployed D1 instance")
     for required in ("0002_*", "0003_*"):

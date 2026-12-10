@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Exercise the workflow's deploy/rollback step bodies against a fake wrangler.
+"""Exercise deploy/rollback step bodies against a fake wrangler (deployments model).
 
-No live Cloudflare calls: a bash shim named ``wrangler`` backed by a state
-file emulates exactly the three verbs the steps use (``versions list``,
-``deploy``, ``rollback``). The extracted step bodies are the workflow's own
-``run:`` text, unmodified. Cases:
+No live Cloudflare calls. A bash shim named ``wrangler`` backed by state files
+emulates the verbs the steps use, with the real wrangler semantics that matter
+here (verified against installed wrangler 4.168 source: ``deployments list
+--json`` prints deployments with ``versions: [{version_id, percentage}]``;
+``versions list`` prints UPLOADED versions, most recent first — an uploaded
+version is NOT traffic):
 
-  1. post-change: deploy moves traffic v1 -> v2-new; rollback must restore
-     the pinned prior v1 (``wrangler rollback v1`` called, current == v1).
-  2. no-change:   deploy runs but traffic stays on the pinned prior version;
-     rollback must be a no-op (no ``wrangler rollback`` call at all) — a
-     failed deploy that never changed traffic must not revert a healthy
-     unchanged deployment.
-  3. no-marker:   rollback step with no pin present (deploy never started)
-     exits 0 and calls nothing.
+  * ``deployments list --config ... --json`` -> active deployment(s) from state
+  * ``deploy`` -> always uploads v2-new; moves traffic to it only when
+    FAKE_DEPLOY_CHANGES=1 (a new deployment at 100%)
+  * ``versions list`` -> most recent UPLOAD (v2-new after any deploy) — the trap
+  * ``rollback <version-id>`` -> appends a deployment serving that version
+
+Cases (extracted workflow ``run:`` bodies, unmodified):
+  1. post-change: deploy moves traffic v1 -> v2-new; rollback restores the
+     pinned prior v1 and post-rollback verification sees v1 active.
+  2. upload-only: deploy uploads v2-new but traffic stays on v1 (versions
+     list now shows v2-new first); rollback must be a NO-OP — unchanged
+     active traffic is detected from deployments, not uploads.
+  3. no-marker: rollback with no pin exits 0, calls nothing.
+  4. split traffic at deploy time: deploy step refuses (exit != 0) and never
+     calls deploy.
 
 Run on Linux or under WSL bash (needs python3 + PyYAML + jq):
 
@@ -28,23 +37,37 @@ import tempfile
 
 WORKFLOW = ".github/workflows/lantern-cloud-deploy.yml"
 
-FAKE_WRANGLER = """#!/usr/bin/env bash
+FAKE_WRANGLER = r"""#!/usr/bin/env bash
 set -u
 state_dir="$FAKE_STATE_DIR"
-cmd="${1:-}"
+cmd="${1:-} ${2:-}"
 case "$cmd" in
-  versions)
-    printf '[{"id":"%s"}]\\n' "$(cat "$state_dir/current")"
-    ;;
-  deploy)
-    echo "deploy" >> "$state_dir/calls.log"
-    if [ "${FAKE_DEPLOY_CHANGES:-0}" = "1" ]; then
-      printf 'v2-new\\n' > "$state_dir/current"
+  "deployments list")
+    if [ "${FAKE_SPLIT:-0}" = "1" ]; then
+      printf '[{"created_on":"2026-01-01T00:00:00Z","versions":[{"version_id":"%s","percentage":50},{"version_id":"v-other","percentage":50}]}]\n' "$(cat "$state_dir/current")"
+    elif [ -f "$state_dir/deployed" ]; then
+      printf '[{"created_on":"2026-01-01T00:00:00Z","versions":[{"version_id":"%s","percentage":100}]}]\n' "$(cat "$state_dir/current")"
+    else
+      printf '[{"created_on":"2026-01-01T00:00:00Z","versions":[{"version_id":"%s","percentage":100}]}]\n' "$(cat "$state_dir/current")"
     fi
     ;;
-  rollback)
+  "versions list")
+    if [ -f "$state_dir/uploaded" ]; then
+      printf '[{"id":"%s"}]\n' "$(cat "$state_dir/uploaded")"
+    else
+      printf '[{"id":"%s"}]\n' "$(cat "$state_dir/current")"
+    fi
+    ;;
+  deploy*)
+    echo "deploy" >> "$state_dir/calls.log"
+    printf 'v2-new\n' > "$state_dir/uploaded"
+    if [ "${FAKE_DEPLOY_CHANGES:-0}" = "1" ]; then
+      printf 'v2-new\n' > "$state_dir/current"
+    fi
+    ;;
+  rollback*)
     echo "rollback $2" >> "$state_dir/calls.log"
-    printf '%s\\n' "$2" > "$state_dir/current"
+    printf '%s\n' "$2" > "$state_dir/current"
     ;;
   *)
     echo "fake wrangler: unexpected args: $*" >&2
@@ -100,15 +123,20 @@ def main() -> int:
             "GITHUB_STEP_SUMMARY": os.path.join(td, "summary.txt"),
         }
 
-        def reset(current: str, changes: str) -> dict:
+        def reset(current: str, changes: str, split: str = "0") -> dict:
             with open(os.path.join(state, "current"), "w") as fh:
                 fh.write(current)
             with open(os.path.join(state, "calls.log"), "w") as fh:
                 fh.write("")
+            for f in ("uploaded", "deployed"):
+                p = os.path.join(state, f)
+                if os.path.exists(p):
+                    os.remove(p)
             for f in os.listdir(runner_temp):
                 os.remove(os.path.join(runner_temp, f))
             env = dict(base_env)
             env["FAKE_DEPLOY_CHANGES"] = changes
+            env["FAKE_SPLIT"] = split
             return env
 
         def current() -> str:
@@ -117,29 +145,29 @@ def main() -> int:
         def calls() -> str:
             return open(os.path.join(state, "calls.log")).read()
 
-        # Case 1: post-change -> pinned restore.
+        # Case 1: post-change -> pinned restore + verification.
         env = reset("v1-prior", "1")
         r = run_body(deploy_body, td, env)
         if r.returncode != 0 or current() != "v2-new":
-            failures.append(f"case1 deploy body failed or did not move traffic: {r.stdout} {r.stderr}")
+            failures.append(f"case1 deploy failed/did not move traffic: rc={r.returncode} {r.stdout} {r.stderr}")
         r = run_body(rollback_body, td, env)
         if r.returncode != 0 or current() != "v1-prior" or "rollback v1-prior" not in calls():
             failures.append(
-                f"case1 rollback did not restore pinned prior: rc={r.returncode} current={current()} calls={calls()!r} out={r.stdout!r} err={r.stderr!r}"
+                f"case1 rollback did not restore+verify pinned prior: rc={r.returncode} current={current()} calls={calls()!r} out={r.stdout!r} err={r.stderr!r}"
             )
 
-        # Case 2: no-change -> rollback must be a no-op.
+        # Case 2: upload-only (versions list trap) -> deployments unchanged -> no-op.
         env = reset("v1-prior", "0")
         r = run_body(deploy_body, td, env)
         if r.returncode != 0 or current() != "v1-prior":
-            failures.append(f"case2 deploy body failed: {r.stdout} {r.stderr}")
+            failures.append(f"case2 deploy failed: rc={r.returncode} {r.stdout} {r.stderr}")
+        if not os.path.exists(os.path.join(state, "uploaded")):
+            failures.append("case2 fake deploy did not upload (trap not armed)")
         r = run_body(rollback_body, td, env)
-        if r.returncode != 0 or "rollback" in calls() and "rollback v" in calls() or "Traffic unchanged" not in r.stdout:
-            failures.append(
-                f"case2 rollback was not a no-op: rc={r.returncode} current={current()} calls={calls()!r} out={r.stdout!r} err={r.stderr!r}"
-            )
-        if "rollback v" in calls():
-            failures.append("case2 unexpectedly invoked wrangler rollback on unchanged traffic")
+        if r.returncode != 0 or "Traffic unchanged" not in r.stdout:
+            failures.append(f"case2 rollback not a clean no-op: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+        if "rollback v" in calls() or current() != "v1-prior":
+            failures.append(f"case2 unexpectedly rolled back unchanged traffic: calls={calls()!r} current={current()}")
 
         # Case 3: no marker -> no-op exit 0.
         env = reset("v1-prior", "1")
@@ -147,12 +175,18 @@ def main() -> int:
         if r.returncode != 0 or "rollback v" in calls():
             failures.append(f"case3 no-marker rollback misbehaved: rc={r.returncode} calls={calls()!r} err={r.stderr!r}")
 
+        # Case 4: split traffic at capture -> deploy refuses, never deploys.
+        env = reset("v1-prior", "1", split="1")
+        r = run_body(deploy_body, td, env)
+        if r.returncode == 0 or "deploy\n" in calls():
+            failures.append(f"case4 split traffic was not refused: rc={r.returncode} calls={calls()!r} out={r.stdout!r}")
+
     if failures:
         print("FAKE ROLLBACK TESTS: FAIL")
         for f in failures:
             print(" -", f)
         return 1
-    print("FAKE ROLLBACK TESTS: PASS (post-change restores pinned prior; no-change is a no-op; no-marker is a no-op)")
+    print("FAKE ROLLBACK TESTS: PASS (post-change restores pinned prior+verified; upload-only no-op; no-marker no-op; split refused pre-deploy)")
     return 0
 
 

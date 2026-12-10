@@ -154,6 +154,7 @@ jobs:
           EXPECTED_WORKER: ${{ vars.LANTERN_DEPLOY_EXPECTED_WORKER }}
           EXPECTED_DATABASE_ID: ${{ vars.LANTERN_DEPLOY_EXPECTED_DATABASE_ID }}
           LANTERN_WORKER_URL: ${{ secrets.LANTERN_WORKER_URL }}
+          EXPECTED_WORKER_URL: ${{ vars.LANTERN_DEPLOY_EXPECTED_WORKER_URL }}
         run: |
           set -euo pipefail
           # Defect (seq59): this job deployed whatever wrangler.jsonc pointed
@@ -170,27 +171,43 @@ jobs:
             echo "::error::wrangler.jsonc targets worker '$GOT_WORKER' database '$GOT_DB_NAME' ($GOT_DB_ID), but this run declared '$EXPECTED_WORKER' ($EXPECTED_DATABASE_ID). Refusing to deploy." >&2
             exit 1
           fi
-          # Bind the proof origin to the declared target: the MCP proof must
-          # run against the worker this run declared, never an arbitrary URL.
-          case "${LANTERN_WORKER_URL:-}" in
-            "https://${EXPECTED_WORKER}."*) ;;
-            "")
-              echo "::error::LANTERN_WORKER_URL is unset; the proof would run against an unbound origin." >&2
-              exit 1 ;;
-            *)
-              echo "::error::LANTERN_WORKER_URL is not bound to declared worker '${EXPECTED_WORKER}' (expected an https://${EXPECTED_WORKER}.<...> origin). Refusing." >&2
-              exit 1 ;;
-          esac
+          # Bind the proof origin EXACTLY to the declared target: the MCP
+          # proof must run against the one origin this run declared
+          # (LANTERN_DEPLOY_EXPECTED_WORKER_URL), never a prefix match or
+          # an arbitrary URL that merely starts with the worker name.
+          if [ -z "${EXPECTED_WORKER_URL:-}" ]; then
+            echo "::error::Declare repository variable LANTERN_DEPLOY_EXPECTED_WORKER_URL exactly; the proof origin is never inferred." >&2
+            exit 1
+          fi
+          if [ "${LANTERN_WORKER_URL:-}" != "$EXPECTED_WORKER_URL" ]; then
+            echo "::error::LANTERN_WORKER_URL does not exactly equal the declared LANTERN_DEPLOY_EXPECTED_WORKER_URL; refusing to prove against an unbound origin." >&2
+            exit 1
+          fi
           echo "deploy target confirmed: worker=$GOT_WORKER database=$GOT_DB_NAME ($GOT_DB_ID); proof URL bound to declared worker"
 
       - name: Backup D1 before migration (restore gate)
+        env:
+          BACKUP_BUCKET: ${{ vars.LANTERN_DEPLOY_BACKUP_R2_BUCKET }}
         working-directory: apps/lighting-worker
         run: |
           set -euo pipefail
           # Restore gate: no migration runs unattended without a fresh,
-          # non-empty backup of the target database taken in this job.
-          # Restore path (qualified locally):
-          #   wrangler d1 execute lantern-keeper --local --file "$BACKUP"
+          # non-empty backup of the target database taken in this job AND
+          # a verified durable copy in the operator-declared private R2
+          # bucket. RUNNER_TEMP alone evaporates when the job exits, so
+          # it is only a staging path here, never the recovery location.
+          # The backup is never uploaded as a workflow artifact (that
+          # would make a private database broadly downloadable). If no
+          # bucket is declared this step fails closed before any mutation:
+          # an operator must provision a private bucket and declare
+          # LANTERN_DEPLOY_BACKUP_R2_BUCKET. Restore is verified by
+          # reading the object back and comparing sha256, and the same
+          # object can be restored with:
+          #   wrangler d1 execute lantern-keeper --remote --file <object>
+          if [ -z "${BACKUP_BUCKET:-}" ]; then
+            echo "::error::LANTERN_DEPLOY_BACKUP_R2_BUCKET is not declared; refusing to migrate without a durable private backup location" >&2
+            exit 1
+          fi
           BACKUP="${RUNNER_TEMP}/pre-migration-backup.sql"
           wrangler d1 export lantern-keeper --remote --config wrangler.jsonc --output "$BACKUP" -y
           if [ ! -s "$BACKUP" ]; then
@@ -199,7 +216,17 @@ jobs:
           fi
           SHA="$(sha256sum "$BACKUP" | awk '{print $1}')"
           echo "pre-migration backup: sha256=$SHA bytes=$(wc -c < "$BACKUP")"
-          echo "pre-migration backup sha256=$SHA bytes=$(wc -c < "$BACKUP")" >> "$GITHUB_STEP_SUMMARY"
+          BUCKET_KEY="pre-migration-$SHA.sql"
+          wrangler r2 object put "$BACKUP_BUCKET/$BUCKET_KEY" --remote --file "$BACKUP"
+          RESTORED="${RUNNER_TEMP}/pre-migration-backup-restored.sql"
+          wrangler r2 object get "$BACKUP_BUCKET/$BUCKET_KEY" --remote --file "$RESTORED"
+          RESTORED_SHA="$(sha256sum "$RESTORED" | awk '{print $1}')"
+          if [ "$RESTORED_SHA" != "$SHA" ]; then
+            echo "::error::backup restore verification failed: uploaded sha256=$SHA restored sha256=$RESTORED_SHA; refusing to migrate" >&2
+            exit 1
+          fi
+          echo "durable backup verified: bucket=$BACKUP_BUCKET key=$BUCKET_KEY sha256=$SHA (restore-verified)"
+          echo "pre-migration backup sha256=$SHA bytes=$(wc -c < "$BACKUP") bucket=$BACKUP_BUCKET key=$BUCKET_KEY restore_verified=true" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Apply D1 migrations before deploying (ordered, idempotent)
         working-directory: apps/lighting-worker
@@ -221,7 +248,7 @@ jobs:
             esac
             printf '%s' "$c"
           }
-          schema_meta_present() {
+          schema_meta_count() {
             local c
             c="$(wrangler d1 execute lantern-keeper --remote --config wrangler.jsonc --json \
               --command "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name='schema_meta'" \
@@ -229,9 +256,9 @@ jobs:
             case "$c" in
               ''|*[!0-9]*)
                 echo "::error::unexpected schema_meta probe result: '$c' (fail closed)" >&2
-                exit 1 ;;
+                return 1 ;;
             esac
-            [ "$c" != "0" ]
+            printf '%s' "$c"
           }
           schema_marker() {
             wrangler d1 execute lantern-keeper --remote --config wrangler.jsonc --json \
@@ -248,6 +275,31 @@ jobs:
             echo "::error::no migration files found under $MIGRATIONS_DIR" >&2
             exit 1
           fi
+          # Capture pre-migration state with explicit failure handling.
+          # Captures happen OUTSIDE condition contexts on purpose: inside
+          # `if`, bash suppresses set -e and a failed probe would be
+          # silently swallowed as empty/absent. Any probe failure here
+          # fails closed before a single mutation runs.
+          META_COUNT="$(schema_meta_count)" || { echo "::error::schema_meta probe failed (fail closed)" >&2; exit 1; }
+          CURRENT_MARKER=""
+          if [ "$META_COUNT" != "0" ]; then
+            CURRENT_MARKER="$(schema_marker)" || { echo "::error::schema_marker read failed (fail closed)" >&2; exit 1; }
+          fi
+          # Known schema states only: a marker this commit does not know
+          # (for example a future schema written by a newer deploy)
+          # refuses BEFORE any mutation, never gets migrated blindly.
+          KNOWN_STATES="$(grep -ho "VALUES ('schema_version', '[^']*')" "$MIGRATIONS_DIR"/*.sql | sed -E "s/.*'schema_version', '([^']*)'.*/\\1/" | sort -u)"
+          if [ -z "$KNOWN_STATES" ]; then
+            echo "::error::could not derive known schema_version states from the migrations" >&2
+            exit 1
+          fi
+          if [ -n "$CURRENT_MARKER" ]; then
+            case " $KNOWN_STATES " in
+              *" $CURRENT_MARKER "*) ;;
+              *) echo "::error::unknown/future schema_version '$CURRENT_MARKER' (known: $(echo $KNOWN_STATES)); refusing to mutate" >&2; exit 1 ;;
+            esac
+          fi
+          echo "pre-migration schema marker: ${CURRENT_MARKER:-<absent/fresh>}"
           applied=0
           for file in "${FILES[@]}"; do
             name="$(basename "$file")"
@@ -259,8 +311,8 @@ jobs:
               # behind. It applies only while no marker exists (fresh DB,
               # or interruption before 0001 itself committed).
               0001_*)
-                if schema_meta_present && [ -n "$(schema_marker)" ]; then
-                  echo "skip $name (schema_version already $(schema_marker); never downgrade)"
+                if [ -n "$CURRENT_MARKER" ]; then
+                  echo "skip $name (schema_version already $CURRENT_MARKER; never downgrade)"
                 else
                   apply_migration "$file"; applied=$((applied+1))
                 fi ;;
@@ -270,13 +322,15 @@ jobs:
               # ALTER TABLE ADD COLUMN is not idempotent in SQLite, so these run
               # only while the column is genuinely absent.
               0002_*)
-                if [ "$(has_column source_id)" = "0" ]; then
+                SOURCE_ID_COL="$(has_column source_id)" || { echo "::error::pragma probe for source_id failed (fail closed)" >&2; exit 1; }
+                if [ "$SOURCE_ID_COL" = "0" ]; then
                   apply_migration "$file"; applied=$((applied+1))
                 else
                   echo "skip $name (memory_item.source_id already present)"
                 fi ;;
               0003_*)
-                if [ "$(has_column actor)" = "0" ]; then
+                ACTOR_COL="$(has_column actor)" || { echo "::error::pragma probe for actor failed (fail closed)" >&2; exit 1; }
+                if [ "$ACTOR_COL" = "0" ]; then
                   apply_migration "$file"; applied=$((applied+1))
                 else
                   echo "skip $name (memory_item.actor already present)"
@@ -292,7 +346,7 @@ jobs:
           # derives, never at a downgraded marker.
           EXPECTED_SCHEMA="$(grep -ho "VALUES ('schema_version', '[^']*')" "$MIGRATIONS_DIR"/*.sql \
             | tail -n 1 | sed -E "s/.*'schema_version', '([^']*)'.*/\\1/")"
-          GOT_SCHEMA="$(schema_marker)"
+          GOT_SCHEMA="$(schema_marker)" || { echo "::error::schema_marker read after migrations failed (fail closed)" >&2; exit 1; }
           if [ -z "$EXPECTED_SCHEMA" ] || [ "$GOT_SCHEMA" != "$EXPECTED_SCHEMA" ]; then
             echo "::error::schema_version after migrations is '$GOT_SCHEMA', want '$EXPECTED_SCHEMA' derived from this commit; refusing to deploy" >&2
             exit 1
@@ -308,10 +362,14 @@ jobs:
           # restores it when traffic actually changed; a deploy that never
           # changed traffic can therefore never roll back a healthy
           # unchanged deployment. No pin, no deploy (fail closed).
-          PRIOR_VERSION="$(wrangler versions list --config wrangler.jsonc --json \
-            | jq -r '.[0].id // .[0].version_id // empty')"
+          # Active traffic comes from DEPLOYMENTS, never versions list: an
+          # uploaded-but-not-deployed version must not look like traffic.
+          # Latest deployment = max created_on; exactly one version at
+          # 100% is required - split traffic or unknown shape fails closed.
+          DEPLOYMENTS_JSON="$(wrangler deployments list --config wrangler.jsonc --json)"
+          PRIOR_VERSION="$(printf '%s' "$DEPLOYMENTS_JSON" | jq -r '(sort_by(.created_on) | last) as $d | ($d.versions | map(select(.percentage > 0))) as $active | if ($active | length) != 1 then empty elif $active[0].percentage != 100 then empty elif ($active[0].version_id | type) != "string" or ($active[0].version_id == "") then empty else $active[0].version_id end')"
           if [ -z "$PRIOR_VERSION" ]; then
-            echo "::error::could not capture the prior worker version; refusing to deploy without a pinned rollback target" >&2
+            echo "::error::could not determine a single 100% active deployment (split traffic, no deployment, or unknown shape); refusing to deploy without a pinned rollback target" >&2
             exit 1
           fi
           printf '%s' "$PRIOR_VERSION" > "${RUNNER_TEMP}/lantern-prior-version"
@@ -572,10 +630,14 @@ jobs:
             echo "::error::prior-version marker is empty; refusing an unpinned rollback" >&2
             exit 1
           fi
-          CURRENT_VERSION="$(wrangler versions list --config wrangler.jsonc --json \
-            | jq -r '.[0].id // .[0].version_id // empty')"
+          # Active traffic is read from DEPLOYMENTS (latest by created_on,
+          # exactly one version at 100%), never from versions list: an
+          # uploaded-but-undeployed version is not traffic, so unchanged
+          # traffic stays a no-op even when a new version was uploaded.
+          DEPLOYMENTS_JSON="$(wrangler deployments list --config wrangler.jsonc --json)"
+          CURRENT_VERSION="$(printf '%s' "$DEPLOYMENTS_JSON" | jq -r '(sort_by(.created_on) | last) as $d | ($d.versions | map(select(.percentage > 0))) as $active | if ($active | length) != 1 then empty elif $active[0].percentage != 100 then empty elif ($active[0].version_id | type) != "string" or ($active[0].version_id == "") then empty else $active[0].version_id end')"
           if [ -z "$CURRENT_VERSION" ]; then
-            echo "::error::could not read the current worker version; refusing an unpinned rollback" >&2
+            echo "::error::could not determine a single 100% active deployment (split traffic or unknown shape); refusing an unpinned rollback" >&2
             exit 1
           fi
           if [ "$CURRENT_VERSION" = "$PRIOR_VERSION" ]; then
@@ -588,6 +650,13 @@ jobs:
           # before the worker rollback would break the build now serving.
           if wrangler rollback "$PRIOR_VERSION" --yes --message "auto-rollback: ${GITHUB_SHA} failed post-deploy proof"; then
             echo "::notice::Rolled back to the previous deployment; additive schema left in place."
+            VERIFY_JSON="$(wrangler deployments list --config wrangler.jsonc --json)"
+            VERIFY_VERSION="$(printf '%s' "$VERIFY_JSON" | jq -r '(sort_by(.created_on) | last) as $d | ($d.versions | map(select(.percentage > 0))) as $active | if ($active | length) != 1 then empty elif $active[0].percentage != 100 then empty elif ($active[0].version_id | type) != "string" or ($active[0].version_id == "") then empty else $active[0].version_id end')"
+            if [ "$VERIFY_VERSION" != "$PRIOR_VERSION" ]; then
+              echo "::error::post-rollback verification failed: active=$VERIFY_VERSION want pinned prior $PRIOR_VERSION" >&2
+              exit 1
+            fi
+            echo "::notice::post-rollback verification: active is pinned prior $PRIOR_VERSION at 100%; additive schema left in place."
           else
             echo "::error::Automatic rollback FAILED. Traffic may still be on the failed build. Operator action required." >&2
             exit 1
