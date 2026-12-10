@@ -916,6 +916,8 @@ mod tests {
             originator_actor_id: None,
             transmitter_actor_id: None,
             holder_actor_id: None,
+            scope: None,
+            visible_to_holders: Vec::new(),
             salience: 0.5,
             created_at: chrono::Utc::now(),
         })

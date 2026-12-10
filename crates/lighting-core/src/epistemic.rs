@@ -784,10 +784,38 @@ fn normalize_holders(holders: Vec<String>) -> Result<Vec<String>, EpistemicError
     Ok(normalized)
 }
 
-/// Separator inside [`capture_dedupe_key`]. Content is the final field, so
-/// content may contain the separator without ambiguity; the leading identity
-/// fields never do, and no legacy `Kind|content` key can collide with a new one.
+/// Separator inside [`capture_dedupe_key`].
+///
+/// Every field of a bound key is length-prefixed, so a separator inside a scope
+/// value, a holder id or the content can never move a field boundary: no two
+/// different captures can derive the same key.
 const CAPTURE_IDENTITY_SEPARATOR: char = '\u{1f}';
+
+/// Length-prefixed, tagged rendering of one optional identity field.
+///
+/// `0` means absent and `{len}:{value}` means present, so an absent field and a
+/// present empty field never share an encoding.
+fn capture_identity_field(value: Option<&str>) -> String {
+    match value {
+        None => String::from("0"),
+        Some(value) => format!("{}:{}", value.len() + 1, value),
+    }
+}
+
+/// Length-prefixed, order-insensitive rendering of a visible-holder set.
+///
+/// The leading count fixes how many length-prefixed entries follow, so holder
+/// ids may contain any separator or comma without forking or merging a set.
+fn capture_identity_holders(visible_to_holders: &[String]) -> String {
+    let mut holders = visible_to_holders.to_vec();
+    holders.sort();
+    holders.dedup();
+    let mut encoded = format!("{}:", holders.len());
+    for holder in &holders {
+        encoded.push_str(&format!("{}:{}", holder.len(), holder));
+    }
+    encoded
+}
 
 /// The capture identity of a memory item: kind, normalized scope, holder,
 /// visible holders, and content.
@@ -795,10 +823,15 @@ const CAPTURE_IDENTITY_SEPARATOR: char = '\u{1f}';
 /// Store-level dedupe uses this identity rather than content alone, because
 /// content alone is not an identity: the same sentence captured in another
 /// scope, by another holder, or with another visible-holder set is a different
-/// record, and a replay must never resolve to another capture's row. Unbound
-/// and legacy captures carry `-` in the absent identity fields; pre-binding rows
-/// keep their original content-only keys, so a legacy row can never absorb a
-/// newly bound capture and a bound capture can never be swallowed by one.
+/// record, and a replay must never resolve to another capture's row.
+///
+/// A capture with no scope, no holder and no visible holders keeps the exact
+/// pre-scope `Kind|content` key, so a row written before scope binding existed
+/// still replays as itself instead of duplicating. That is safe because the
+/// store does not trust the key: it decodes the matching row and returns it only
+/// when [`MemoryItem::shares_capture_identity`] accepts the whole capture.
+/// Every bound capture uses the tagged, length-prefixed form, which can never
+/// equal a legacy key or another bound key.
 fn capture_dedupe_key(
     kind: MemoryItemKind,
     scope_key: Option<&str>,
@@ -806,14 +839,17 @@ fn capture_dedupe_key(
     visible_to_holders: &[String],
     content: &str,
 ) -> String {
-    let mut holders = visible_to_holders.to_vec();
-    holders.sort();
+    let bound = scope_key.is_some() || holder_actor_id.is_some() || !visible_to_holders.is_empty();
+    if !bound {
+        return format!("{kind:?}|{content}");
+    }
     format!(
-        "capture{sep}{kind:?}{sep}{scope}{sep}{holder}{sep}{holders}{sep}{content}",
+        "capture{sep}{kind:?}{sep}{scope}{sep}{holder}{sep}{holders}{sep}{len}:{content}",
         sep = CAPTURE_IDENTITY_SEPARATOR,
-        scope = scope_key.unwrap_or("-"),
-        holder = holder_actor_id.unwrap_or("-"),
-        holders = holders.join(","),
+        scope = capture_identity_field(scope_key),
+        holder = capture_identity_field(holder_actor_id),
+        holders = capture_identity_holders(visible_to_holders),
+        len = content.len(),
     )
 }
 

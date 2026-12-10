@@ -33,14 +33,22 @@ wrong record, and an unbound legacy row could swallow a newly bound capture (or 
 swallowed by one). Reproduced by inspection, then fixed at the identity, not at
 the call site:
 
-- `MemoryItem::new` now derives `dedupe_key` from the whole capture:
-  `kind`, normalized `scope_key`, `holder_actor_id`, the sorted
-  `visible_to_holders`, and the content, joined with `\u{1f}`. Content is the last
-  field, so content may contain the separator without ambiguity, and no legacy
-  `Kind|content` key can collide with a new key.
-- Unbound and legacy captures carry `-` in the absent identity fields, so a
-  pre-binding row keeps its original content-only key and can never absorb a bound
-  capture. There is still no backfill.
+- `MemoryItem::new` now derives `dedupe_key` from the whole capture, in two shapes
+  that cannot collide:
+  - a capture with no scope, no holder and no visible holders keeps the exact
+    pre-scope key `"{kind:?}|{content}"`. Rows written before scope binding existed
+    still match, so a legitimately repeated unbound capture **replays** instead of
+    duplicating. There is still no backfill;
+  - every bound capture uses
+    `capture<US>{kind}<US>{scope}<US>{holder}<US>{holders}<US>{len}:{content}`,
+    where `<US>` is the ASCII unit separator and every field is length-prefixed and
+    tagged: `0` means absent and `{len+1}:{value}` means present, and the holder set
+    is `{count}:` followed by one `{len}:{holder}` entry per sorted holder. The
+    encoding is injective, so a holder id or scope value containing the separator,
+    a comma or a `-` cannot forge another capture's identity, and no bound key can
+    equal a legacy key.
+- The legacy key is therefore a lookup hint only, never an authority: the store
+  returns a row only when the whole capture identity matches.
 - `MemoryItem::shares_capture_identity` compares the same identity as a set, so
   collection order cannot fork or falsely collide an identity.
 - `store_memory_item` still looks the key up, but a row that does not share the
@@ -62,7 +70,16 @@ store, with computed expectations: identical-text replay → same row;
 same text across scope, holder and ACL → distinct rows; bound versus unbound →
 distinct rows with the unbound one staying unbound; and authorization following
 each row's own stored ACL (`stored_rows=5 identical_text_rows=5
-distinct_identities=5 replay_pairs=2`).
+distinct_identities=5 replay_pairs=2`). Its companion case,
+`legacy_unbound_rows_still_replay`, seeds rows exactly as the pre-scope constructor
+wrote them — no scope fields at all, `Kind|content` key — and proves the
+compatibility contract Lucy's second review demanded: an identical unbound capture
+replays the seeded row instead of duplicating it; a bound capture neither absorbs
+nor is absorbed by it; an archived legacy row replays as itself and stays out of
+scoped reads; a replay whose holder set changed is refused rather than rewriting
+the stored ACL; and a crafted holder id containing the separator and a comma cannot
+forge another capture's key (`legacy_rows=2 archived_rows=1 bound_key_distinct=true
+acl_rewrite_refused=true`).
 
 ### 1.2 Trust boundary: native capture inputs versus the hosted surface
 
