@@ -7,13 +7,17 @@ initialize after `wrangler deploy` can be answered by the PRIOR deployment
 the version assert ~0.4s after deploy with no diagnosis printed.
 
 This harness extracts the actual step-1 shell from the workflow (mcp_call +
-the == 1. health/version block) and runs it against a fake curl/cargo:
+mcp_status + the == 1. health/version block) and runs it against a fake
+curl/cargo:
   1. stale-version then fresh-version     -> retries, then passes exactly
   2. auth error JSON (error.code present) -> fails IMMEDIATELY (1 call), with
                                              redacted diagnostics printed
-  3. stale-version forever                -> fails after the bounded attempts
+  3. stale-version forever                -> fails after the bounded attempts,
+                                             labelled with attempts + shape
+  4. transport failure then fresh         -> retries within the bound, passes
 No assertion is weakened: protocol/name/version equality is still required
-at the end of every case that should pass.
+at the end of every case that should pass. Passing proves one edge reached
+the new version at one moment — not global propagation.
 
 Run on Linux or under WSL bash:  python3 scripts/test-init-propagation.py
 """
@@ -27,11 +31,34 @@ import tempfile
 WORKFLOW = ".github/workflows/lantern-cloud-deploy.yml"
 
 FAKE_CURL = r"""#!/usr/bin/env bash
-# Prints the next canned response (one JSON object per line) per call count.
+# Emulates the subset of curl the step uses: -o <file> body sink,
+# -w '%{http_code}' code print, exit 7 on TRANSPORT_FAIL responses.
 n=$(cat "$FAKE_STATE_DIR/calls" 2>/dev/null || echo 0)
 n=$((n + 1))
 printf '%s' "$n" > "$FAKE_STATE_DIR/calls"
-sed -n "${n}p" "$FAKE_STATE_DIR/responses"
+line=$(sed -n "${n}p" "$FAKE_STATE_DIR/responses")
+if [ "$line" = "TRANSPORT_FAIL" ]; then
+  exit 7
+fi
+code=$(printf '%s' "$line" | cut -f1)
+body=$(printf '%s' "$line" | cut -f2-)
+out_file=""
+want_code=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out_file="$2"; shift 2 ;;
+    -w) want_code=1; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$out_file" ]; then
+  printf '%s' "$body" > "$out_file"
+fi
+if [ "$want_code" = "1" ]; then
+  printf '%s' "$code"
+else
+  printf '%s\n' "$body"
+fi
 """
 FAKE_CARGO = r"""#!/usr/bin/env bash
 printf '{"packages":[{"name":"lantern-mcp-core","version":"0.3.0"}]}\n'
@@ -50,7 +77,6 @@ def step1_block() -> str:
     steps = doc["jobs"]["deploy-and-prove"]["steps"]
     body = next(s["run"] for s in steps if str(s.get("name", "")).startswith("MCP health"))
     lines = body.splitlines()
-    # mcp_call definition (first function) through the server-version echo.
     start = next(i for i, l in enumerate(lines) if l.startswith("mcp_call()"))
     end = next(i for i, l in enumerate(lines) if 'echo "server version:' in l)
     return "\n".join(lines[start : end + 1])
@@ -76,6 +102,7 @@ def main() -> int:
         open(script, "w").write("set -euo pipefail\n" + block + "\n")
 
         def run(responses: list[str]):
+            # Each line: "<http_code>\t<body>" or "TRANSPORT_FAIL".
             open(os.path.join(state, "responses"), "w").write("\n".join(responses) + "\n")
             open(os.path.join(state, "calls"), "w").write("0")
             env = dict(os.environ)
@@ -88,28 +115,33 @@ def main() -> int:
             return r, calls
 
         # Case 1: stale then fresh.
-        r, calls = run([OLD, NEW])
+        r, calls = run([f"200\t{OLD}", f"200\t{NEW}"])
         if r.returncode != 0 or "server version: 0.3.0" not in r.stdout or calls != 2:
             failures.append(f"case1 stale->fresh: rc={r.returncode} calls={calls} out={r.stdout!r} err={r.stderr!r}")
-        if "version=0.2.1" not in r.stdout or "error_code=none" not in r.stdout:
+        if "version=0.2.1" not in r.stdout or "error_code=none" not in r.stdout or "http=200" not in r.stdout:
             failures.append(f"case1 diagnostics missing: out={r.stdout!r}")
 
         # Case 2: auth error -> immediate fail, 1 call, diagnostics printed.
-        r, calls = run([AUTH_ERR, NEW])
-        if r.returncode == 0 or calls != 1 or "error_code=-32001" not in r.stdout:
+        r, calls = run([f"401\t{AUTH_ERR}", f"200\t{NEW}"])
+        if r.returncode == 0 or calls != 1 or "error_code=-32001" not in r.stdout or "http=401" not in r.stdout:
             failures.append(f"case2 auth-error: rc={r.returncode} calls={calls} out={r.stdout!r} err={r.stderr!r}")
 
-        # Case 3: stale forever -> bounded fail after 12 attempts.
-        r, calls = run([OLD] * 12)
-        if r.returncode == 0 or calls != 12 or "version mismatch after bounded wait" not in (r.stdout + r.stderr):
+        # Case 3: stale forever -> bounded fail after 12 attempts, labelled.
+        r, calls = run([f"200\t{OLD}"] * 12)
+        if r.returncode == 0 or calls != 12 or "version mismatch after attempts=12 last_shape=stale-version" not in (r.stdout + r.stderr):
             failures.append(f"case3 exhausted: rc={r.returncode} calls={calls} out={r.stdout!r} err={r.stderr!r}")
+
+        # Case 4: transport failure then fresh.
+        r, calls = run(["TRANSPORT_FAIL", f"200\t{NEW}"])
+        if r.returncode != 0 or "server version: 0.3.0" not in r.stdout or calls != 2 or "transport=failure" not in r.stdout:
+            failures.append(f"case4 transport->fresh: rc={r.returncode} calls={calls} out={r.stdout!r} err={r.stderr!r}")
 
     if failures:
         print("INIT PROPAGATION TESTS: FAIL")
         for f in failures:
             print(" -", f)
         return 1
-    print("INIT PROPAGATION TESTS: PASS (stale->fresh retries; auth fails immediate with diagnostics; stale-forever bounded-fails)")
+    print("INIT PROPAGATION TESTS: PASS (stale->fresh retries; auth immediate-fails with diagnostics; stale-forever bounded-fails labelled; transport retries within bound)")
     return 0
 
 

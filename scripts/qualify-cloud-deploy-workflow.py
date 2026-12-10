@@ -113,6 +113,8 @@ def main() -> int:
     proof = workflow_step_run("MCP health")
     if "initialize attempt=" not in proof or "error_code=" not in proof:
         failures.append("the initialize step prints no redacted diagnostics (protocol/name/version/error_code)")
+    if "mcp_status" not in proof or "transport=failure" not in proof or "last_shape" not in proof:
+        failures.append("the initialize wait does not capture transport failures or label exhaustion shape")
     if "seq 1 12" not in proof:
         failures.append("the initialize step has no bounded propagation wait")
     if ".result.serverInfo.version == $version" not in proof:
