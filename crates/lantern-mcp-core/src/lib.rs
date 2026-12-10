@@ -1623,6 +1623,35 @@ pub fn escape_like(text: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// The bounded LIKE pattern set for the hosted ordinary-note/belief
+/// recall lanes: shared canonical tokeniser, at most eight escaped
+/// `%token%` patterns. Stopwords never widen the fetch, patterns stay
+/// bound parameters downstream, and an empty token set yields no
+/// patterns (callers then fetch nothing rather than scanning unscoped).
+/// Shared by the worker and the LK-12B held-out bench so both measure
+/// the identical fetch contract.
+pub fn recall_query_patterns(query: &str) -> Vec<String> {
+    lighting_core::lexical::context_tokens(query)
+        .into_iter()
+        .take(8)
+        .map(|token| format!("%{}%", escape_like(&token)))
+        .collect()
+}
+
+/// Per-pattern share of a bounded fetch budget: `cap / pattern_count`
+/// (at least 1), so a union of per-pattern fetches never exceeds `cap`
+/// rows before de-duplication. Measured on the LK-12B held-out bench:
+/// this quota fetch rescues targets whose unique token lane would
+/// otherwise be crowded out by the newest-first combined cap, while a
+/// target sharing every pattern with newer distractors remains behind
+/// the cap (reported, not hidden). One pattern degenerates to the plain
+/// single-fetch behaviour at the full cap.
+pub fn recall_pattern_quota(pattern_count: usize, cap: usize) -> usize {
+    cap.checked_div(pattern_count)
+        .map(|share| share.max(1))
+        .unwrap_or(0)
+}
+
 /// Token-overlap relevance score for the hosted recall lanes.
 ///
 /// Tokenisation is the shared canonical one (`lighting_core::lexical`), so a
