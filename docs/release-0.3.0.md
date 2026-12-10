@@ -16,7 +16,7 @@ preparing this manifest.
 | LK-14 adaptive lesson predicate (#46) | `663d198` in master, plus #49 cleanup `419ddaf` | merged |
 | EW6 trusted scoped soft memory (#47) | merged as `87598fe` | merged |
 | Cloud deploy workflow hardening (#48) | merged as `0f07c193947427771439330b6a65269092a24bc1`, CI fully green at head `79a9dc5` | merged |
-| Adaptive applicability compiler wiring (PR-B, #51) | head `1700df1` on base `0f07c19`; hosted `rust` green, `public-image` pending at preparation | OPEN — include in 0.3.0 only if Lucy merges it before deployment; see limitation below |
+| Adaptive applicability compiler wiring (PR-B, #51) | head `1700df1` on base `0f07c19`; hosted CI fully green (rust + public-image x2) | OPEN — include in 0.3.0 only if Lucy merges it before deployment; see limitation below |
 | This manifest + version bump | this branch | prepared |
 
 The deployable release SHA is the merge commit of this PR onto
@@ -42,7 +42,7 @@ until that rebase is recorded here.
   pinning with compare-before-restore rollback and post-rollback
   verification; derived (not hard-coded) tools/list and schema_version
   expectations; exact proof-origin binding.
-- **EW6 scoped soft memory (#47, pending integration):** explicit scope
+- **EW6 scoped soft memory (#47, merged `87598fe`):** explicit scope
   binding and bounded scoped reads on the native path; trusted binding is
   DeepSeek's lane, not re-implemented here.
 
@@ -59,7 +59,7 @@ Other workspace crates keep their existing versions.
 |---|---|---|
 | MCP tool catalogue (13 tools) | served by native transports from the same `lantern-mcp-core` catalogue | same catalogue; non-steward principals see 9 (`lantern_access_*` removed) |
 | `lantern_access_*` management | not on the native catalogue path | steward-only; D1 access store (ACCESS-001) |
-| Scoped soft-memory reads (EW6) | service/store scoped path (#47, pending merge) | scope_hash-qualified D1 queries; deploy-proof scope `{project: deploy-proof}` locally proven |
+| Scoped soft-memory reads (EW6) | service/store scoped path (#47, merged) | scope_hash-qualified D1 queries; deploy-proof scope `{project: deploy-proof}` locally proven |
 | Adaptive lesson applicability | pure `lighting-core` predicate (#46); compiler wiring is PR-B, not yet live anywhere | no hosted wiring |
 | Named-document recall (#36) | native title/alias handling in service recall | hosted search is the #36 defect site; fixture below is the acceptance gate |
 | Backup / restore | operator-held local SurrealKV files | D1 export gate in workflow (see blocker); restore = SQL import rehearsed locally |
@@ -130,6 +130,18 @@ no rclone remote is configured and no Drive mount exists on this host
 The workflow gate stays fail-closed until the bucket variable is
 declared; the manual route in `docs/release-0.3.0-runbook.md` uses the
 F archive as the owner-authorized recovery location.
+
+## Owner-authorized backup gate (precise, supersedes any looser reading above)
+
+The GitHub workflow gate is unchanged and fail-closed: without
+`LANTERN_DEPLOY_BACKUP_R2_BUCKET` declared (private bucket), the workflow
+refuses before migration. The F archive does **not** satisfy that
+workflow gate and is **not** off-device durable. For a manual
+deployment tonight, the F archive (owner-controlled, restore-proven) may
+serve as the recovery location **only** if Lucy explicitly accepts it
+as the recovery gate for that manual run in the release PR; absent that
+explicit acceptance, do not deploy. Off-device durability (Sol-owned
+Drive transport) remains unmet until configured.
 
 ## Blocker: no declared durable backup destination
 

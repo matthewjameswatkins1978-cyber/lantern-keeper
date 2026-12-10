@@ -40,7 +40,7 @@
 [CmdletBinding()]
 param(
   [string]$ArchiveRoot = 'F:\Matthew Logic Archive\Lantern Keeper',
-  [string]$WorkerDir = (Join-Path $PSScriptRoot '..\apps\lighting-worker'),
+  [string]$WorkerDir = '',
   [string]$NativeDataDir = 'D:\Projects\lantern-keeper\.lighting-data',
   [string]$PassphraseEnv = 'LANTERN_BACKUP_PASSPHRASE',
   [string]$DriveRemotePath = 'gdrive:Lantern Keeper Backups',
@@ -66,6 +66,7 @@ function Invoke-WranglerD1Json([string]$PersistTo, [string]$Command) {
   return $out[0].results[0]
 }
 
+if ([string]::IsNullOrEmpty($WorkerDir)) { $WorkerDir = Join-Path $PSScriptRoot '..\apps\lighting-worker' }
 Push-Location $WorkerDir
 try {
   # 1. Remote aggregate counts (read-only) captured BEFORE export.
@@ -90,6 +91,7 @@ try {
     & robocopy $NativeDataDir $nativeDest /E /XF LOCK /R:1 /W:1 /NFL /NDL | Out-Null
     if ($LASTEXITCODE -gt 7) { throw "native store snapshot failed (robocopy exit $LASTEXITCODE)" }
     $manifest.native_store.included = $true
+    $manifest.native_store.consistency = 'live file copy excluding LOCK; NOT a proven consistent snapshot (no quiesce)'
     $manifest.native_store.source = $NativeDataDir
     Write-Host "native store snapshot copied from $NativeDataDir"
   }
