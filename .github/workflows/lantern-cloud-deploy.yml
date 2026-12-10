@@ -420,12 +420,40 @@ jobs:
           }
 
           echo "== 1. health/version: initialize =="
-          INIT="$(mcp_call '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"lantern-deploy-proof","version":"0.1.0"}}}')"
-          echo "$INIT" | jq -e '.result.protocolVersion == "2026-07-28"' >/dev/null
-          echo "$INIT" | jq -e '.result.serverInfo.name == "lantern-keeper-mcp"' >/dev/null
           EXPECTED_VERSION="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path ../../Cargo.toml \
-            | jq -er '.packages[] | select(.name == "lantern-mcp-core") | .version')"
-          jq -e --arg version "$EXPECTED_VERSION" '.result.serverInfo.version == $version' <<< "$INIT" >/dev/null
+            | jq -er '.packages[] | select(.name == "lantern-mcp-core") | .version')" || { echo "::error::could not derive expected server version from Cargo metadata" >&2; exit 1; }
+          # Bounded propagation wait (LK-REL-030-INIT-001): deploys reach
+          # edges asynchronously, so the first initialize can legitimately
+          # be answered by the PRIOR deployment (well-formed result,
+          # correct protocol/name, stale version). That one shape retries;
+          # auth/protocol errors are NOT retried into silence - they print
+          # redacted diagnostics and fail the exact asserts below.
+          # Diagnostics print only protocol/name/version/error_code.
+          INIT=""
+          ACTUAL_VERSION=""
+          for attempt in $(seq 1 12); do
+            INIT="$(mcp_call '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"lantern-deploy-proof","version":"0.1.0"}}}')"
+            if ! printf '%s' "$INIT" | jq -e . >/dev/null 2>&1; then
+              echo "initialize attempt=$attempt: non-JSON response (treating as propagation transient)"
+              sleep 5
+              continue
+            fi
+            ACTUAL_PROTOCOL="$(printf '%s' "$INIT" | jq -r '.result.protocolVersion // "missing"')"
+            ACTUAL_NAME="$(printf '%s' "$INIT" | jq -r '.result.serverInfo.name // "missing"')"
+            ACTUAL_VERSION="$(printf '%s' "$INIT" | jq -r '.result.serverInfo.version // "missing"')"
+            ERROR_CODE="$(printf '%s' "$INIT" | jq -r '.error.code // empty')"
+            echo "initialize attempt=$attempt protocol=$ACTUAL_PROTOCOL name=$ACTUAL_NAME version=$ACTUAL_VERSION error_code=${ERROR_CODE:-none} expected_version=$EXPECTED_VERSION"
+            if [ "$ACTUAL_VERSION" = "$EXPECTED_VERSION" ] && [ "$ACTUAL_NAME" = "lantern-keeper-mcp" ] && [ "$ACTUAL_PROTOCOL" = "2026-07-28" ]; then
+              break
+            fi
+            if [ -n "$ERROR_CODE" ] || [ "$ACTUAL_NAME" != "lantern-keeper-mcp" ] || [ "$ACTUAL_PROTOCOL" != "2026-07-28" ]; then
+              break
+            fi
+            sleep 5
+          done
+          echo "$INIT" | jq -e '.result.protocolVersion == "2026-07-28"' >/dev/null || { echo "::error::initialize protocol mismatch (see diagnostics above)" >&2; exit 1; }
+          echo "$INIT" | jq -e '.result.serverInfo.name == "lantern-keeper-mcp"' >/dev/null || { echo "::error::initialize name mismatch (see diagnostics above)" >&2; exit 1; }
+          jq -e --arg version "$EXPECTED_VERSION" '.result.serverInfo.version == $version' <<< "$INIT" >/dev/null || { echo "::error::initialize version mismatch after bounded wait (actual=${ACTUAL_VERSION:-missing} expected=$EXPECTED_VERSION)" >&2; exit 1; }
           echo "server version: $EXPECTED_VERSION"
 
           echo "== 2. tools/list =="
