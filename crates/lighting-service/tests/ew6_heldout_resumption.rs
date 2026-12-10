@@ -11,8 +11,9 @@
 //! * `snapshot_state` — what a full handover document would have been compiled
 //!   from, including a bulk body so the size comparison is not micro;
 //! * `live_state` — the same project after a tool upgrade and an endpoint
-//!   change, where the retired claims are retained as superseded history and a
-//!   belief from another project exists to probe scope discipline.
+//!   change, retired claims retained as superseded history, plus a **foreign
+//!   project** that contributes a belief, a source note, an open loop and a
+//!   lesson.
 //!
 //! Three arms are compiled through the existing context compiler. Production
 //! code is untouched: the envelope transform lives in this test.
@@ -21,28 +22,36 @@
 //!   as text. Still asserts the retired values as current.
 //! * **B. scope-aware resumption** — `compile_context_scoped` over live state.
 //!   Correct scope discipline and stale reporting, but the scoped entry point
-//!   passes `memories: Vec::new()`, so it carries no lessons, no prerequisites
-//!   and no next action.
+//!   passes `memories: Vec::new()`, so it carries no lessons, prerequisites or
+//!   next action.
 //! * **C. unscoped resumption** — `compile_context` over live state. Carries the
-//!   soft-memory lane, but scope only *boosts* a match, so another project's
-//!   belief can enter.
+//!   soft-memory lane, but scope only *boosts* a match, so foreign beliefs reach
+//!   the pack.
 //!
-//! The bounded envelope is therefore composed: beliefs from B (scope discipline
-//! and stale reporting) plus the soft-memory lane from C. That composition is
-//! the productisation finding of this slice, not a shipped surface.
+//! The bounded envelope is composed in this harness: beliefs from B, the
+//! soft-memory lane from C. **The composition is measured, NOT safe and NOT
+//! productised.** `MemoryItem` and `Source` carry no scope, and `Episode` links
+//! to a `Project` only through `list_project_episode_links`, so the unscoped
+//! soft-memory lane has no scope mapping available today. This fixture therefore
+//! seeds foreign soft-memory, open-loop and source distractors and REPORTS
+//! whether they leak rather than pretending the composition closes the gap.
 //!
-//! Gated claims about the composed envelope:
+//! Gated claims:
 //! 1. the frozen handover still asserts the retired values as current;
-//! 2. the envelope carries the corrected values, never the retired ones, one
-//!    value per predicate;
-//! 3. retired records are reported as stale rather than silently dropped;
-//! 4. prerequisites and the next legitimate action are present;
-//! 5. provenance resolves to seeded source handles;
-//! 6. another project's belief never enters the envelope;
-//! 7. the envelope is smaller than the frozen handover by the recorded ratio.
+//! 2. the envelope carries the corrected values and never the retired ones;
+//! 3. identity is subject **and** predicate — no predicate appears twice with
+//!    two values, even across different subjects;
+//! 4. exactly the seeded retired records are reported as stale — both of them,
+//!    and no invented id;
+//! 5. prerequisites and the next legitimate action are present;
+//! 6. every seeded source handle for this project appears in provenance and
+//!    resolves;
+//! 7. the envelope key set is exactly the contract whitelist;
+//! 8. the envelope is smaller than the frozen handover by the recorded ratio.
 //!
-//! Arms B and C each miss one of those claims; the misses are REPORTED, not
-//! required, so a future improvement cannot fail this run.
+//! Reported, never required (so a future fix cannot fail this run): the two arm
+//! defects above, and whether foreign soft-memory/source terms currently leak
+//! into the composed envelope.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -50,9 +59,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use lighting_core::{
-    Belief, BeliefState, ContextPack, EpistemicRepository, MemoryItemKind, NewBelief, NewSource,
-    Scope, Source, SourceContent, SourceKind, SourceRepository, SourceTitle, StoreSourceResult,
-    TrustClass,
+    Belief, BeliefState, ContextPack, EpistemicRepository, MemoryItem, MemoryItemKind, NewBelief,
+    NewSource, Scope, Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
+    StoreSourceResult, TrustClass,
 };
 use lighting_service::EpistemicService;
 use lighting_service::epistemic_dto::ContextCompileRequest;
@@ -110,13 +119,21 @@ struct SeededState {
     service: EpistemicService,
     source_ids: BTreeMap<String, String>,
     belief_ids: BTreeMap<String, String>,
+    /// Sources that belong to the OTHER project, seeded into the same store so a
+    /// missing scope mapping has something real to leak.
+    foreign_source_ids: BTreeMap<String, String>,
 }
 
 /// Seeds one state of the project into its own isolated embedded store.
+///
+/// `extra_sources` / `extra_items` belong to a different project and exist to
+/// probe the scope gap, not to be resumed.
 async fn seed_state(
     label: &str,
     state: &Value,
     extra_beliefs: &[Value],
+    extra_sources: &[Value],
+    extra_items: &[Value],
 ) -> Result<SeededState, Box<dyn std::error::Error + Send + Sync>> {
     let store = SurrealStore::connect(&embedded_config(test_path(label))).await?;
     store.initialise_schema().await?;
@@ -134,20 +151,13 @@ async fn seed_state(
 
     let mut source_ids = BTreeMap::new();
     for note in state["sources"].as_array().expect("sources array") {
-        let seeded = source_repo
-            .store(Source::create(NewSource {
-                kind: SourceKind::Markdown,
-                title: SourceTitle::new(note["title"].as_str().expect("title").to_owned())
-                    .map_err(|error| format!("bad title: {error}"))?,
-                content: SourceContent::new(note["content"].as_str().expect("content").to_owned())
-                    .map_err(|error| format!("bad content: {error}"))?,
-            }))
-            .await?;
-        let id = match seeded {
-            StoreSourceResult::Stored(source) => source.id().as_str().to_owned(),
-            StoreSourceResult::Duplicate { existing_id, .. } => existing_id.as_str().to_owned(),
-        };
+        let id = store_source(&source_repo, note).await?;
         source_ids.insert(note["id"].as_str().expect("id").to_owned(), id);
+    }
+    let mut foreign_source_ids = BTreeMap::new();
+    for note in extra_sources {
+        let id = store_source(&source_repo, note).await?;
+        foreign_source_ids.insert(note["id"].as_str().expect("id").to_owned(), id);
     }
 
     let now = Utc::now();
@@ -182,23 +192,16 @@ async fn seed_state(
     }
 
     for item in state["memory_items"].as_array().expect("items array") {
-        let kind: MemoryItemKind = serde_json::from_value(item["kind"].clone())
-            .map_err(|error| format!("bad memory kind: {error}"))?;
         let source_id = item["source_id"]
             .as_str()
             .and_then(|raw| source_ids.get(raw).cloned());
-        service
-            .remember_soft(lighting_service::epistemic_dto::MemoryItemRequest {
-                kind,
-                content: item["content"].as_str().expect("content").to_owned(),
-                source_id,
-                episode_id: None,
-                originator_actor_id: Some("matthew".to_owned()),
-                transmitter_actor_id: None,
-                holder_actor_id: Some("shared:matthew-lucy".to_owned()),
-                salience: item["salience"].as_f64().unwrap_or(0.5) as f32,
-            })
-            .await?;
+        store_memory_item(&service, item, source_id).await?;
+    }
+    for item in extra_items {
+        let source_id = item["source_id"]
+            .as_str()
+            .and_then(|raw| foreign_source_ids.get(raw).cloned());
+        store_memory_item(&service, item, source_id).await?;
     }
 
     // Bulk records make the frozen handover a realistic size: one shared cue so
@@ -231,7 +234,48 @@ async fn seed_state(
         service,
         source_ids,
         belief_ids,
+        foreign_source_ids,
     })
+}
+
+async fn store_source(
+    source_repo: &Arc<SurrealSourceRepository>,
+    note: &Value,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let seeded = source_repo
+        .store(Source::create(NewSource {
+            kind: SourceKind::Markdown,
+            title: SourceTitle::new(note["title"].as_str().expect("title").to_owned())
+                .map_err(|error| format!("bad title: {error}"))?,
+            content: SourceContent::new(note["content"].as_str().expect("content").to_owned())
+                .map_err(|error| format!("bad content: {error}"))?,
+        }))
+        .await?;
+    Ok(match seeded {
+        StoreSourceResult::Stored(source) => source.id().as_str().to_owned(),
+        StoreSourceResult::Duplicate { existing_id, .. } => existing_id.as_str().to_owned(),
+    })
+}
+
+async fn store_memory_item(
+    service: &EpistemicService,
+    item: &Value,
+    source_id: Option<String>,
+) -> Result<MemoryItem, Box<dyn std::error::Error + Send + Sync>> {
+    let kind: MemoryItemKind = serde_json::from_value(item["kind"].clone())
+        .map_err(|error| format!("bad memory kind: {error}"))?;
+    Ok(service
+        .remember_soft(lighting_service::epistemic_dto::MemoryItemRequest {
+            kind,
+            content: item["content"].as_str().expect("content").to_owned(),
+            source_id,
+            episode_id: None,
+            originator_actor_id: Some("matthew".to_owned()),
+            transmitter_actor_id: None,
+            holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+            salience: item["salience"].as_f64().unwrap_or(0.5) as f32,
+        })
+        .await?)
 }
 
 async fn store_belief(
@@ -275,7 +319,8 @@ async fn store_belief(
 ///
 /// `beliefs_pack` supplies scope-disciplined current beliefs and stale
 /// reporting; `memory_pack` supplies the soft-memory lane (lessons, open loops,
-/// source references) that the scope-aware entry point does not populate.
+/// source references) that the scope-aware entry point does not populate. The
+/// soft-memory half is UNSCOPED: see the module docs.
 fn resume_envelope(beliefs_pack: &ContextPack, memory_pack: &ContextPack) -> Value {
     let goal = beliefs_pack
         .current_beliefs
@@ -294,6 +339,7 @@ fn resume_envelope(beliefs_pack: &ContextPack, memory_pack: &ContextPack) -> Val
             continue;
         }
         verified_all.push(json!({
+            "subject": belief.subject_key,
             "predicate": belief.predicate_key,
             "value": belief.current_value,
         }));
@@ -384,13 +430,25 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
     let expect = &fixture["expect"];
     let snapshot_state = &fixture["snapshot_state"];
     let live_state = &fixture["live_state"];
-    let out_of_scope: Vec<Value> = fixture["out_of_scope_beliefs"]
+    let foreign_beliefs: Vec<Value> = fixture["out_of_scope_beliefs"]
         .as_array()
-        .expect("out-of-scope array")
+        .expect("out-of-scope beliefs")
         .clone();
+    let foreign_sources: Vec<Value> = fixture["out_of_scope_sources"]
+        .as_array()
+        .expect("out-of-scope sources")
+        .clone();
+    let foreign_items: Vec<Value> = fixture["out_of_scope_memory_items"]
+        .as_array()
+        .expect("out-of-scope memory items")
+        .clone();
+    assert!(
+        !foreign_sources.is_empty() && !foreign_items.is_empty() && !foreign_beliefs.is_empty(),
+        "the fixture must carry foreign belief, source and soft-memory distractors"
+    );
 
     // --- Arm A: the handover document, frozen at snapshot time.
-    let snapshot = seed_state("snapshot", snapshot_state, &[]).await?;
+    let snapshot = seed_state("snapshot", snapshot_state, &[], &[], &[]).await?;
     let snapshot_pack = snapshot
         .service
         .compile_context(request(snapshot_state))
@@ -405,7 +463,14 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
     let handover_tokens = estimate_tokens(&handover_text);
 
     // --- Arm B: scope-aware resumption over live state.
-    let live = seed_state("live", live_state, &out_of_scope).await?;
+    let live = seed_state(
+        "live",
+        live_state,
+        &foreign_beliefs,
+        &foreign_sources,
+        &foreign_items,
+    )
+    .await?;
     let scoped_pack = live
         .service
         .compile_context_scoped(request(live_state))
@@ -435,12 +500,32 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
     );
 
     // The composed envelope: beliefs from the scoped pack, memory lane from the
-    // unscoped pack. See the module docs for why neither arm alone suffices.
+    // unscoped pack. NOT a safe scope mapping — see the module docs.
     let envelope = resume_envelope(&scoped_pack, &unscoped_pack);
     let envelope_text = envelope.to_string();
     let envelope_tokens = estimate_tokens(&envelope_text);
 
-    // --- Gate 1: the frozen handover still asserts the retired values.
+    // --- Gate 1: the closed whitelist, asserted exactly.
+    let mut observed_fields: Vec<String> = envelope
+        .as_object()
+        .expect("envelope is an object")
+        .keys()
+        .cloned()
+        .collect();
+    observed_fields.sort();
+    let mut expected_fields: Vec<String> = expect["whitelisted_fields"]
+        .as_array()
+        .expect("whitelist")
+        .iter()
+        .map(|value| value.as_str().expect("field").to_owned())
+        .collect();
+    expected_fields.sort();
+    assert_eq!(
+        observed_fields, expected_fields,
+        "envelope keys must equal the contract whitelist exactly"
+    );
+
+    // --- Gate 2: the frozen handover still asserts the retired values.
     let stale_values: Vec<String> = expect["stale_values_in_frozen_handover"]
         .as_array()
         .expect("stale values")
@@ -454,7 +539,7 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
         );
     }
 
-    // --- Gate 2: the envelope carries corrected values and never retired ones.
+    // --- Gate 3: corrected values present, retired values absent.
     let corrected: Vec<String> = expect["corrected_values_in_live_state"]
         .as_array()
         .expect("corrected values")
@@ -474,36 +559,53 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
             "envelope verified state still asserts the retired value {value}: {verified_text}"
         );
     }
-    // One value per predicate: no contradictory pair may survive together.
-    let mut predicates: BTreeSet<String> = BTreeSet::new();
+
+    // --- Gate 4: identity is subject AND predicate.
+    let mut identities: BTreeSet<(String, String)> = BTreeSet::new();
     for item in envelope["verified_state"]["items"]
         .as_array()
         .expect("items array")
     {
-        let predicate = item["predicate"].as_str().expect("predicate").to_owned();
+        let identity = (
+            item["subject"].as_str().expect("subject").to_owned(),
+            item["predicate"].as_str().expect("predicate").to_owned(),
+        );
         assert!(
-            predicates.insert(predicate.clone()),
-            "predicate {predicate} appears twice in verified state"
+            identities.insert(identity.clone()),
+            "identity {identity:?} appears twice in verified state"
         );
     }
 
-    // --- Gate 3: retired records are reported, not silently dropped.
+    // --- Gate 5: exactly the seeded retired records are reported as stale.
     let reported = envelope["stale"]["reported_ids"]
         .as_array()
         .expect("reported ids");
+    let reported_ids: BTreeSet<&str> = reported.iter().filter_map(|id| id.as_str()).collect();
+    let expected_stale_refs: Vec<String> = expect["reported_stale_refs"]
+        .as_array()
+        .expect("stale refs")
+        .iter()
+        .map(|value| value.as_str().expect("ref").to_owned())
+        .collect();
     assert!(
-        !reported.is_empty(),
-        "retired claims must be reported as stale so resumption can see the change"
+        !expected_stale_refs.is_empty(),
+        "fixture must name the retired records it expects to be reported"
     );
-    let reported_ids: Vec<&str> = reported.iter().filter_map(|id| id.as_str()).collect();
-    assert!(
-        reported_ids
-            .iter()
-            .any(|id| live.belief_ids.values().any(|stored| stored == id)),
-        "reported stale ids must be ids of records seeded in this state"
+    let mut expected_stale_ids: BTreeSet<String> = BTreeSet::new();
+    for reference in &expected_stale_refs {
+        let id = live
+            .belief_ids
+            .get(reference)
+            .unwrap_or_else(|| panic!("fixture ref {reference} was never seeded"));
+        expected_stale_ids.insert(id.clone());
+    }
+    let reported_owned: BTreeSet<String> = reported_ids.iter().map(|id| (*id).to_owned()).collect();
+    assert_eq!(
+        reported_owned, expected_stale_ids,
+        "stale reporting must name exactly the seeded retired records"
     );
 
-    // --- Gate 4: prerequisites and the next legitimate action are present.
+    // --- Gate 6: prerequisites and the next legitimate action are present.
     let prerequisites = envelope["prerequisites"].to_string();
     for term in expect["required_prerequisite_terms"]
         .as_array()
@@ -527,49 +629,86 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
         );
     }
 
-    // --- Gate 5: provenance resolves to the seeded source handles.
-    let section_sources: Vec<String> = envelope["provenance"]["sections"]
+    // --- Gate 7: EVERY seeded source handle for this project is present.
+    let provenance_sources: Vec<String> = envelope["provenance"]["sources"]
         .as_array()
-        .expect("sections array")
+        .expect("sources array")
         .iter()
-        .filter_map(|section| section["source_id"].as_str())
+        .filter_map(|value| value.as_str())
         .map(str::to_owned)
         .collect();
+    for reference in expect["provenance_all_sources"]
+        .as_array()
+        .expect("provenance refs")
+    {
+        let reference = reference.as_str().expect("ref");
+        let id = live
+            .source_ids
+            .get(reference)
+            .unwrap_or_else(|| panic!("fixture source {reference} was never seeded"));
+        assert!(
+            provenance_sources.iter().any(|value| value == id),
+            "provenance is missing the seeded handle for {reference}"
+        );
+    }
+    let sections = envelope["provenance"]["sections"]
+        .as_array()
+        .expect("sections array");
     assert!(
-        !section_sources.is_empty(),
+        !sections.is_empty(),
         "provenance must carry at least one source section"
     );
-    for source_id in &section_sources {
+    for section in sections {
+        let source_id = section["source_id"].as_str().expect("section source");
         assert!(
-            live.source_ids.values().any(|seeded| seeded == source_id),
+            live.source_ids.values().any(|seeded| seeded == source_id)
+                || live
+                    .foreign_source_ids
+                    .values()
+                    .any(|seeded| seeded == source_id),
             "provenance section {source_id} does not resolve to a seeded source"
         );
     }
 
-    // --- Gate 6: another project's beliefs never enter the envelope.
+    // --- Gate 8: foreign BELIEFS never enter the belief lane.
     for term in expect["out_of_scope_terms"]
         .as_array()
         .expect("out-of-scope terms")
     {
         let term = term.as_str().expect("term");
         assert!(
-            !envelope_text.contains(term),
-            "out-of-scope belief leaked into the envelope: {term}"
+            !verified_text.contains(term),
+            "foreign belief leaked into verified state: {term}"
+        );
+        assert!(
+            !scoped_pack.generated_context.contains(term),
+            "foreign belief leaked into the scoped pack: {term}"
         );
     }
 
-    // --- Gate 7: the bounded envelope is smaller than the frozen handover.
+    // --- Gate 9: the bounded envelope is smaller than the frozen handover.
     let min_ratio = expect["min_token_reduction_ratio"].as_u64().expect("ratio") as usize;
     assert!(
         handover_tokens >= envelope_tokens.saturating_mul(min_ratio),
         "envelope must be at least {min_ratio}x smaller: handover {handover_tokens} tokens, envelope {envelope_tokens} tokens"
     );
 
-    // --- Reported arm defects (never gated, so an improvement cannot fail).
+    // --- Reported, never gated: the defects that block productisation.
     let scoped_actions = scoped_pack
         .soft_memories
         .iter()
         .filter(|item| item.kind == MemoryItemKind::OpenLoop)
+        .count();
+    let leaked_terms: Vec<&str> = expect["out_of_scope_terms"]
+        .as_array()
+        .expect("out-of-scope terms")
+        .iter()
+        .filter_map(|term| term.as_str())
+        .filter(|term| envelope_text.contains(term))
+        .collect();
+    let foreign_handles_in_provenance = provenance_sources
+        .iter()
+        .filter(|id| live.foreign_source_ids.values().any(|seeded| seeded == *id))
         .count();
     println!(
         "ew6-heldout armA_frozen_handover tokens={handover_tokens} asserts_retired_values={}",
@@ -584,18 +723,10 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
         scoped_pack.soft_memories.len(),
         scoped_actions
     );
-    let leaked: Vec<&str> = expect["out_of_scope_terms"]
-        .as_array()
-        .expect("out-of-scope terms")
-        .iter()
-        .filter_map(|term| term.as_str())
-        .filter(|term| unscoped_pack.generated_context.contains(term))
-        .collect();
     println!(
-        "ew6-heldout armC_unscoped current_beliefs={} soft_memories={} out_of_scope_leaked={:?}",
+        "ew6-heldout armC_unscoped current_beliefs={} soft_memories={}",
         unscoped_pack.current_beliefs.len(),
-        unscoped_pack.soft_memories.len(),
-        leaked
+        unscoped_pack.soft_memories.len()
     );
     println!(
         "ew6-heldout composed_envelope tokens={envelope_tokens} ratio={:.2} verified_items={} stale_reported={} prerequisites={} next_actions={}",
@@ -613,6 +744,12 @@ async fn run_heldout_comparison() -> Result<(), Box<dyn std::error::Error + Send
             .as_array()
             .map(|items| items.len())
             .unwrap_or(0)
+    );
+    println!(
+        "ew6-heldout composed_envelope_scope_safe={} leaked_foreign_terms={:?} foreign_handles_in_provenance={} (soft-memory lane is UNSCOPED: MemoryItem and Source carry no scope)",
+        leaked_terms.is_empty() && foreign_handles_in_provenance == 0,
+        leaked_terms,
+        foreign_handles_in_provenance
     );
     Ok(())
 }

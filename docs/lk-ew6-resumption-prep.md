@@ -119,20 +119,43 @@ Recorded run (`--nocapture`):
 
 ```
 armA_frozen_handover tokens=1896 asserts_retired_values=2
-armB_scoped current_beliefs=6 soft_memories=0 open_loops=0
-armC_unscoped current_beliefs=7 soft_memories=2 out_of_scope_leaked=["does not belong to this project"]
-composed_envelope tokens=357 ratio=5.31 verified_items=4 stale_reported=2 prerequisites=1 next_actions=1
+armB_scoped current_beliefs=6 soft_memories=0 open_loops=0 (scoped entry point passes memories: Vec::new())
+armC_unscoped current_beliefs=7 soft_memories=4
+composed_envelope tokens=466 ratio=4.07 verified_items=4 stale_reported=2 prerequisites=1 next_actions=2
+composed_envelope_scope_safe=false leaked_foreign_terms=["another project entirely"] foreign_handles_in_provenance=1
 ```
 
-The bounded envelope is therefore **composed** in the harness: beliefs and stale
-reporting from B, the soft-memory lane from C. Gated: corrected values present,
-retired values absent, one value per predicate, retired records reported as
-stale, prerequisites and next action present, provenance resolving to seeded
-sources, no out-of-scope belief, and at least a 2x token reduction (observed
-5.31x). The two arm defects above are printed, never required, so a future
-improvement cannot fail this run.
+The bounded envelope is **composed** in the harness: beliefs and stale reporting
+from B, the soft-memory lane from C. The composition is MEASURED, **not safe**,
+and not productised.
+
+Gated: the closed whitelist is asserted field for field; corrected values are
+present and retired values absent; identity is subject **and** predicate (no
+predicate twice with two values); stale reporting names **exactly** the two
+seeded retired records; prerequisites and next action are present; every seeded
+source handle for this project appears in provenance and resolves; journey from
+frozen handover is at least 2x smaller (observed 4.07x); and no foreign belief
+reaches either the scoped pack or verified state.
+
+Reported, never required (so a future fix cannot fail this run): the two arm
+defects, and the fact that the composed envelope currently **leaks**: with a
+foreign source note, a foreign open loop and a foreign lesson seeded as
+distractors, the envelope carried one foreign next action, one foreign source
+handle and one foreign provenance section (`composed_envelope_scope_safe=false`).
+
+Scope gap, stated honestly: `MemoryItem` and `Source` carry no scope at all, and
+`Episode` reaches a `Project` only through `list_project_episode_links`. There is
+therefore **no safe scope mapping for the soft-memory lane today**, so this test
+keeps no unsafe fallback and claims nothing beyond the measurement. Item kinds
+are not a proxy for scope either: a foreign lesson and a foreign open loop are
+indistinguishable from ours by kind alone.
 
 Productisation finding: **neither existing entry point is sufficient on its own**
-for compact resumption. A scoped compile that also carries the soft-memory lane
-is the missing capability; it is a production change and needs its own reviewed
-slice.
+for compact resumption, and composing them at the client is unsafe. A scoped
+compile that also carries the soft-memory lane is the missing capability. The
+smallest candidate solution uses existing ownership/evidence semantics rather
+than a new store - resolve a soft memory to a project through its `episode_id`
+via `list_project_episode_links`, include it only when that membership matches
+the requested project, and exclude items with no resolvable evidence (fail
+closed). That is proposed in its own branch and PR; nothing here implements it
+or treats the composition as safe.

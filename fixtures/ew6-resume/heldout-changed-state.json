@@ -174,6 +174,27 @@
       "state": "Active"
     }
   ],
+  "out_of_scope_sources": [
+    {
+      "id": "x-note-foreign",
+      "title": "Other Project/Retrieval Notes.md",
+      "content": "# Other Project\n\n## Retrieval\n- bounded retrieval belongs to another project entirely and must never be resumed here.\n"
+    }
+  ],
+  "out_of_scope_memory_items": [
+    {
+      "kind": "open_loop",
+      "content": "next: bounded retrieval belongs to another project entirely; do not resume it here",
+      "source_id": "x-note-foreign",
+      "salience": 0.95
+    },
+    {
+      "kind": "lesson",
+      "content": "lesson: bounded retrieval foreign project must not be resumed in this envelope",
+      "source_id": "x-note-foreign",
+      "salience": 0.9
+    }
+  ],
   "expect": {
     "whitelisted_fields": [
       "goal",
@@ -187,7 +208,13 @@
     "corrected_values_in_live_state": ["4.0.1", "/health/ready"],
     "required_prerequisite_terms": ["cargo fmt"],
     "required_next_action_terms": ["resumption"],
-    "out_of_scope_terms": ["does not belong to this project"],
+    "reported_stale_refs": ["l-tool-version-retired", "l-endpoint-retired"],
+    "provenance_all_sources": ["note-goal", "note-state"],
+    "out_of_scope_terms": [
+      "does not belong to this project",
+      "another project entirely",
+      "foreign project must not be resumed"
+    ],
     "min_token_reduction_ratio": 2,
     "note": "stale_values_in_frozen_handover must still be present in the handover text taken from the snapshot state, and must be absent from the bounded envelope's verified state. This is the correctness claim, not a recall claim."
   }
