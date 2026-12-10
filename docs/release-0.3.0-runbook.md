@@ -9,12 +9,12 @@ fails, stop — do not improvise around it.
 
 ## 0. Bind to the exact final SHA (do this first)
 
-1. After #47 and #48 merge, record final master:
-   `git fetch origin && git rev-parse origin/master` → call it `$FINAL_SHA`.
-   Rebase this release branch onto `$FINAL_SHA`, update
-   `docs/release-0.3.0.md` revision table with $FINAL_SHA, and use a clean
-   checkout at $FINAL_SHA for every command below. Never deploy from a
-   preparation-branch head.
+1. #47 (`87598fe`) and #48 (`0f07c19`) are merged; this release branch is
+   rebased onto `0f07c193947427771439330b6a65269092a24bc1`. The deployable
+   SHA is the merge commit of the release PR onto that base — record it
+   as `$FINAL_SHA` at merge, update the manifest revision table, and use
+   a clean checkout at $FINAL_SHA for every command below. Never deploy
+   from a preparation-branch head.
 2. Confirm `lantern-mcp-core` + `lighting-worker` versions read `0.3.0`
    (`cargo metadata --locked --no-deps`).
 
