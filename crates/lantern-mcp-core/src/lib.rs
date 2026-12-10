@@ -1649,6 +1649,9 @@ impl RecallCandidate {
 pub enum NamedRecallMatch {
     Title,
     SourceId,
+    /// An explicit per-scope alias registered for the source (LK-12A).
+    /// Exact normalized equality only — never inferred from titles or body.
+    Alias,
 }
 
 /// Recognise a complete hosted source handle, optionally prefixed by
