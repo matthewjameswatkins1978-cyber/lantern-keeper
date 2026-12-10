@@ -1,0 +1,40 @@
+{
+  "schema": "lantern-adaptive-lesson-applicability-v1",
+  "description": "Structured LessonApplicability records for LK-14 (repaired per Lucy HOLD on PR #46). The predicate (crates/lighting-core/src/adaptive_lesson.rs) reads only structured fields plus a declared ApplicabilityContext; it never parses lesson prose and applies no negation heuristic. Cue tokens are hints: applicability additionally requires the declared required_failure code to be present as the context's observed_failure, and an attributable outcome_evidence link. These trial cases are loaded and replayed by the predicate unit test fixture_trial_cases_match_predicate_verdicts, so fixture and tests cannot disagree.",
+  "lessons": [
+    {
+      "ref": "lesson-doctor-330",
+      "kind": "lesson",
+      "content": "On tool_version 3.3.0 the lantern doctor check requires a path argument when using the embedded store.",
+      "applicability": {
+        "trigger_cues": ["lantern", "doctor", "fails", "path", "embedded"],
+        "failure_condition": "lantern doctor fails on the embedded store when no path argument is given",
+        "required_failure": "doctor-fails-without-path",
+        "tool_requirement": {"name": "lantern", "version": "3.3.0"},
+        "prerequisites": ["embedded-store"],
+        "exceptions": ["remote-store"],
+        "verified_outcome": "doctor exits 0 on the embedded store at 3.3.0 when a path argument is passed",
+        "outcome_evidence": {
+          "attributed_to": "receipt:doctor-330-embedded",
+          "evidence_handle": "source:fixture-doctor-330"
+        },
+        "revision": 2,
+        "superseded_by": null,
+        "stale_reason": null
+      }
+    }
+  ],
+  "trial_cases": [
+    {"id": "match", "expected": "Applicable", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "full_token_lookalike_documentation_example", "expected": "NeedsReview(MissingObservedFailure)", "context": {"cue": "documentation example: lantern doctor fails without path on embedded store", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": null}},
+    {"id": "negation", "expected": "NeedsReview(MissingObservedFailure)", "context": {"cue": "lantern doctor does not fails: path argument fine on embedded store", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": null}},
+    {"id": "historical", "expected": "NeedsReview(MissingObservedFailure)", "context": {"cue": "yesterday lantern doctor fails path embedded (historical incident, since closed)", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": null}},
+    {"id": "paraphrase_partial_cues", "expected": "NeedsReview(PartialCueMatch)", "context": {"cue": "diagnostic aborts when the path argument is missing for the embedded store", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "wrong_observed_failure", "expected": "NotApplicable(ObservedFailureMismatch)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": "doctor-plugin-missing"}},
+    {"id": "obsolete_version", "expected": "NotApplicable(ToolVersionMismatch)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "4.0.1"], "facts": ["embedded-store"], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "unknown_version", "expected": "NotApplicable(ToolVersionUnknown)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", null], "facts": ["embedded-store"], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "exception_remote_store", "expected": "NotApplicable(ExceptionHit)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store", "remote-store"], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "unmet_prerequisite", "expected": "NotApplicable(UnmetPrerequisite)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": [], "observed_failure": "doctor-fails-without-path"}},
+    {"id": "no_match_silence", "expected": "NotApplicable(NoCueMatch)", "context": {"cue": "what hydration ratio for sourdough starter", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"], "observed_failure": "doctor-fails-without-path"}}
+  ]
+}

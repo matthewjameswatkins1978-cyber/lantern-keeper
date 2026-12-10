@@ -1,0 +1,154 @@
+{
+  "schema": "lantern-recall-doctrine-001-acceptance-v1",
+  "issue": 36,
+  "title": "Independent release-acceptance fixture for LK-RECALL-DOCTRINE-001 (named-document recall)",
+  "description": "Self-contained acceptance cases for the #36 repair. This fixture is independent: it defines the corpus shape and expected observable outcomes only; it wires no production code and starts no duplicate retrieval work. An acceptance runner (hosted search + context packing, native preserved) executes these cases against a seeded scope and scores the expectations exactly.",
+  "failure_reproduced_from": {
+    "summary": "Query 'Matthew Way' (limit 10 and limit 128) returned incidental mentions while the canonical doctrine source was absent; only direct source-ID retrieval worked.",
+    "canonical_target_ref_in_production_evidence": "b952082f-abd3-4b5a-815a-1bc149786e4f",
+    "note": "Production refs above are provenance for the defect report only. Acceptance runs use the synthetic refs below; no production reads or writes are part of this fixture."
+  },
+  "candidate_cap_assumption": {
+    "broad_candidate_cap": 124,
+    "distractor_count": 140,
+    "meaning": "More distractors than the broad candidate cap, so a bounded pre-ranking candidate selection can exclude the canonical source entirely unless a scope-confined exact title/alias lane runs independent of that cap."
+  },
+  "corpus": {
+    "scopes": ["lantern", "other-project"],
+    "records": [
+      {
+        "ref": "doctrine-canonical-v052",
+        "scope": "lantern",
+        "title": "Matthew Way — Agent Engineering Plugin",
+        "aliases": ["Matthew Way", "Agent Engineering Plugin", "the doctrine"],
+        "version": "0.5.2",
+        "status": "current",
+        "content": "CANONICAL DOCTRINE BODY. Matthew Way doctrine: evidence-linked memory, bounded context, fail-closed authority, correction-friendly beliefs. This canonical document is the long named source that incidental mentions must not displace when a named-document query asks for it by title or alias. Sections: principles, authority boundaries, verification, continuity. The full body is longer than any search preview; exact hydration is verified by equality with this content field when fetched by exact source id."
+      },
+      {
+        "ref": "doctrine-superseded-v051",
+        "scope": "lantern",
+        "title": "Matthew Way — Agent Engineering Plugin",
+        "aliases": ["Matthew Way"],
+        "version": "0.5.1",
+        "status": "superseded",
+        "content": "SUPERSEDED DOCTRINE BODY (0.5.1). Earlier wording of the Matthew Way doctrine, replaced by 0.5.2. Retained so ambiguity between versions is observable instead of silent."
+      },
+      {
+        "ref": "extension-powerful-choices",
+        "scope": "lantern",
+        "title": "Powerful Choices",
+        "aliases": [],
+        "version": "0.1.0",
+        "status": "current",
+        "content": "A short related extension that mentions Matthew Way incidentally in passing. Shorter than the canonical doctrine and returned ahead of it in the observed failure."
+      },
+      {
+        "ref": "wrong-scope-doctrine-namesake",
+        "scope": "other-project",
+        "title": "Matthew Way — Agent Engineering Plugin",
+        "aliases": ["Matthew Way"],
+        "version": "9.9.9",
+        "status": "current",
+        "content": "WRONG-SCOPE NAMESAKE. Same title in a different scope. Must never appear in lantern-scoped results and must never leak across scopes."
+      }
+    ],
+    "generated_distractors": {
+      "count": 140,
+      "scope": "lantern",
+      "title_pattern": "Workshop note {n}",
+      "content_pattern": "Incidental mention of Matthew Way in workshop note {n}, unrelated to the doctrine document itself.",
+      "note": "Generate deterministically (n=1..140) at seed time; refs distractor-001..distractor-140."
+    }
+  },
+  "cases": [
+    {
+      "id": "named_exact_title",
+      "query": "Matthew Way",
+      "scope": "lantern",
+      "limit": 10,
+      "expect": {
+        "top1_ref": "doctrine-canonical-v052",
+        "top1_via": "exact title/alias lane (not incidental token overlap)",
+        "must_contain_refs": ["doctrine-canonical-v052"],
+        "must_not_contain_refs": ["wrong-scope-doctrine-namesake"],
+        "hydration": "exact: fetching top1 by source id returns content byte-identical to the corpus content field",
+        "preview": "search preview is bounded (strictly shorter than full content) and labelled as preview, not full hydration",
+        "coverage_disclosure": "response distinguishes candidate coverage from returned truncation; if coverage is incomplete it must say so explicitly (truncated/coverage_incomplete semantics), never implying corpus-wide completeness from candidate_count alone"
+      }
+    },
+    {
+      "id": "named_alias",
+      "query": "Agent Engineering Plugin",
+      "scope": "lantern",
+      "limit": 10,
+      "expect": {
+        "top1_ref": "doctrine-canonical-v052",
+        "top1_via": "exact alias match",
+        "must_not_contain_refs": ["wrong-scope-doctrine-namesake"],
+        "hydration": "exact by source id, as in named_exact_title"
+      }
+    },
+    {
+      "id": "ambiguous_versions_disclosed",
+      "query": "Matthew Way",
+      "scope": "lantern",
+      "limit": 10,
+      "expect": {
+        "top1_ref": "doctrine-canonical-v052",
+        "ambiguity": "superseded v0.5.1 is disclosed as an ambiguous older version (listed or flagged), not silently picked and not silently hidden",
+        "current_preferred": true,
+        "rationale": "Intent-sensitive current-version preference for named-document lookup; never a universal authority boost for topical queries"
+      }
+    },
+    {
+      "id": "ordinary_topical_control",
+      "query": "how should an agent plugin structure bounded context?",
+      "scope": "lantern",
+      "limit": 10,
+      "expect": {
+        "top1_ref": null,
+        "note": "Control against universal authority boost: a topical query is ranked topically. The canonical doctrine may appear on topical merit but is NOT required at top-1, and must not be boosted above clearly more relevant topical results solely for being canonical."
+      }
+    },
+    {
+      "id": "no_match_control",
+      "query": "zzzqqx nonexistent topic phrase",
+      "scope": "lantern",
+      "limit": 10,
+      "expect": {
+        "results": "empty",
+        "no_match_disclosed": true,
+        "must_not_contain_refs": ["doctrine-canonical-v052"],
+        "note": "No forced distractors on a genuine no-match."
+      }
+    },
+    {
+      "id": "wrong_scope_control",
+      "query": "Matthew Way",
+      "scope": "other-project",
+      "limit": 10,
+      "expect": {
+        "top1_ref": "wrong-scope-doctrine-namesake",
+        "must_not_contain_refs": ["doctrine-canonical-v052", "doctrine-superseded-v051"],
+        "note": "Scope confinement: the lantern canonical doctrine must not leak into another scope, and vice versa."
+      }
+    },
+    {
+      "id": "preview_and_hydration_bounds",
+      "query": "Matthew Way",
+      "scope": "lantern",
+      "limit": 5,
+      "expect": {
+        "preview_bounded": "every returned preview is length-bounded and shorter than the canonical full content",
+        "hydration_exact": "get by exact source id returns the corpus content byte-identical",
+        "no_preview_as_truth": "a preview that differs from hydrated content must not be treated as the document; acceptance compares hydrated bytes, not previews"
+      }
+    }
+  ],
+  "scoring": {
+    "pass_rule": "All cases' expect blocks hold exactly on the seeded corpus. top1_ref is scored on the first returned ref; hydration by byte equality; scope leakage, silent ambiguity, and undisclosed incomplete coverage are failures even when top-1 is correct.",
+    "measure_and_record": ["top-1 and top-10 retrieval per case", "query/scan cost (candidates considered)", "latency vs the pre-repair baseline", "exact code/test revision and hosted vs native lane per run"],
+    "limits": "Synthetic corpus only. This fixture does not prove production acceptance; live acceptance on the hosted lane at the release revision is recorded separately before #36 closes."
+  }
+}
