@@ -294,6 +294,8 @@ async fn note_is_not_a_claim(harness: &Harness) -> Result<(), String> {
         originator_actor_id: Some("matthew".to_owned()),
         transmitter_actor_id: None,
         holder_actor_id: Some("matthew".to_owned()),
+        scope: None,
+        visible_to_holders: Vec::new(),
         salience: 0.5,
         created_at: Utc::now(),
     })

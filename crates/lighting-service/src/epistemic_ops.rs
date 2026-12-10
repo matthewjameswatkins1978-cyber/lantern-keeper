@@ -1125,6 +1125,8 @@ impl EpistemicService {
             originator_actor_id: request.originator_actor_id,
             transmitter_actor_id: request.transmitter_actor_id,
             holder_actor_id: request.holder_actor_id,
+            scope: request.scope,
+            visible_to_holders: request.visible_to_holders,
             salience: request.salience,
             created_at: Utc::now(),
         })
@@ -1339,6 +1341,27 @@ impl EpistemicService {
             .await
             .map_err(map_repository_error)?;
         let claims = self.hydrate_lineage_claims(&beliefs).await?;
+        // Soft memory is authorized by explicit scope binding and holder
+        // permission, never by lexical overlap. With no identified holder
+        // nothing is authorized: the read fails closed rather than falling back
+        // to the unscoped lane.
+        let (memories, soft_memory_capped) = match request.actor.as_ref() {
+            Some(actor) => {
+                let access = lighting_core::ScopedMemoryAccess::new(scope.clone(), actor.clone())
+                    .map_err(map_domain_error)?;
+                let scoped = self
+                    .repo
+                    .search_memory_items_scoped(&lighting_core::ScopedMemoryQuery {
+                        phrase: None,
+                        limit: item_budget,
+                        access,
+                    })
+                    .await
+                    .map_err(map_repository_error)?;
+                (scoped.items, scoped.capped)
+            }
+            None => (Vec::new(), false),
+        };
         let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
             EpistemicOperationError::Invalid("context ID could not be created".to_owned())
         })?;
@@ -1353,10 +1376,11 @@ impl EpistemicService {
             pack_id,
             created_at: Utc::now(),
             beliefs,
-            memories: Vec::new(),
+            memories,
             claims,
         })
         .pack;
+        pack.soft_memory_capped = soft_memory_capped;
         self.attach_sections(&mut pack).await?;
         let encoded = serde_json::to_string(&pack).map_err(|error| {
             EpistemicOperationError::Invalid(format!(
@@ -2031,6 +2055,7 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         shared_beliefs,
         legacy_beliefs,
         soft_memories: selected_memories,
+        soft_memory_capped: false,
         source_refs,
         episode_refs,
         sections: Vec::new(),

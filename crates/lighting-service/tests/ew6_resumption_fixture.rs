@@ -183,6 +183,8 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
                 originator_actor_id: Some("matthew".to_owned()),
                 transmitter_actor_id: None,
                 holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+                scope: None,
+                visible_to_holders: Vec::new(),
                 salience: item["salience"].as_f64().unwrap_or(0.5) as f32,
             })
             .await?;
@@ -229,6 +231,8 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
                 originator_actor_id: Some("matthew".to_owned()),
                 transmitter_actor_id: None,
                 holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+                scope: None,
+                visible_to_holders: Vec::new(),
                 salience: 0.4,
             })
             .await?;

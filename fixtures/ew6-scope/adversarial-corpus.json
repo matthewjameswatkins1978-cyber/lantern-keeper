@@ -1,0 +1,138 @@
+{
+  "schema": "lantern-ew6-scope-adversarial-v1",
+  "description": "Adversarial corpus for explicit scoped soft memory. Every record carries the same query cue so lexical overlap can never be the reason a record is excluded; authorization must come from exact canonical scope equality plus an explicit holder check.",
+  "cue": "bounded retrieval",
+  "owner": "matthew",
+  "foreign_holder": "lucy-untrusted",
+  "delegated_holder": "muse-ember",
+  "reads": {
+    "access": { "scope": { "project": "alpha", "workspace": "repo-a" }, "holder": "matthew" },
+    "other_workspace": { "scope": { "project": "alpha", "workspace": "repo-b" }, "holder": "matthew" },
+    "generic": { "scope": {}, "holder": "matthew" },
+    "unauthorized_holder": { "scope": { "project": "alpha", "workspace": "repo-a" }, "holder": "lucy-untrusted" }
+  },
+  "items": [
+    {
+      "ref": "item-exact-owner",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson owned by matthew in alpha/repo-a",
+      "scope": { "project": "alpha", "workspace": "repo-a" },
+      "holder": "matthew",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-other-workspace",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson in the same project but a different workspace",
+      "scope": { "project": "alpha", "workspace": "repo-b" },
+      "holder": "matthew",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-generic-scope",
+      "kind": "open_loop",
+      "content": "bounded retrieval task bound explicitly to the generic scope",
+      "scope": {},
+      "holder": "matthew",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-project-only",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson bound to the project dimension only",
+      "scope": { "project": "alpha" },
+      "holder": "matthew",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-unbound-legacy",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson recorded before scope binding existed",
+      "scope": null,
+      "holder": "matthew",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-foreign-holder",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson held by an unrelated holder in the same scope",
+      "scope": { "project": "alpha", "workspace": "repo-a" },
+      "holder": "lucy-untrusted",
+      "visible_to_holders": []
+    },
+    {
+      "ref": "item-delegated",
+      "kind": "open_loop",
+      "content": "bounded retrieval task held by muse-ember and explicitly visible to matthew",
+      "scope": { "project": "alpha", "workspace": "repo-a" },
+      "holder": "muse-ember",
+      "visible_to_holders": ["matthew"]
+    },
+    {
+      "ref": "item-episode-linked-unbound",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson with an episode linked to project alpha but no scope binding",
+      "scope": null,
+      "holder": "matthew",
+      "visible_to_holders": [],
+      "episode_link": { "project": "alpha", "kind": "primary" }
+    },
+    {
+      "ref": "item-episode-linked-wrong-scope",
+      "kind": "lesson",
+      "content": "bounded retrieval lesson with an alpha episode link but a repo-b scope",
+      "scope": { "project": "alpha", "workspace": "repo-b" },
+      "holder": "matthew",
+      "visible_to_holders": [],
+      "episode_link": { "project": "alpha", "kind": "primary" }
+    }
+  ],
+  "expectations": [
+    { "read": "access", "item": "item-exact-owner", "authorized": true },
+    { "read": "access", "item": "item-delegated", "authorized": true },
+    { "read": "access", "item": "item-other-workspace", "authorized": false },
+    { "read": "access", "item": "item-generic-scope", "authorized": false },
+    { "read": "access", "item": "item-project-only", "authorized": false },
+    { "read": "access", "item": "item-unbound-legacy", "authorized": false },
+    { "read": "access", "item": "item-foreign-holder", "authorized": false },
+    { "read": "access", "item": "item-episode-linked-unbound", "authorized": false },
+    { "read": "access", "item": "item-episode-linked-wrong-scope", "authorized": false },
+    { "read": "other_workspace", "item": "item-other-workspace", "authorized": true },
+    { "read": "other_workspace", "item": "item-exact-owner", "authorized": false },
+    { "read": "other_workspace", "item": "item-unbound-legacy", "authorized": false },
+    { "read": "generic", "item": "item-generic-scope", "authorized": true },
+    { "read": "generic", "item": "item-exact-owner", "authorized": false },
+    { "read": "generic", "item": "item-project-only", "authorized": false },
+    { "read": "generic", "item": "item-unbound-legacy", "authorized": false },
+    { "read": "generic", "item": "item-delegated", "authorized": false },
+    { "read": "unauthorized_holder", "item": "item-exact-owner", "authorized": false },
+    { "read": "unauthorized_holder", "item": "item-foreign-holder", "authorized": true },
+    { "read": "unauthorized_holder", "item": "item-delegated", "authorized": false }
+  ],
+  "cap": {
+    "refs": [
+      "cap-filler-0",
+      "cap-filler-1",
+      "cap-filler-2",
+      "cap-filler-3",
+      "cap-filler-4"
+    ],
+    "scope": { "project": "alpha", "workspace": "repo-a" },
+    "holder": "matthew",
+    "limit": 3,
+    "expect_returned": 3,
+    "expect_capped": true
+  },
+  "legacy_case": {
+    "item": "item-unbound-legacy",
+    "expect_visible_in_unscoped": true,
+    "expect_visible_in_scoped": false
+  },
+  "notes": [
+    "Cross-workspace: identical project, different workspace, must never authorize.",
+    "Generic scope must not widen: a generic read reaches only records explicitly bound to the generic scope, and never an unbound record.",
+    "Episode/project association links are NOT authorization: linked records without a matching binding stay denied.",
+    "Unauthorized holder: a matching scope is not enough; the holder must be the owner or explicitly delegated.",
+    "Capped: five authorized fillers with limit three must return three and disclose capped, from a limit+1 fetch, with no extra COUNT."
+  ]
+}

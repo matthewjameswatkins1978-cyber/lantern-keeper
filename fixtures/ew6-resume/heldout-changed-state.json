@@ -1,9 +1,10 @@
 {
   "schema": "lantern-ew6-heldout-changed-state-v1",
-  "description": "Held-out comparison for EW6 compact project resumption. Two synthetic states of the SAME project are seeded in isolated stores: the snapshot state a handover document would have been written from, and the live state after that document was written. Fully synthetic; no private workshop content; no agent-availability language.",
-  "why": "A full handover is a document frozen at snapshot time. A bounded resumption envelope is compiled from live state. The held-out claim is that the frozen document keeps asserting stale values as current after the world moved, while the bounded envelope carries the corrected values and reports the retired claim as stale.",
+  "description": "Held-out comparison for EW6 compact project resumption. Two synthetic states of the SAME project are seeded in isolated stores: the snapshot state a handover document would have been written from, and the live state after that document was written. Soft-memory records in live state carry an explicit trusted scope binding; the foreign project's records carry a different binding. Fully synthetic; no private workshop content; no agent-availability language.",
+  "why": "A full handover is a document frozen at snapshot time. A bounded resumption envelope is compiled from live state. The held-out claim is that the frozen document keeps asserting stale values as current after the world moved, while the scoped envelope carries the corrected values, reports the retired claim as stale, and admits only soft memory bound to this project for this holder.",
   "scope": { "project": "ew6-fixture" },
   "out_of_scope": { "project": "ew6-other-project" },
+  "compile_actor": "ew6-heldout",
   "snapshot_state": {
     "query": "bounded retrieval goal next",
     "item_budget": 64,
@@ -155,12 +156,16 @@
         "kind": "open_loop",
         "content": "next: push the bounded resumption comparison and report measured token counts",
         "source_id": "note-goal",
+        "scope": { "project": "ew6-fixture" },
+        "holder": "ew6-heldout",
         "salience": 0.9
       },
       {
         "kind": "lesson",
         "content": "lesson: bounded retrieval disclosure must report truncation instead of dropping rows",
         "source_id": "note-state",
+        "scope": { "project": "ew6-fixture" },
+        "holder": "ew6-heldout",
         "salience": 0.7
       }
     ]
@@ -186,12 +191,16 @@
       "kind": "open_loop",
       "content": "next: bounded retrieval belongs to another project entirely; do not resume it here",
       "source_id": "x-note-foreign",
+      "scope": { "project": "ew6-other-project" },
+      "holder": "ew6-heldout",
       "salience": 0.95
     },
     {
       "kind": "lesson",
       "content": "lesson: bounded retrieval foreign project must not be resumed in this envelope",
       "source_id": "x-note-foreign",
+      "scope": { "project": "ew6-other-project" },
+      "holder": "ew6-heldout",
       "salience": 0.9
     }
   ],
@@ -205,17 +214,18 @@
       "stale"
     ],
     "stale_values_in_frozen_handover": ["3.3.0", "/health/live"],
+    "reported_stale_refs": ["l-tool-version-retired", "l-endpoint-retired"],
+    "provenance_all_sources": ["note-goal", "note-state"],
     "corrected_values_in_live_state": ["4.0.1", "/health/ready"],
     "required_prerequisite_terms": ["cargo fmt"],
     "required_next_action_terms": ["resumption"],
-    "reported_stale_refs": ["l-tool-version-retired", "l-endpoint-retired"],
-    "provenance_all_sources": ["note-goal", "note-state"],
     "out_of_scope_terms": [
       "does not belong to this project",
       "another project entirely",
       "foreign project must not be resumed"
     ],
     "min_token_reduction_ratio": 2,
-    "note": "stale_values_in_frozen_handover must still be present in the handover text taken from the snapshot state, and must be absent from the bounded envelope's verified state. This is the correctness claim, not a recall claim."
+    "scoped_envelope_scope_safe": true,
+    "note": "stale_values_in_frozen_handover must still be present in the handover text taken from the snapshot state, and must be absent from the scoped envelope's verified state. out_of_scope_terms must not appear anywhere in the scoped pack, envelope or provenance."
   }
 }

@@ -148,6 +148,13 @@ pub struct MemoryItemRequest {
     pub transmitter_actor_id: Option<String>,
     #[serde(default)]
     pub holder_actor_id: Option<String>,
+    /// Explicit, trusted scope binding. Omitted means unbound, which keeps the
+    /// record out of every scoped read.
+    #[serde(default)]
+    pub scope: Option<lighting_core::Scope>,
+    /// Holders explicitly granted read access in addition to the owner.
+    #[serde(default)]
+    pub visible_to_holders: Vec<String>,
     #[serde(default = "default_salience")]
     pub salience: f32,
 }

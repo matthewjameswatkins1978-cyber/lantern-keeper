@@ -315,6 +315,8 @@ async fn lanternbench_history_soft_recall_stale_suppression_and_budget()
             originator_actor_id: Some("matthew".to_owned()),
             transmitter_actor_id: None,
             holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+            scope: None,
+            visible_to_holders: Vec::new(),
             salience: 0.8,
         })
         .await?;

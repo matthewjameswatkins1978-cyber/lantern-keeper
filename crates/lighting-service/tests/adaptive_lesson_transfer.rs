@@ -206,6 +206,8 @@ async fn run_harness() -> Result<(), Box<dyn Error + Send + Sync>> {
             originator_actor_id: Some("matthew".to_owned()),
             transmitter_actor_id: None,
             holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+            scope: None,
+            visible_to_holders: Vec::new(),
             salience: lesson.salience,
             created_at: Utc::now(),
         })?;
