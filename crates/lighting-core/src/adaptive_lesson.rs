@@ -339,11 +339,7 @@ impl LessonApplicability {
                 detail: "context exceeds bounded metadata limits".into(),
             });
         }
-        if false {
-            return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
-                detail: "context exceeds bounded metadata limits".into(),
-            });
-        }
+
         if let Err(error) = self.validate() {
             return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
                 detail: error.to_string(),
