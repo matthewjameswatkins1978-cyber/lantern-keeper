@@ -16,6 +16,7 @@ preparing this manifest.
 | LK-14 adaptive lesson predicate (#46) | `663d198` in master, plus #49 cleanup `419ddaf` | merged |
 | EW6 trusted scoped soft memory (#47) | merged as `87598fe` | merged |
 | Cloud deploy workflow hardening (#48) | merged as `0f07c193947427771439330b6a65269092a24bc1`, CI fully green at head `79a9dc5` | merged |
+| Adaptive applicability compiler wiring (PR-B, #51) | head `1700df1` on base `0f07c19`; hosted `rust` green, `public-image` pending at preparation | OPEN — include in 0.3.0 only if Lucy merges it before deployment; see limitation below |
 | This manifest + version bump | this branch | prepared |
 
 The deployable release SHA is the merge commit of this PR onto
