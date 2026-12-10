@@ -5,8 +5,9 @@
 .DESCRIPTION
   -UploadDrive creates a header-encrypted 7z copy, uploads it to the root
   of the gdrive rclone remote, downloads it, checks its SHA-256, and
-  restores the recovered SQL into SQLite. Configure gdrive with root folder
-  ID 1WwCwSSzci1hD7pGZzTzln0X8TDyDZ_Iw before running.
+  restores the recovered SQL into SQLite. Configure gdrive as a Google Drive
+  rclone remote. This script pins it to the private backup folder and uploads
+  a separately encrypted recovery manifest after the SQL restore succeeds.
   The Drive lane covers D1. The optional native-store file copy is local-only
   and is not verified by the SQLite restore.
   Load the recovery passphrase from owner-managed secret storage into
@@ -27,7 +28,6 @@ param(
   [string]$WorkerDir = (Join-Path $PSScriptRoot '..\apps\lighting-worker'),
   [string]$NativeDataDir = 'D:\Projects\lantern-keeper\.lighting-data',
   [string]$PassphraseEnv = 'LANTERN_BACKUP_PASSPHRASE',
-  [string]$DriveRemotePath = 'gdrive:',
   [string]$ExistingExport,
   [switch]$UploadDrive,
   [switch]$SkipRestoreVerify
@@ -39,6 +39,7 @@ if ($UploadDrive) {
   if ([string]::IsNullOrWhiteSpace($pass)) { throw "Load the recovery passphrase into $PassphraseEnv before using -UploadDrive" }
   $remotes = & rclone listremotes
   if ($LASTEXITCODE -ne 0 -or $remotes -cnotcontains 'gdrive:') { throw 'The gdrive rclone remote is unavailable' }
+  $driveOptions = @('--drive-root-folder-id', '1WwCwSSzci1hD7pGZzTzln0X8TDyDZ_Iw')
 }
 $stamp = (Get-Date -Format 'yyyy-MM-dd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $dateDir = Join-Path $ArchiveRoot (Get-Date -Format 'yyyy-MM-dd')
@@ -143,17 +144,15 @@ try {
   }
 
   if ($UploadDrive) {
-    $remoteRoot = $DriveRemotePath.TrimEnd('/')
-    if (-not $remoteRoot.EndsWith(':')) { $remoteRoot += '/' }
-    $remotePath = $remoteRoot + "lantern-backup-$stamp.7z"
-    & rclone copyto --immutable $encPath $remotePath
+    $remotePath = "gdrive:lantern-backup-$stamp.7z"
+    & rclone copyto @driveOptions --immutable $encPath $remotePath
     if ($LASTEXITCODE -ne 0) { throw 'rclone upload failed' }
     $dlPath = Join-Path $workDir 'drive-readback.7z'
     $restoreDir = Join-Path $workDir 'drive-restore'
     New-Item -ItemType Directory -Path $restoreDir | Out-Null
     $recoveredSql = Join-Path $restoreDir 'd1-export.sql'
     try {
-      & rclone copyto $remotePath $dlPath
+      & rclone copyto @driveOptions $remotePath $dlPath
       if ($LASTEXITCODE -ne 0) { throw 'rclone download failed' }
       $dlHash = (Get-FileHash $dlPath -Algorithm SHA256).Hash.ToLower()
       if ($dlHash -ne $encHash) { throw 'Drive encrypted archive SHA-256 mismatch' }
@@ -162,7 +161,7 @@ try {
       if ((Get-FileHash $recoveredSql -Algorithm SHA256).Hash.ToLower() -ne $sqlHash) {
         throw 'Recovered SQL SHA-256 mismatch'
       }
-      $cloudRestore = Invoke-RestoreCheck $recoveredSql (Join-Path $restoreDir 'restored.sqlite') $restored
+      $cloudRestore = Invoke-RestoreCheck $recoveredSql (Join-Path $workDir 'restore-verify.sqlite') $restored
       $manifest.drive_upload = [ordered]@{
         ok=$true; remote=$remotePath; readback_sha256=$dlHash; restored_counts=$cloudRestore
       }
@@ -178,8 +177,32 @@ try {
 finally { Pop-Location }
 
 $manifestPath = Join-Path $workDir 'manifest.json'
+if ($UploadDrive) { $manifest.drive_upload.recovery_manifest = "gdrive:lantern-backup-$stamp.manifest.7z" }
 ($manifest | ConvertTo-Json -Depth 6) | Out-File $manifestPath -Encoding utf8
 $mh = (Get-FileHash $manifestPath -Algorithm SHA256).Hash.ToLower()
 "$mh  manifest.json" | Out-File "$manifestPath.sha256" -Encoding ascii
 Write-Host "manifest: $manifestPath sha256=$mh"
+if ($UploadDrive) {
+  $sealedManifest = Join-Path $workDir "lantern-backup-$stamp.manifest.7z"
+  $pass | & 7z a -t7z -mhe=on -p $sealedManifest $manifestPath | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Recovery manifest encryption failed' }
+  $pass | & 7z t $sealedManifest | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Recovery manifest decrypt test failed' }
+  $sealedHash = (Get-FileHash -LiteralPath $sealedManifest -Algorithm SHA256).Hash
+  $manifestRemote = $manifest.drive_upload.recovery_manifest
+  & rclone copyto @driveOptions --immutable $sealedManifest $manifestRemote
+  if ($LASTEXITCODE -ne 0) { throw 'Recovery manifest upload failed' }
+  $manifestReadback = Join-Path $workDir 'manifest-readback.7z'
+  try {
+    & rclone copyto @driveOptions $manifestRemote $manifestReadback
+    if ($LASTEXITCODE -ne 0) { throw 'Recovery manifest download failed' }
+    if ((Get-FileHash -LiteralPath $manifestReadback -Algorithm SHA256).Hash -cne $sealedHash) {
+      throw 'Recovery manifest SHA-256 mismatch'
+    }
+  }
+  finally {
+    if (Test-Path -LiteralPath $manifestReadback) { Remove-Item -LiteralPath $manifestReadback }
+  }
+  Write-Host "drive recovery manifest: PASS readback sha256=$sealedHash"
+}
 Write-Host "BACKUP COMPLETE: $workDir"
