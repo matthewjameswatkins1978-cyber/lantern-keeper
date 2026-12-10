@@ -106,6 +106,23 @@ split). This supersedes the v15 rollback baseline written in
 `docs/release-0.2.1.md` — the workflow captures the live prior deployment at
 deploy time regardless; do not blindly roll back to v15.
 
+## Backup route update (2026-12-10 evening, LK-REL-030 owner update)
+
+The existing owner-controlled F archive is practical tonight and proven:
+fresh authenticated D1 export (29,459,567 bytes, sha256
+`ea7081ec8876094cfa68ebabba53f3011b1c9432ab5e828d367116559e021f96`) in
+`F:\Matthew Logic Archive\Lantern Keeper\2026-12-10\` with sha256 sidecar;
+disposable restore reconciled exactly (counts + hosted-3); AES-256
+encrypted copy decrypts to the identical sha256 and re-imports to the
+same counts. `scripts/lantern-backup.ps1` automates this (daily +
+pre-upgrade, no daemon). Off-device upload to the existing private
+Drive folder "Lantern Keeper Backups" remains blocked only on transport:
+no rclone remote is configured and no Drive mount exists on this host
+(smallest route: owner one-time `rclone config`, remote `gdrive`).
+The workflow gate stays fail-closed until the bucket variable is
+declared; the manual route in `docs/release-0.3.0-runbook.md` uses the
+F archive as the owner-authorized recovery location.
+
 ## Blocker: no declared durable backup destination
 
 The account's only R2 bucket visible read-only is `bunny-deluxe-assets`
