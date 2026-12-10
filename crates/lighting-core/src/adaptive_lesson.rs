@@ -2,12 +2,19 @@
 //!
 //! A lesson is an ordinary [`crate::MemoryItem`] of kind `Lesson` or
 //! `NegativeConstraint`. Its *prose* content is never parsed here: no global
-//! pattern heuristic over free text. Applicability is decided only from the
-//! structured [`LessonApplicability`] carried beside the item and the
-//! structured [`ApplicabilityContext`] declared for a task (cue, tool name and
-//! version, met facts). Anything unknown fails closed: it can produce
-//! [`ApplicabilityVerdict::NotApplicable`] or
-//! [`ApplicabilityVerdict::NeedsReview`], never `Applicable`.
+//! pattern heuristic over free text, and specifically no attempt to detect
+//! negation or quotation in prose. Cue tokens are hints only. A lesson that
+//! declares a `required_failure` code is applicable only when the task
+//! context presents that exact observed-failure code; absence or unknown
+//! yields [`ApplicabilityVerdict::NeedsReview`].
+//!
+//! Likewise, a recorded verified outcome is never trusted from text alone:
+//! `Applicable` additionally requires an [`OutcomeEvidence`] link (an
+//! attributed source/receipt handle). The predicate checks only that the
+//! link is present and well-formed; it does not claim verification. Whether
+//! the handle genuinely verifies the outcome is decided at the
+//! capture/compile boundary by the caller, preserving the `MemoryItem`
+//! source authority.
 //!
 //! This module is pure: no I/O, no store access, no inference. Wiring into
 //! the context compiler (after scope/holder authorization) is a separate,
@@ -16,34 +23,64 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Bounds for applicability metadata. Records exceeding them are malformed
+/// and fail closed to `NeedsReview`.
+pub const MAX_TRIGGER_CUES: usize = 16;
+pub const MAX_LIST_ITEMS: usize = 32;
+pub const MAX_CUE_LEN: usize = 64;
+pub const MAX_FACT_LEN: usize = 128;
+pub const MAX_FAILURE_CODE_LEN: usize = 128;
+pub const MAX_ACTOR_LEN: usize = 128;
+pub const MAX_EVIDENCE_HANDLE_LEN: usize = 256;
+
 /// Structured applicability attached to a lesson `MemoryItem`.
 ///
 /// `None` on the item means an unstructured/legacy lesson: no applicability
 /// claim is made here and the predicate is not consulted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LessonApplicability {
-    /// Failure-condition cues. Every cue must appear in the task cue
-    /// (token-boundary, case-insensitive) for the lesson to be applicable.
-    /// A partial overlap is a look-alike, not a match.
+    /// Failure-condition cue hints. Every cue must appear in the task cue
+    /// (token-boundary, case-insensitive). Single tokens only. Cues are
+    /// hints, not evidence: a look-alike, negation, quotation, or historical
+    /// mention can satisfy every cue, which is why `required_failure` gates
+    /// applicability separately.
     pub trigger_cues: Vec<String>,
     /// The failure condition in the lesson author's words. Advisory context
     /// for reviewers; the predicate never parses it.
     pub failure_condition: String,
+    /// Exact observed-failure code that must be declared in the task
+    /// context (e.g. `"doctor-fails-without-path"`). `None` means the
+    /// author declares no observed-failure requirement.
+    #[serde(default)]
+    pub required_failure: Option<String>,
     /// Tool name/version scope, if the lesson is version-scoped.
     pub tool_requirement: Option<ToolRequirement>,
     /// Facts that must all be declared in the task context.
     pub prerequisites: Vec<String>,
     /// Facts that disqualify the lesson when any one is declared.
     pub exceptions: Vec<String>,
-    /// The verified outcome the preventive rule produced when applied.
-    /// Required for `Applicable`: an unverified lesson is never auto-applied.
+    /// The outcome the preventive rule produced when applied, in words.
     pub verified_outcome: Option<String>,
+    /// Evidence link for the outcome: who/what it is attributed to and the
+    /// source or receipt handle. Presence is required for `Applicable`;
+    /// this predicate does not itself verify the handle.
+    #[serde(default)]
+    pub outcome_evidence: Option<OutcomeEvidence>,
     /// Monotonic revision of this lesson.
     pub revision: u32,
     /// Set when a corrected successor replaces this lesson.
     pub superseded_by: Option<String>,
     /// Set when the lesson is known stale (with the reason).
     pub stale_reason: Option<String>,
+}
+
+/// Attributable evidence link for a lesson's verified outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeEvidence {
+    /// Actor, source, or receipt issuer the outcome is attributed to.
+    pub attributed_to: String,
+    /// Source id or receipt handle where the outcome is recorded.
+    pub evidence_handle: String,
 }
 
 /// A lesson applies only to an exact tool name and, when pinned, version.
@@ -60,11 +97,15 @@ pub struct ToolRequirement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicabilityContext<'a> {
     /// Free-text task cue, tokenised on non-alphanumeric boundaries.
+    /// Cue overlap is a hint only and never sufficient evidence.
     pub task_cue: &'a str,
     /// `(tool name, declared version)` for the tool in use, when declared.
     pub tool: Option<(&'a str, Option<&'a str>)>,
     /// Facts the task declares as met, compared case-insensitively.
     pub facts: &'a [&'a str],
+    /// The observed failure code declared for this task, when one has
+    /// actually been observed. Absence is unknown, not a match.
+    pub observed_failure: Option<&'a str>,
 }
 
 /// Typed verdict. Never a bare boolean: exclusions carry their reason so a
@@ -92,6 +133,8 @@ pub enum NotApplicableReason {
     UnmetPrerequisite { prerequisite: String },
     /// A declared fact is one of the lesson's exceptions.
     ExceptionHit { exception: String },
+    /// The declared observed failure is a different failure than required.
+    ObservedFailureMismatch { required: String, actual: String },
     /// A corrected successor replaces this lesson.
     Superseded { superseded_by: String },
     /// The lesson is recorded stale.
@@ -108,9 +151,15 @@ pub enum NeedsReviewReason {
         matched_cues: Vec<String>,
         missing_cues: Vec<String>,
     },
-    /// The lesson records no verified outcome, so it is not evidence-backed
-    /// enough to auto-apply.
+    /// All cues matched but no observed failure was declared, so there is
+    /// no evidence this failure is actually occurring (as opposed to a
+    /// negation, quotation, documentation example, or historical mention).
+    MissingObservedFailure { required: String },
+    /// The lesson records no verified outcome text.
     UnverifiedOutcome,
+    /// The outcome text carries no attributable evidence link, so the
+    /// predicate cannot treat it as evidence-backed.
+    OutcomeEvidenceMissing,
     /// The applicability record itself is malformed.
     InvalidApplicability { detail: String },
 }
@@ -126,6 +175,10 @@ pub enum LessonApplicabilityError {
     DuplicateTriggerCues,
     #[error("tool requirement name cannot be blank")]
     BlankToolName,
+    #[error("trigger cue must be a single bounded token: {0}")]
+    InvalidCue(String),
+    #[error("{0} exceeds the bounded metadata limit")]
+    ExceedsBound(&'static str),
 }
 
 fn normalized(value: &str) -> String {
@@ -144,16 +197,37 @@ fn fact_present(facts: &[&str], wanted: &str) -> bool {
     facts.iter().any(|fact| normalized(fact) == wanted)
 }
 
+fn is_single_token(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_whitespace)
+}
+
+fn check_bounded(
+    value: &str,
+    field: &'static str,
+    max: usize,
+) -> Result<(), LessonApplicabilityError> {
+    if value.trim().is_empty() {
+        return Err(LessonApplicabilityError::BlankEntry(field));
+    }
+    if value.len() > max {
+        return Err(LessonApplicabilityError::ExceedsBound(field));
+    }
+    Ok(())
+}
+
 impl LessonApplicability {
     /// Structural validation. An invalid record must never be applicable.
     pub fn validate(&self) -> Result<(), LessonApplicabilityError> {
         if self.trigger_cues.is_empty() {
             return Err(LessonApplicabilityError::EmptyTriggerCues);
         }
+        if self.trigger_cues.len() > MAX_TRIGGER_CUES {
+            return Err(LessonApplicabilityError::ExceedsBound("trigger cues"));
+        }
         let mut seen: Vec<String> = Vec::new();
         for cue in &self.trigger_cues {
-            if cue.trim().is_empty() {
-                return Err(LessonApplicabilityError::BlankEntry("trigger cue"));
+            if !is_single_token(cue) || cue.len() > MAX_CUE_LEN {
+                return Err(LessonApplicabilityError::InvalidCue(cue.clone()));
             }
             let cue = normalized(cue);
             if seen.contains(&cue) {
@@ -164,20 +238,38 @@ impl LessonApplicability {
         if self.failure_condition.trim().is_empty() {
             return Err(LessonApplicabilityError::BlankEntry("failure condition"));
         }
-        for prerequisite in &self.prerequisites {
-            if prerequisite.trim().is_empty() {
-                return Err(LessonApplicabilityError::BlankEntry("prerequisite"));
+        if let Some(code) = &self.required_failure {
+            check_bounded(code, "required failure code", MAX_FAILURE_CODE_LEN)?;
+            if !is_single_token(code) {
+                return Err(LessonApplicabilityError::InvalidCue(code.clone()));
             }
+        }
+        if self.prerequisites.len() > MAX_LIST_ITEMS {
+            return Err(LessonApplicabilityError::ExceedsBound("prerequisites"));
+        }
+        for prerequisite in &self.prerequisites {
+            check_bounded(prerequisite, "prerequisite", MAX_FACT_LEN)?;
+        }
+        if self.exceptions.len() > MAX_LIST_ITEMS {
+            return Err(LessonApplicabilityError::ExceedsBound("exceptions"));
         }
         for exception in &self.exceptions {
-            if exception.trim().is_empty() {
-                return Err(LessonApplicabilityError::BlankEntry("exception"));
-            }
+            check_bounded(exception, "exception", MAX_FACT_LEN)?;
         }
-        if let Some(outcome) = &self.verified_outcome
-            && outcome.trim().is_empty()
-        {
-            return Err(LessonApplicabilityError::BlankEntry("verified outcome"));
+        if let Some(outcome) = &self.verified_outcome {
+            check_bounded(outcome, "verified outcome", MAX_EVIDENCE_HANDLE_LEN)?;
+        }
+        if let Some(evidence) = &self.outcome_evidence {
+            check_bounded(
+                &evidence.attributed_to,
+                "outcome attribution",
+                MAX_ACTOR_LEN,
+            )?;
+            check_bounded(
+                &evidence.evidence_handle,
+                "outcome evidence handle",
+                MAX_EVIDENCE_HANDLE_LEN,
+            )?;
         }
         if let Some(tool) = &self.tool_requirement {
             if tool.name.trim().is_empty() {
@@ -196,10 +288,12 @@ impl LessonApplicability {
     ///
     /// Order is deliberate and fail-closed: malformed record, supersession
     /// and staleness first (identity facts), then tool scope, exceptions,
-    /// prerequisites, and only then cue matching. `Applicable` requires:
-    /// valid record, not superseded/stale, tool scope satisfied, no
-    /// exception hit, every prerequisite met, every trigger cue present,
-    /// and a recorded verified outcome.
+    /// prerequisites, the observed-failure gate, and only then cue hints.
+    /// `Applicable` requires: valid record, not superseded/stale, tool
+    /// scope satisfied, no exception hit, every prerequisite met, the
+    /// required observed failure declared (when the lesson requires one),
+    /// every trigger cue present, a recorded verified outcome, and an
+    /// attributable evidence link for that outcome.
     pub fn assess(&self, context: &ApplicabilityContext<'_>) -> ApplicabilityVerdict {
         if let Err(error) = self.validate() {
             return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
@@ -274,6 +368,26 @@ impl LessonApplicability {
                 );
             }
         }
+        if let Some(required) = &self.required_failure {
+            match context.observed_failure {
+                None => {
+                    return ApplicabilityVerdict::NeedsReview(
+                        NeedsReviewReason::MissingObservedFailure {
+                            required: required.clone(),
+                        },
+                    );
+                }
+                Some(actual) if actual.trim() != required.trim() => {
+                    return ApplicabilityVerdict::NotApplicable(
+                        NotApplicableReason::ObservedFailureMismatch {
+                            required: required.clone(),
+                            actual: actual.to_string(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
 
         let tokens = cue_tokens(context.task_cue);
         let mut matched_cues = Vec::new();
@@ -295,6 +409,11 @@ impl LessonApplicability {
             {
                 return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::UnverifiedOutcome);
             }
+            if self.outcome_evidence.is_none() {
+                return ApplicabilityVerdict::NeedsReview(
+                    NeedsReviewReason::OutcomeEvidenceMissing,
+                );
+            }
             return ApplicabilityVerdict::Applicable;
         }
         if matched_cues.is_empty() {
@@ -310,17 +429,22 @@ impl LessonApplicability {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{MemoryItem, MemoryItemKind, NewMemoryItem};
+
+    const FAILURE_CODE: &str = "doctor-fails-without-path";
 
     fn doctor_lesson() -> LessonApplicability {
         LessonApplicability {
             trigger_cues: vec![
                 "lantern".into(),
                 "doctor".into(),
+                "fails".into(),
                 "path".into(),
                 "embedded".into(),
             ],
             failure_condition:
                 "lantern doctor fails on the embedded store when no path argument is given".into(),
+            required_failure: Some(FAILURE_CODE.into()),
             tool_requirement: Some(ToolRequirement {
                 name: "lantern".into(),
                 version: Some("3.3.0".into()),
@@ -328,6 +452,10 @@ mod tests {
             prerequisites: vec!["embedded-store".into()],
             exceptions: vec!["remote-store".into()],
             verified_outcome: Some("doctor exits 0 on the embedded store".into()),
+            outcome_evidence: Some(OutcomeEvidence {
+                attributed_to: "receipt:doctor-330-embedded".into(),
+                evidence_handle: "source:fixture-doctor-330".into(),
+            }),
             revision: 2,
             superseded_by: None,
             stale_reason: None,
@@ -343,11 +471,23 @@ mod tests {
             task_cue: cue,
             tool,
             facts,
+            observed_failure: Some(FAILURE_CODE),
+        }
+    }
+
+    fn context_without_failure<'a>(
+        cue: &'a str,
+        tool: Option<(&'a str, Option<&'a str>)>,
+        facts: &'a [&'a str],
+    ) -> ApplicabilityContext<'a> {
+        ApplicabilityContext {
+            observed_failure: None,
+            ..context(cue, tool, facts)
         }
     }
 
     #[test]
-    fn full_match_with_verified_outcome_is_applicable() {
+    fn full_match_with_observed_failure_and_evidence_is_applicable() {
         let lesson = doctor_lesson();
         let verdict = lesson.assess(&context(
             "lantern doctor fails: path argument missing for embedded store",
@@ -359,7 +499,6 @@ mod tests {
 
     #[test]
     fn lookalike_partial_cue_match_needs_review_not_applicable() {
-        // LK-13 measured gap: shared nouns alone must not activate.
         let lesson = doctor_lesson();
         let verdict = lesson.assess(&context(
             "lantern doctor documentation mentions a path argument for the CLI",
@@ -373,8 +512,85 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_tool_version_is_not_applicable() {
-        // LK-13 measured gap: a 3.3.0 lesson offered for a 4.0.1 task.
+    fn full_token_lookalike_without_observed_failure_needs_review() {
+        // Every cue token appears (documentation example quoting the
+        // failure wording), but no failure has been observed: cues are
+        // hints, not evidence.
+        let lesson = doctor_lesson();
+        let verdict = lesson.assess(&context_without_failure(
+            "documentation example: 'lantern doctor fails without path on embedded store'",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert_eq!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::MissingObservedFailure {
+                required: FAILURE_CODE.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn negation_and_historical_mentions_without_observed_failure_need_review() {
+        let lesson = doctor_lesson();
+        // Negation: all cue tokens present, failure explicitly denied.
+        // The predicate applies no prose-negation heuristic; the missing
+        // observed-failure declaration is what fails closed.
+        let verdict = lesson.assess(&context_without_failure(
+            "lantern doctor does not fails: path argument fine on embedded store",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::MissingObservedFailure { .. })
+        ));
+        // Historical: a past failure, not a currently observed one.
+        let verdict = lesson.assess(&context_without_failure(
+            "yesterday lantern doctor fails path embedded (historical incident, since closed)",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::MissingObservedFailure { .. })
+        ));
+    }
+
+    #[test]
+    fn paraphrase_with_observed_failure_but_partial_cues_needs_review() {
+        let lesson = doctor_lesson();
+        let verdict = lesson.assess(&context(
+            "diagnostic aborts when the path argument is missing for the embedded store",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::PartialCueMatch { .. })
+        ));
+    }
+
+    #[test]
+    fn wrong_observed_failure_is_not_applicable() {
+        let lesson = doctor_lesson();
+        let ctx = ApplicabilityContext {
+            task_cue: "lantern doctor fails: path argument missing for embedded store",
+            tool: Some(("lantern", Some("3.3.0"))),
+            facts: &["embedded-store"],
+            observed_failure: Some("doctor-plugin-missing"),
+        };
+        assert_eq!(
+            lesson.assess(&ctx),
+            ApplicabilityVerdict::NotApplicable(NotApplicableReason::ObservedFailureMismatch {
+                required: FAILURE_CODE.into(),
+                actual: "doctor-plugin-missing".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn obsolete_and_unknown_tool_version_fail_closed() {
         let lesson = doctor_lesson();
         let verdict = lesson.assess(&context(
             "lantern doctor fails: path argument missing for embedded store",
@@ -388,11 +604,6 @@ mod tests {
                 actual: "4.0.1".into(),
             })
         );
-    }
-
-    #[test]
-    fn unknown_tool_version_fails_closed() {
-        let lesson = doctor_lesson();
         let verdict = lesson.assess(&context(
             "lantern doctor fails: path argument missing for embedded store",
             Some(("lantern", None)),
@@ -420,7 +631,6 @@ mod tests {
                 prerequisite: "embedded-store".into(),
             })
         );
-
         let verdict = lesson.assess(&context(
             "lantern doctor fails: path argument missing for embedded store",
             Some(("lantern", Some("3.3.0"))),
@@ -449,7 +659,6 @@ mod tests {
                 superseded_by: "lesson-doctor-v3".into(),
             })
         );
-
         let mut stale = doctor_lesson();
         stale.stale_reason = Some("tool removed in 4.0.1".into());
         let verdict = stale.assess(&context(
@@ -464,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn unverified_lesson_needs_review_even_on_full_cue_match() {
+    fn unverified_outcome_or_missing_evidence_link_needs_review() {
         let mut lesson = doctor_lesson();
         lesson.verified_outcome = None;
         let verdict = lesson.assess(&context(
@@ -475,6 +684,20 @@ mod tests {
         assert_eq!(
             verdict,
             ApplicabilityVerdict::NeedsReview(NeedsReviewReason::UnverifiedOutcome)
+        );
+
+        // Outcome text alone is arbitrary prose: without an attributable
+        // evidence link the predicate must not treat it as verified.
+        let mut lesson = doctor_lesson();
+        lesson.outcome_evidence = None;
+        let verdict = lesson.assess(&context(
+            "lantern doctor fails: path argument missing for embedded store",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert_eq!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::OutcomeEvidenceMissing)
         );
     }
 
@@ -494,7 +717,7 @@ mod tests {
         let mut malformed = doctor_lesson();
         malformed.trigger_cues = vec!["lantern".into(), "LANTERN".into()];
         let verdict = malformed.assess(&context(
-            "lantern doctor path embedded",
+            "lantern doctor fails path embedded",
             Some(("lantern", Some("3.3.0"))),
             &["embedded-store"],
         ));
@@ -505,16 +728,185 @@ mod tests {
     }
 
     #[test]
-    fn cue_matching_respects_token_boundaries() {
+    fn cue_matching_respects_token_boundaries_and_cues_are_single_tokens() {
         let lesson = doctor_lesson();
         let verdict = lesson.assess(&context(
-            "lanterns doctorpath embeddedness pathway",
+            "lanterns doctorpath embeddedness pathway fails",
+            Some(("lantern", Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::PartialCueMatch { .. })
+        ));
+
+        let mut multi_token = doctor_lesson();
+        multi_token.trigger_cues = vec!["lantern doctor".into()];
+        assert_eq!(
+            multi_token.validate(),
+            Err(LessonApplicabilityError::InvalidCue(
+                "lantern doctor".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn legacy_records_without_new_fields_roundtrip_and_fail_closed() {
+        // A pre-gate serialized record: no required_failure, no
+        // outcome_evidence. It must still parse (serde defaults) and must
+        // not become Applicable on cue/prose evidence alone.
+        let legacy: LessonApplicability = serde_json::from_str(
+            r#"{
+                "trigger_cues": ["lantern", "doctor", "fails", "path", "embedded"],
+                "failure_condition": "lantern doctor fails on the embedded store",
+                "tool_requirement": {"name": "lantern", "version": "3.3.0"},
+                "prerequisites": ["embedded-store"],
+                "exceptions": ["remote-store"],
+                "verified_outcome": "doctor exits 0",
+                "revision": 1,
+                "superseded_by": null,
+                "stale_reason": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.required_failure, None);
+        assert_eq!(legacy.outcome_evidence, None);
+        let verdict = legacy.assess(&context(
+            "lantern doctor fails: path argument missing for embedded store",
             Some(("lantern", Some("3.3.0"))),
             &["embedded-store"],
         ));
         assert_eq!(
             verdict,
-            ApplicabilityVerdict::NotApplicable(NotApplicableReason::NoCueMatch)
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::OutcomeEvidenceMissing)
         );
+
+        // Legacy MemoryItem JSON without lesson_applicability at all.
+        let item = MemoryItem::new(NewMemoryItem {
+            episode_id: None,
+            source_id: None,
+            kind: MemoryItemKind::Lesson,
+            content: "legacy lesson".into(),
+            originator_actor_id: None,
+            transmitter_actor_id: None,
+            holder_actor_id: None,
+            salience: 0.5,
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+        let mut value = serde_json::to_value(&item).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("lesson_applicability");
+        let restored: MemoryItem = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.lesson_applicability, None);
+    }
+
+    #[test]
+    fn fixture_trial_cases_match_predicate_verdicts() {
+        // The shipped fixture and these tests must agree: load the fixture
+        // and replay every declared case through the real predicate.
+        #[derive(Deserialize)]
+        struct Fixture {
+            lessons: Vec<FixtureLesson>,
+            trial_cases: Vec<TrialCase>,
+        }
+        #[derive(Deserialize)]
+        struct FixtureLesson {
+            #[allow(dead_code)]
+            #[serde(rename = "ref")]
+            reference: String,
+            applicability: LessonApplicability,
+        }
+        #[derive(Deserialize)]
+        struct TrialCase {
+            id: String,
+            expected: String,
+            context: CaseContext,
+        }
+        #[derive(Deserialize)]
+        struct CaseContext {
+            cue: String,
+            tool: Option<(String, Option<String>)>,
+            facts: Vec<String>,
+            observed_failure: Option<String>,
+        }
+
+        fn verdict_label(verdict: &ApplicabilityVerdict) -> String {
+            match verdict {
+                ApplicabilityVerdict::Applicable => "Applicable".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::NoCueMatch) => {
+                    "NotApplicable(NoCueMatch)".into()
+                }
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::ToolMismatch {
+                    ..
+                }) => "NotApplicable(ToolMismatch)".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::ToolVersionUnknown {
+                    ..
+                }) => "NotApplicable(ToolVersionUnknown)".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::ToolVersionMismatch {
+                    ..
+                }) => "NotApplicable(ToolVersionMismatch)".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::UnmetPrerequisite {
+                    ..
+                }) => "NotApplicable(UnmetPrerequisite)".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::ExceptionHit {
+                    ..
+                }) => "NotApplicable(ExceptionHit)".into(),
+                ApplicabilityVerdict::NotApplicable(
+                    NotApplicableReason::ObservedFailureMismatch { .. },
+                ) => "NotApplicable(ObservedFailureMismatch)".into(),
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::Superseded { .. }) => {
+                    "NotApplicable(Superseded)".into()
+                }
+                ApplicabilityVerdict::NotApplicable(NotApplicableReason::Stale { .. }) => {
+                    "NotApplicable(Stale)".into()
+                }
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::PartialCueMatch {
+                    ..
+                }) => "NeedsReview(PartialCueMatch)".into(),
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::MissingObservedFailure {
+                    ..
+                }) => "NeedsReview(MissingObservedFailure)".into(),
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::UnverifiedOutcome) => {
+                    "NeedsReview(UnverifiedOutcome)".into()
+                }
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::OutcomeEvidenceMissing) => {
+                    "NeedsReview(OutcomeEvidenceMissing)".into()
+                }
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
+                    ..
+                }) => "NeedsReview(InvalidApplicability)".into(),
+            }
+        }
+
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../fixtures/adaptive-lesson/lesson-applicability-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture.lessons.len(), 1);
+        let lesson = &fixture.lessons[0].applicability;
+        assert!(!fixture.trial_cases.is_empty());
+        for case in &fixture.trial_cases {
+            let facts: Vec<&str> = case.context.facts.iter().map(String::as_str).collect();
+            let tool = case
+                .context
+                .tool
+                .as_ref()
+                .map(|(name, version)| (name.as_str(), version.as_deref()));
+            let ctx = ApplicabilityContext {
+                task_cue: &case.context.cue,
+                tool,
+                facts: &facts,
+                observed_failure: case.context.observed_failure.as_deref(),
+            };
+            assert_eq!(
+                verdict_label(&lesson.assess(&ctx)),
+                case.expected,
+                "fixture case {}",
+                case.id
+            );
+        }
     }
 }

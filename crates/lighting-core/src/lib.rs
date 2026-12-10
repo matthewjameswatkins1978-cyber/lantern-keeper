@@ -27,7 +27,7 @@ pub mod write_envelope;
 
 pub use adaptive_lesson::{
     ApplicabilityContext, ApplicabilityVerdict, LessonApplicability, LessonApplicabilityError,
-    NeedsReviewReason, NotApplicableReason, ToolRequirement,
+    NeedsReviewReason, NotApplicableReason, OutcomeEvidence, ToolRequirement,
 };
 pub use authority::{
     AuthenticationClass, AuthorityCheck, AuthorityDecision, AuthorityError, AuthorityGrant,
