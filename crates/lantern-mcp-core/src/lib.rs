@@ -11,18 +11,31 @@
 //!   never enters the partition key, so two principals granted the same
 //!   scope share one namespace (shared workshop visibility);
 //! * principal enters only receipt attribution and idempotency identity;
-//! * read/write policy comes from the credential's permission list.
+//! * read/write policy comes from the credential's permission list, either
+//!   flat (one set for every granted scope) or per-scope `grants` pairs
+//!   (agent pairing provider seam; see `pairing`);
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use lighting_store_d1::BatchRefusal;
 
+/// Agent pairing provider seam over the credential registry (agent pairing
+/// provider integration; contract frozen with the Secret Hatch owner,
+/// 2026-12-04).
+pub mod pairing;
+
+pub use pairing::{
+    RetireOutcome, ScopeGrant, UpsertOutcome, VerifiedPairing, registry_revision,
+    retire_pairing_credential, retire_pairing_credential_fenced, upsert_pairing_credential,
+    upsert_pairing_credential_fenced, verify_pairing_credential,
+};
+
 /// Server-side MCP protocol version the worker speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 pub const SERVER_NAME: &str = "lantern-keeper-mcp";
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Normalised scope type shared with the native engine.
 pub type Scope = std::collections::BTreeMap<String, String>;
@@ -36,17 +49,30 @@ pub struct CredentialsFile {
     pub credentials: Vec<CredentialEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct CredentialEntry {
     /// Lower- or upper-case hex SHA-256 of the bearer token. The raw token
     /// is never stored, echoed, or logged.
     pub token_sha256: String,
     pub principal: String,
     /// Scope objects (e.g. `{"project":"smoke"}`), normalised at load.
+    /// Flat-form entries list their scopes here; per-scope `grants` entries
+    /// must not list `scopes` separately — the grants carry the scope set.
+    #[serde(default)]
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub workshop_steward: bool,
+    /// Entry-level permission set applying to every scope of the entry.
+    /// Mutually exclusive with `grants`.
+    #[serde(default)]
     pub permissions: Vec<String>,
+    /// Per-scope permission sets. Each grant names its exact LK-normalised
+    /// scope and a non-empty read/write set; the effective scope set of the
+    /// credential is exactly the granted scopes. Mutually exclusive with
+    /// `permissions`. Grant changes take effect for the next request under
+    /// the same bearer: no credential change, no reconnect.
+    #[serde(default)]
+    pub grants: Vec<ScopeGrant>,
 }
 
 /// An authenticated caller. Scope authorisation uses `scopes` alone;
@@ -58,6 +84,76 @@ pub struct Principal {
     pub workshop_steward: bool,
     pub can_read: bool,
     pub can_write: bool,
+    /// Normalised per-scope permission sets, non-empty only for credentials
+    /// using the per-scope grants form.
+    pub grants: Vec<ScopeGrant>,
+}
+
+/// One per-scope grant in an access_set mutation. The scope is normalised
+/// and canonicalised server-side before storage.
+#[derive(Debug, Deserialize)]
+pub struct AccessGrantInput {
+    pub scope: Scope,
+    pub can_read: bool,
+    pub can_write: bool,
+}
+
+/// ACCESS-001 §6 `lantern_access_set` (binding split, Lucy HOLD
+/// 2026-12-06): steward-only CONVERSATIONAL grant mutation only — state
+/// and per-scope grants, revision-CAS guarded, idempotent on (caller
+/// principal, "access_set", idempotency key). No credential material, no
+/// digest outputs, and no role mutation live here; credential lifecycle
+/// is the dedicated `lantern_access_bind_credential` surface, and
+/// vault-held raw bearers never travel at all (bindings are digest-only).
+/// The receipt is byte-stable for replay and verified against a live
+/// readback before the result is claimed.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessSetArgs {
+    pub principal: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<AccessGrantInput>,
+    pub revision: i64,
+    pub idempotency_key: String,
+}
+
+/// Dedicated, authenticated, steward-only credential binding surface.
+/// Arguments carry DIGESTS only (64-hex SHA-256 of the bearer): the raw
+/// vault-held material never enters model arguments, the wire, or storage.
+/// One binding per digest (primary key); a revoked digest can never be
+/// rebound. Carries no role mutation and no grant changes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialBindArgs {
+    pub principal: String,
+    /// Digests to bind as active credentials for this principal.
+    #[serde(default)]
+    pub bind_digests: Vec<String>,
+    /// Digests to revoke permanently (never rebindable).
+    #[serde(default)]
+    pub revoke_digests: Vec<String>,
+    pub revision: i64,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialInspectArgs {
+    pub principal: String,
+    pub inspect_digests: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccessGetArgs {
+    pub principal: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccessListArgs {
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Parse the credential secret. Strict: an entry with an unknown permission
@@ -70,28 +166,109 @@ pub fn load_credentials(json_text: &str) -> Result<Vec<CredentialEntry>, CoreErr
         return Err(CoreError::Unconfigured("no credentials configured".into()));
     }
     for entry in &file.credentials {
-        if entry.token_sha256.len() != 64
-            || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        validate_entry(entry)?;
+    }
+    Ok(file.credentials)
+}
+
+/// Strict per-entry validation. A malformed credential invalidates the whole
+/// configuration (fail closed), so a typo can never silently widen or
+/// narrow access.
+pub(crate) fn validate_entry(entry: &CredentialEntry) -> Result<(), CoreError> {
+    if entry.token_sha256.len() != 64 || !entry.token_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CoreError::Unconfigured(
+            "token_sha256 must be 64 hex chars".into(),
+        ));
+    }
+    if entry.principal.trim().is_empty() {
+        return Err(CoreError::Unconfigured(
+            "credential needs a principal".into(),
+        ));
+    }
+    let per_scope = !entry.grants.is_empty();
+    if per_scope {
+        if !entry.permissions.is_empty() {
             return Err(CoreError::Unconfigured(
-                "token_sha256 must be 64 hex chars".into(),
+                "credential must use either flat permissions or per-scope grants, not both".into(),
             ));
         }
-        if entry.principal.trim().is_empty() || (entry.scopes.is_empty() && !entry.workshop_steward)
-        {
+        if entry.workshop_steward {
             return Err(CoreError::Unconfigured(
-                "credential needs principal and at least one scope".into(),
+                "workshop steward credentials use flat permissions only".into(),
             ));
         }
-        for permission in &entry.permissions {
+    } else if entry.scopes.is_empty() && !entry.workshop_steward {
+        return Err(CoreError::Unconfigured(
+            "credential needs principal and at least one scope".into(),
+        ));
+    }
+    for permission in &entry.permissions {
+        if permission != "read" && permission != "write" {
+            return Err(CoreError::Unconfigured(format!(
+                "unknown permission '{permission}'"
+            )));
+        }
+    }
+    if !per_scope {
+        return Ok(());
+    }
+    if !entry.scopes.is_empty() {
+        return Err(CoreError::Unconfigured(
+            "grant-form credentials must not also list scopes; the grants carry them".into(),
+        ));
+    }
+    let mut seen: Vec<Scope> = Vec::new();
+    for (index, grant) in entry.grants.iter().enumerate() {
+        if grant.permissions.is_empty() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} needs at least one permission"
+            )));
+        }
+        for permission in &grant.permissions {
             if permission != "read" && permission != "write" {
                 return Err(CoreError::Unconfigured(format!(
                     "unknown permission '{permission}'"
                 )));
             }
         }
+        let mut unique = grant.permissions.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != grant.permissions.len() {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} repeats a permission"
+            )));
+        }
+        let normalised = lighting_core::normalize_scope(&grant.scope).map_err(|error| {
+            CoreError::Unconfigured(format!("credential grant {index} scope: {error}"))
+        })?;
+        if seen.contains(&normalised) {
+            return Err(CoreError::Unconfigured(format!(
+                "credential grant {index} duplicates an earlier grant scope"
+            )));
+        }
+        seen.push(normalised);
     }
-    Ok(file.credentials)
+    Ok(())
+}
+
+/// Normalised per-scope grants of an entry: scope canonicalised, permission
+/// order preserved, duplicates removed.
+pub(crate) fn normalised_grants(entry: &CredentialEntry) -> Vec<ScopeGrant> {
+    entry
+        .grants
+        .iter()
+        .map(|grant| {
+            let mut permissions = grant.permissions.clone();
+            permissions.dedup();
+            ScopeGrant {
+                scope: lighting_core::normalize_scope(&grant.scope)
+                    .unwrap_or_else(|_| grant.scope.clone()),
+                permissions,
+            }
+        })
+        .collect()
 }
 
 /// Authenticate a presented bearer token against loaded credentials.
@@ -117,6 +294,20 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         }
     }
     let entry = matched.ok_or(CoreError::Auth)?;
+    if !entry.grants.is_empty() {
+        let grants = normalised_grants(entry);
+        let scopes = grants.iter().map(|grant| grant.scope.clone()).collect();
+        return Ok(Principal {
+            principal: entry.principal.clone(),
+            scopes,
+            workshop_steward: false,
+            // Entry-level bits stay false for per-scope credentials: an
+            // unscoped authorisation must never borrow a scope's permission.
+            can_read: false,
+            can_write: false,
+            grants,
+        });
+    }
     Ok(Principal {
         principal: entry.principal.clone(),
         scopes: entry
@@ -127,7 +318,32 @@ pub fn authenticate(entries: &[CredentialEntry], presented: &str) -> Result<Prin
         workshop_steward: entry.workshop_steward,
         can_read: entry.permissions.iter().any(|p| p == "read"),
         can_write: entry.permissions.iter().any(|p| p == "write"),
+        grants: Vec::new(),
     })
+}
+
+/// Authenticate the optional deployment proof bearer for its fixed synthetic scope.
+pub fn authenticate_deploy_proof(
+    token_sha256: &str,
+    presented: &str,
+) -> Result<Principal, CoreError> {
+    if token_sha256.len() != 64 || !token_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CoreError::Auth);
+    }
+    authenticate(
+        &[CredentialEntry {
+            token_sha256: token_sha256.to_owned(),
+            principal: "lantern-deploy-proof".to_owned(),
+            scopes: vec![Scope::from([(
+                "project".to_owned(),
+                "deploy-proof".to_owned(),
+            )])],
+            workshop_steward: false,
+            permissions: vec!["read".to_owned(), "write".to_owned()],
+            grants: Vec::new(),
+        }],
+        presented,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +359,12 @@ pub enum Tool {
     Correct,
     Remember,
     GetSource,
+    GetSection,
     ListNotes,
+    AccessSet,
+    AccessGet,
+    AccessList,
+    CredentialBind,
 }
 
 impl Tool {
@@ -156,13 +377,22 @@ impl Tool {
             "lantern_correct" => Some(Self::Correct),
             "lantern_remember" => Some(Self::Remember),
             "lantern_get_source" => Some(Self::GetSource),
+            "lantern_get_section" => Some(Self::GetSection),
             "lantern_list_notes" => Some(Self::ListNotes),
+            "lantern_access_set" => Some(Self::AccessSet),
+            "lantern_access_get" => Some(Self::AccessGet),
+            "lantern_access_list" => Some(Self::AccessList),
+            "lantern_access_bind_credential" => Some(Self::CredentialBind),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::AccessSet => "lantern_access_set",
+            Self::AccessGet => "lantern_access_get",
+            Self::AccessList => "lantern_access_list",
+            Self::CredentialBind => "lantern_access_bind_credential",
             Self::Status => "lantern_status",
             Self::Search => "lantern_search",
             Self::Context => "lantern_context",
@@ -170,13 +400,26 @@ impl Tool {
             Self::Correct => "lantern_correct",
             Self::Remember => "lantern_remember",
             Self::GetSource => "lantern_get_source",
+            Self::GetSection => "lantern_get_section",
             Self::ListNotes => "lantern_list_notes",
         }
     }
 
     /// Writes are keyed mutations (correction, remember); reads persist nothing.
     pub fn is_write(self) -> bool {
-        matches!(self, Self::Correct | Self::Remember)
+        matches!(
+            self,
+            Self::Correct | Self::Remember | Self::AccessSet | Self::CredentialBind
+        )
+    }
+
+    /// ACCESS-001 §6: access management is steward-only by construction.
+    /// No grant set, scope, or OAuth ceiling confers it.
+    pub fn is_access_admin(self) -> bool {
+        matches!(
+            self,
+            Self::AccessSet | Self::AccessGet | Self::AccessList | Self::CredentialBind
+        )
     }
 }
 
@@ -190,6 +433,92 @@ pub fn tool_catalog() -> Value {
     });
     json!({
         "tools": [
+            {
+                "name": "lantern_access_set",
+                "description": "Workshop steward only. Create or update a managed principal: per-scope read/write grants and active/revoked state, guarded by the stored revision for concurrent-safety. Conversational surface: carries no credential material, no digest outputs and no role mutation — credential binding lives on lantern_access_bind_credential. Regrant never revives a revoked credential binding.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "state": { "type": "string", "enum": ["active", "revoked"] },
+                        "grants": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "scope": scope_schema,
+                                    "can_read": { "type": "boolean" },
+                                    "can_write": { "type": "boolean" }
+                                },
+                                "required": ["scope", "can_read", "can_write"]
+                            }
+                        },
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal", "revision", "idempotency_key"]
+                }
+            },
+            {
+                "name": "lantern_access_bind_credential",
+                "description": "Workshop steward only, dedicated credential-binding surface. Arguments carry SHA-256 DIGESTS only (64-hex) — raw bearer material never travels on this or any MCP call; one binding per digest, revoked digests are never rebindable. Mutations are idempotent and revision-CAS guarded. Native vault clients can inspect caller-supplied digests for this principal. No grant changes and no role mutation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "bind_digests": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "inspect_digests": {
+                            "type": "array", "minItems": 1,
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "revoke_digests": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                        },
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal"],
+                    "additionalProperties": false,
+                    "oneOf": [
+                        {
+                            "required": ["inspect_digests"],
+                            "not": {"anyOf": [
+                                {"required": ["bind_digests"]}, {"required": ["revoke_digests"]},
+                                {"required": ["revision"]}, {"required": ["idempotency_key"]}
+                            ]}
+                        },
+                        {
+                            "required": ["revision", "idempotency_key"],
+                            "not": {"required": ["inspect_digests"]}
+                        }
+                    ]
+                }
+            },
+            {
+                "name": "lantern_access_get",
+                "description": "Workshop steward only. Readback of one managed principal: state, revision, grants and credential state metadata. Lists actual provider permission state, not an intended ledger.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "principal": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["principal"]
+                }
+            },
+            {
+                "name": "lantern_access_list",
+                "description": "Workshop steward only. Bounded list of managed principals with state and revision.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 128 }
+                    }
+                }
+            },
             {
                 "name": "lantern_status",
                 "description": "Server and schema status. Read-only, zero writes.",
@@ -275,6 +604,20 @@ pub fn tool_catalog() -> Value {
                 }
             },
             {
+                "name": "lantern_get_section",
+                "description": "Sections of one exact source whose Markdown heading matches the requested heading (trimmed, case/whitespace-folded exact equality via the native outline parser). Scope-confined exactly like lantern_get_source; every matching section is returned (ambiguous=true when more than one), each byte-bounded by max_bytes AND by a 256 KiB aggregate response cap (budget_truncated/omitted_sections disclose any cut). A section's next_offset is ABSOLUTE in the source: resume with lantern_get_source {offset, max_bytes} on the same source_id. Read-only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "scope": scope_schema,
+                        "source_id": { "type": "string" },
+                        "heading": { "type": "string", "maxLength": 512 },
+                        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                    },
+                    "required": ["scope", "source_id", "heading"]
+                }
+            },
+            {
                 "name": "lantern_list_notes",
                 "description": "Bounded scoped note list, newest first; each note carries source_id for lantern_get_source. Optional query filters note content across the same bound, so older notes stay findable beyond the newest page. Read-only, zero writes.",
                 "inputSchema": {
@@ -295,13 +638,69 @@ pub fn tool_catalog() -> Value {
 // Authorisation
 // ---------------------------------------------------------------------------
 
-/// Authorise a tool call: permission bit first, then exact normalised scope
-/// membership. A scope the credential does not list fails closed (403).
+/// Authorise a tool call: scope membership first (exact normalised scope),
+/// then the permission that scope actually carries. A scope the credential
+/// does not list fails closed (403).
+///
+/// Per-scope credentials decide the permission from the grant matching the
+/// requested scope, and from it alone; flat credentials decide from the
+/// entry-level permission bits, exactly as before the pairing seam existed.
+/// Assemble the validated `Principal` form from managed grant rows
+/// (ACCESS-001 §6). `rows` are (canonical scope JSON, can_read, can_write)
+/// exactly as stored in `access_grant`. Permissions derive from
+/// can_read/can_write, so the existing per-scope `authorize` path applies
+/// unchanged — scope rules are not reimplemented here. A managed principal
+/// with zero rows has zero access (fail closed); the steward flag alone
+/// keeps the management surface reachable.
+pub fn principal_from_managed_grants(
+    principal: &str,
+    workshop_steward: bool,
+    rows: &[(String, bool, bool)],
+) -> Result<Principal, CoreError> {
+    let mut grants = Vec::new();
+    let mut scopes = Vec::new();
+    let mut can_read_any = false;
+    let mut can_write_any = false;
+    for (scope_json, can_read, can_write) in rows {
+        let scope: Scope = serde_json::from_str(scope_json)
+            .map_err(|error| CoreError::Unconfigured(format!("managed grant scope: {error}")))?;
+        let scope = lighting_core::normalize_scope(&scope)
+            .map_err(|error| CoreError::Unconfigured(format!("managed grant scope: {error}")))?;
+        let mut permissions = Vec::new();
+        if *can_read {
+            permissions.push("read".to_string());
+            can_read_any = true;
+        }
+        if *can_write {
+            permissions.push("write".to_string());
+            can_write_any = true;
+        }
+        scopes.push(scope.clone());
+        grants.push(ScopeGrant { scope, permissions });
+    }
+    Ok(Principal {
+        principal: principal.to_string(),
+        scopes,
+        workshop_steward,
+        can_read: can_read_any || workshop_steward,
+        can_write: can_write_any || workshop_steward,
+        grants,
+    })
+}
+
 pub fn authorize(
     principal: &Principal,
     tool: Tool,
     scope: Option<&Scope>,
 ) -> Result<(), CoreError> {
+    // ACCESS-001 §6: access management requires the workshop-steward flag on
+    // the authenticated principal itself. It is never implied by scopes,
+    // grants, or a read/write OAuth ceiling; fail closed otherwise.
+    if tool.is_access_admin() && !principal.workshop_steward {
+        return Err(CoreError::Forbidden(
+            "access management requires workshop steward authority".into(),
+        ));
+    }
     if let Some(scope) = scope {
         let normalised = lighting_core::normalize_scope(scope)
             .map_err(|error| CoreError::Invalid(format!("scope: {error}")))?;
@@ -316,6 +715,26 @@ pub fn authorize(
             return Err(CoreError::Forbidden(
                 "scope not granted to this credential".into(),
             ));
+        }
+        // Per-scope grants constrain ORDINARY principals only. The
+        // workshop-steward flag is the operator authority the scope rule
+        // above already honours ("a steward may choose any project") and
+        // never narrows: an explicit grant set must not silently demote a
+        // designated steward (steward authorization resolution, Lucy
+        // finding 1).
+        if !principal.grants.is_empty() && !principal.workshop_steward {
+            let needed = if tool.is_write() { "write" } else { "read" };
+            let granted = principal.grants.iter().any(|grant| {
+                grant.scope == normalised && grant.permissions.iter().any(|p| p == needed)
+            });
+            if !granted {
+                return Err(CoreError::Forbidden(if tool.is_write() {
+                    "credential lacks write permission for this scope".into()
+                } else {
+                    "credential lacks read permission for this scope".into()
+                }));
+            }
+            return Ok(());
         }
     }
     if tool.is_write() && !principal.can_write {
@@ -381,6 +800,45 @@ pub fn rpc_error(id: &Value, code: i32, message: &str, typed: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message, "data": { "typed": typed } }
     })
+}
+
+/// LK-021-B — domain-refusal compatibility (five-shape matrix, evidence
+/// 922bad1): an authenticated tool-domain refusal must reach the model
+/// as a visible tool result. Under client-SDK error handling, today's 4xx
+/// JSON-RPC error bodies degrade to transport exceptions (TS SDK 1.32.2:
+/// `StreamableHTTPError(403/404)`, typed payload lost as message text;
+/// Python SDK v2 even re-maps a 404 to a misleading "Session terminated"),
+/// so a typed denial the model never sees defeats its purpose.
+///
+/// `forbidden` and `not_found` — the refusals an authenticated principal
+/// meets inside an entitled tool call — become an HTTP 200 tool result
+/// with `isError: true` and the typed payload verbatim (shape C of the
+/// matrix: the MCP spec asks tool execution errors to travel inside a
+/// result and reserves JSON-RPC errors for protocol failures). The local
+/// console surface (`apps/lighting` `tool_failure`) already used this
+/// representation; this reconciles the hosted worker with it.
+///
+/// Every other error returns `None`: keep the typed JSON-RPC transport
+/// envelope with its HTTP status. Authentication (401) stays genuine
+/// transport status; protocol, invalid-argument (400) and write-conflict
+/// (409) errors stay real JSON-RPC errors — permission never changes,
+/// only the refusal's representation. The non-oracle property holds: a
+/// wrong-owner id and a never-seen id both arrive as `CoreError::NotFound`
+/// and produce byte-identical results.
+pub fn domain_refusal_result(error: &CoreError) -> Option<Value> {
+    match error {
+        CoreError::Forbidden(_) | CoreError::NotFound => Some(json!({
+            "content": [{
+                "type": "text",
+                "text": json!({
+                    "typed": error.typed(),
+                    "message": error.to_string(),
+                }).to_string()
+            }],
+            "isError": true
+        })),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -449,6 +907,16 @@ pub struct ContextArgs {
     pub query: String,
     pub item_budget: usize,
     pub token_budget: usize,
+    /// Optional half-open window over each candidate's recorded timestamp.
+    pub window: Option<RecordedWindowArgs>,
+}
+
+/// GetSource options: absent means "whole exact bytes", unchanged from before.
+pub struct GetSourceArgs {
+    pub scope: Scope,
+    pub source_id: String,
+    pub offset: Option<usize>,
+    pub max_bytes: Option<usize>,
 }
 
 pub fn parse_context(params: &Value) -> Result<ContextArgs, CoreError> {
@@ -471,6 +939,7 @@ pub fn parse_context(params: &Value) -> Result<ContextArgs, CoreError> {
             .map(|value| value as usize)
             .unwrap_or(2_000)
             .clamp(128, 8_000),
+        window: parse_recorded_window(params)?,
     })
 }
 
@@ -540,10 +1009,200 @@ pub fn parse_remember(params: &Value) -> Result<RememberArgs, CoreError> {
     })
 }
 
+pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
+    let offset = match params.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_u64().unwrap_or_default() as usize),
+        Some(_) => return Err(CoreError::Invalid("offset must be a number".into())),
+    };
+    let max_bytes = match params.get("max_bytes") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let value = n.as_u64().unwrap_or_default() as usize;
+            if value == 0 || value > 1_048_576 {
+                return Err(CoreError::Invalid("max_bytes must be 1..=1048576".into()));
+            }
+            Some(value)
+        }
+        Some(_) => return Err(CoreError::Invalid("max_bytes must be a number".into())),
+    };
+    if max_bytes.is_none() && offset.is_some() {
+        return Err(CoreError::Invalid(
+            "offset requires max_bytes: an unbounded offset read would return the whole tail"
+                .into(),
+        ));
+    }
+    Ok(GetSourceArgs {
+        scope: require_scope(params)?,
+        source_id: require_text(params, "source_id")?,
+        offset,
+        max_bytes,
+    })
+}
+
+/// EW5 hosted section retrieval: one exact source, sections by heading.
+/// Reuses the native outline parser — the hosted surface gains no second
+/// Markdown authority.
 #[derive(Debug)]
-pub struct GetSourceArgs {
+pub struct GetSectionArgs {
     pub scope: Scope,
     pub source_id: String,
+    pub heading: String,
+    pub max_bytes: usize,
+}
+
+/// Hard bound on sections returned for one heading cue. More matches than
+/// this are ambiguity the caller must narrow, not rows to enumerate.
+pub const MAX_SECTION_MATCHES: usize = 8;
+
+/// Default per-section byte bound when the caller supplies none.
+pub const DEFAULT_SECTION_MAX_BYTES: usize = 16_384;
+
+/// Hard aggregate bound on section text returned by one
+/// `lantern_get_section` call, across every matched section. The
+/// per-section `max_bytes` alone would allow `MAX_SECTION_MATCHES` ×
+/// 1 MiB in one response; this cap makes the worst case explicit and
+/// bounded regardless of duplicate-heading count.
+pub const MAX_SECTION_TOTAL_BYTES: usize = 262_144;
+
+pub fn parse_get_section(params: &Value) -> Result<GetSectionArgs, CoreError> {
+    let heading = require_text(params, "heading")?;
+    if heading.trim().is_empty() {
+        return Err(CoreError::Invalid("heading must not be blank".into()));
+    }
+    if heading.chars().count() > 512 {
+        return Err(CoreError::Invalid("heading capped at 512 chars".into()));
+    }
+    let max_bytes = match params.get("max_bytes") {
+        None | Some(Value::Null) => DEFAULT_SECTION_MAX_BYTES,
+        Some(Value::Number(n)) => {
+            // Validate in u64 BEFORE narrowing: on wasm32 `usize` is 32-bit
+            // and a wrapping cast would turn a huge value into a small cap
+            // (or zero) instead of refusing it.
+            let Some(value) = n.as_u64() else {
+                return Err(CoreError::Invalid("max_bytes must be a number".into()));
+            };
+            if value == 0 || value > 1_048_576 {
+                return Err(CoreError::Invalid("max_bytes must be 1..=1048576".into()));
+            }
+            value as usize
+        }
+        Some(_) => return Err(CoreError::Invalid("max_bytes must be a number".into())),
+    };
+    Ok(GetSectionArgs {
+        scope: require_scope(params)?,
+        source_id: require_text(params, "source_id")?,
+        heading,
+        max_bytes,
+    })
+}
+
+/// Canonical key for heading equality: trim, Unicode lowercase, collapse
+/// whitespace runs. Exact after folding — a different word is a different
+/// heading, never a fuzzy near-miss.
+pub fn section_heading_key(heading: &str) -> String {
+    heading
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One matched section's exact byte range in the source content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionHit {
+    pub heading: String,
+    pub level: u8,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Find every section whose heading equals the cue under
+/// [`section_heading_key`], in document order, capped at
+/// [`MAX_SECTION_MATCHES`]. Fenced-code heading lookalikes never match
+/// (the shared native parser owns that rule). Duplicate headings all
+/// match: ambiguity is reported by the caller, never resolved to the
+/// first or newest silently.
+pub fn find_sections(content: &str, heading: &str) -> Vec<SectionHit> {
+    let cue = section_heading_key(heading);
+    if cue.is_empty() {
+        return Vec::new();
+    }
+    lighting_core::parse_outline(content)
+        .headings
+        .into_iter()
+        .filter(|candidate| section_heading_key(&candidate.title) == cue)
+        .take(MAX_SECTION_MATCHES)
+        .map(|candidate| SectionHit {
+            heading: candidate.title,
+            level: candidate.level,
+            start_byte: candidate.start_byte,
+            end_byte: candidate.end_byte,
+        })
+        .collect()
+}
+
+/// One section prepared for the response: bounded text plus an ABSOLUTE
+/// continuation offset into the source content (`start_byte` + relative
+/// span end), so a caller resumes with
+/// `lantern_get_source {offset: next_offset, max_bytes}` on the same
+/// source — the section tool itself takes no offset and never slices
+/// relative to an unstable origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionOut {
+    pub hit: SectionHit,
+    pub text: String,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+}
+
+/// Aggregate-budget outcome for one `lantern_get_section` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionPlan {
+    pub sections: Vec<SectionOut>,
+    /// Sum of returned section text bytes; never exceeds
+    /// [`MAX_SECTION_TOTAL_BYTES`].
+    pub total_bytes: usize,
+    /// True when any section text was cut or any section was omitted by
+    /// the aggregate budget. The match-count cap is reported separately
+    /// by the caller (`matches` vs [`MAX_SECTION_MATCHES`]).
+    pub budget_truncated: bool,
+    /// Matched sections omitted entirely because the aggregate budget
+    /// was exhausted before them.
+    pub omitted_sections: usize,
+}
+
+/// Apply the per-section bound and the aggregate budget to matched
+/// sections, in document order. Allocation is greedy and disclosed:
+/// sections past the aggregate cap are counted in `omitted_sections`,
+/// never silently dropped, and a partially-funded section reports its
+/// absolute `next_offset` for `lantern_get_source` continuation.
+pub fn plan_sections(content: &str, hits: &[SectionHit], max_bytes: usize) -> SectionPlan {
+    let mut remaining = MAX_SECTION_TOTAL_BYTES;
+    let mut sections = Vec::with_capacity(hits.len());
+    let mut omitted_sections = 0usize;
+    for hit in hits {
+        if remaining == 0 {
+            omitted_sections += 1;
+            continue;
+        }
+        let section = &content[hit.start_byte..hit.end_byte];
+        let span = source_span(section, 0, max_bytes.min(remaining));
+        remaining -= span.text.len();
+        sections.push(SectionOut {
+            hit: hit.clone(),
+            text: span.text,
+            truncated: span.truncated,
+            next_offset: span.next_offset.map(|relative| hit.start_byte + relative),
+        });
+    }
+    let budget_truncated = omitted_sections > 0 || sections.iter().any(|section| section.truncated);
+    SectionPlan {
+        total_bytes: MAX_SECTION_TOTAL_BYTES - remaining,
+        sections,
+        budget_truncated,
+        omitted_sections,
+    }
 }
 
 #[derive(Debug)]
@@ -552,6 +1211,8 @@ pub struct ListNotesArgs {
     pub limit: usize,
     /// Optional bounded content filter (absent = plain newest-first page).
     pub query: Option<String>,
+    /// Optional half-open window over the note's recorded `created_at`.
+    pub window: Option<RecordedWindowArgs>,
 }
 
 pub fn parse_list_notes(params: &Value) -> Result<ListNotesArgs, CoreError> {
@@ -581,14 +1242,149 @@ pub fn parse_list_notes(params: &Value) -> Result<ListNotesArgs, CoreError> {
         scope: require_scope(params)?,
         limit,
         query,
+        window: parse_recorded_window(params)?,
     })
 }
 
-pub fn parse_get_source(params: &Value) -> Result<GetSourceArgs, CoreError> {
-    Ok(GetSourceArgs {
-        scope: require_scope(params)?,
-        source_id: require_text(params, "source_id")?,
-    })
+// ---------------------------------------------------------------------------
+// Recorded-time windows and exact spans (EW5)
+// ---------------------------------------------------------------------------
+
+/// Optional half-open window over a row's *recorded* timestamp.
+///
+/// Deliberately not named `valid_*`: the hosted schema stores `created_at`,
+/// `known_at` and `updated_at`, and nothing that says a fact was true over an
+/// interval. A caller asking "what was true then" cannot be answered here, so
+/// the surface refuses to imply it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedWindowArgs {
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+/// Canonical hosted timestamp: `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ` (30 chars).
+///
+/// Lexicographic order equals chronological order for this shape, which is why
+/// the reads can compare the stored strings directly.
+pub fn is_canonical_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 30 {
+        return false;
+    }
+    let digits = |index: usize| bytes[index].is_ascii_digit();
+    let shape = matches!(bytes[4], b'-')
+        && matches!(bytes[7], b'-')
+        && matches!(bytes[10], b'T')
+        && matches!(bytes[13], b':')
+        && matches!(bytes[16], b':')
+        && matches!(bytes[19], b'.')
+        && matches!(bytes[29], b'Z');
+    if !shape {
+        return false;
+    }
+    for index in 0..29 {
+        if index == 4 || index == 7 || index == 10 || index == 13 || index == 16 || index == 19 {
+            continue;
+        }
+        if !digits(index) {
+            return false;
+        }
+    }
+    let number = |start: usize, end: usize| value[start..end].parse::<u32>().ok();
+    matches!(number(5, 7), Some(1..=12))
+        && matches!(number(8, 10), Some(1..=31))
+        && matches!(number(11, 13), Some(0..=23))
+        && matches!(number(14, 16), Some(0..=59))
+        && matches!(number(17, 19), Some(0..=59))
+}
+
+/// Parse `recorded_after` / `recorded_before`. Malformed values are a typed
+/// invalid error, never a silent no-op: a client that typed "23rd" must be told
+/// its date was not understood, not handed an unfiltered result that looks
+/// filtered.
+pub fn parse_recorded_window(params: &Value) -> Result<Option<RecordedWindowArgs>, CoreError> {
+    let after = match params.get("recorded_after") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => {
+            return Err(CoreError::Invalid(
+                "recorded_after must be a canonical timestamp string".into(),
+            ));
+        }
+    };
+    let before = match params.get("recorded_before") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => {
+            return Err(CoreError::Invalid(
+                "recorded_before must be a canonical timestamp string".into(),
+            ));
+        }
+    };
+    for (field, value) in [("recorded_after", &after), ("recorded_before", &before)] {
+        if let Some(value) = value
+            && !is_canonical_timestamp(value)
+        {
+            return Err(CoreError::Invalid(format!(
+                "{field} must be a canonical UTC timestamp like 2026-11-29T00:00:00.000000000Z"
+            )));
+        }
+    }
+    if let (Some(after), Some(before)) = (&after, &before)
+        && after > before
+    {
+        return Err(CoreError::Invalid(
+            "recorded_after must not be later than recorded_before".into(),
+        ));
+    }
+    if after.is_none() && before.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(RecordedWindowArgs { after, before }))
+}
+
+/// One byte-capped slice of stored source bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub text: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    /// Present only when more bytes remain, so a caller can hydrate in steps.
+    pub next_offset: Option<usize>,
+    pub truncated: bool,
+}
+
+/// Cut `content` to at most `max_bytes` starting at `offset`.
+///
+/// Both ends are snapped to character boundaries, so the result is always valid
+/// UTF-8 and `span_end` is the exact byte offset the caller should resume from.
+/// An offset past the end yields an empty span rather than an error: the caller
+/// asked for bytes that do not exist, which is a fact, not a fault.
+pub fn source_span(content: &str, offset: usize, max_bytes: usize) -> SourceSpan {
+    let len = content.len();
+    let start = floor_boundary(content, offset.min(len));
+    let requested_end = start.saturating_add(max_bytes).min(len);
+    let end = floor_boundary(content, requested_end);
+    let truncated = end < len;
+    SourceSpan {
+        text: content[start..end].to_owned(),
+        span_start: start,
+        span_end: end,
+        next_offset: truncated.then_some(end),
+        truncated,
+    }
+}
+
+/// Largest character boundary at or below `index`.
+fn floor_boundary(content: &str, index: usize) -> usize {
+    if index >= content.len() {
+        return content.len();
+    }
+    let mut boundary = index;
+    while boundary > 0 && !content.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +1497,18 @@ pub fn classify_d1_error(message: &str) -> CoreError {
     }
     if lower.contains("unique constraint failed") && lower.contains("mutation_receipt") {
         return CoreError::IdempotencyConflict;
+    }
+    // ACCESS-001 §6 managed grant tables name their conflicts.
+    if lower.contains("unique constraint failed")
+        && (lower.contains("access_idempotency") || lower.contains("access_idempotency_binding"))
+    {
+        return CoreError::IdempotencyConflict;
+    }
+    if lower.contains("unique constraint failed") && lower.contains("access_credential") {
+        return CoreError::Invalid("credential digest already bound".into());
+    }
+    if lower.contains("unique constraint failed") && lower.contains("access_grant") {
+        return CoreError::Invalid("duplicate access grant scope".into());
     }
     CoreError::Storage("statement failed".into())
 }
@@ -835,6 +1643,130 @@ pub fn context_score(payload: &str, query: &str) -> u32 {
         .count() as u32
 }
 
+/// True when the whole query appears in the payload as a contiguous phrase,
+/// case-insensitively, with runs of whitespace collapsed on both sides.
+///
+/// The match must also sit on token boundaries: a partial-word hit is not a
+/// phrase. Without that rule `red otter` matches inside "A bo|red otter|.",
+/// which is how a weaker candidate beat a stronger one during review. The
+/// boundary is required only where the query itself starts or ends with an
+/// alphanumeric character, so a query that is already punctuated still matches
+/// its own punctuation.
+fn phrase_present(payload: &str, query: &str) -> bool {
+    let needle = collapse_whitespace(&query.to_lowercase());
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = collapse_whitespace(&payload.to_lowercase());
+    let left_bounded = !needle.starts_with(|ch: char| ch.is_alphanumeric());
+    let right_bounded = !needle.ends_with(|ch: char| ch.is_alphanumeric());
+    let mut from = 0usize;
+    while let Some(offset) = haystack[from..].find(&needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let left_ok = left_bounded
+            || haystack[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        let right_ok = right_bounded
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        // A rejected occurrence may overlap a valid one. Advance one scalar.
+        from = start + haystack[start..].chars().next().unwrap().len_utf8();
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn phrase_matching_checks_overlaps_at_utf8_boundaries() {
+    assert!(phrase_present("xred red red", "red red"));
+    assert!(phrase_present("xété été été", "été été"));
+    assert!(!phrase_present("xété été étéx", "été été"));
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Ordering evidence, computed once per candidate so the comparator never
+/// re-normalises a payload, and so a key cannot disagree with itself mid-sort.
+#[derive(Debug, Clone, Copy)]
+struct RankKey {
+    phrase: bool,
+    len: usize,
+}
+
+fn rank_key(content: &str, query: &str) -> RankKey {
+    RankKey {
+        phrase: phrase_present(content, query),
+        len: content.len(),
+    }
+}
+
+/// Shared ordering for both lanes.
+///
+/// Keys, in order:
+/// 1. overlap score, descending. Relevance comes first: a phrase hit is NOT
+///    proof of better coverage, because a literal substring can straddle a word
+///    boundary and match fewer canonical tokens than a non-phrase candidate.
+///    Review disproved the earlier ordering with `red otter` against "A bored
+///    otter." (score 1) versus "The otter is red." (score 2).
+/// 2. contiguous phrase, boundary-checked — but only among candidates that
+///    already tie on score, and only ever as a tie-break;
+/// 3. shorter payload, reached only when score ties AND both candidates carry a
+///    genuine phrase: between two documents that state the cue equally well, the
+///    short one is the statement and the long one is commentary. Length never
+///    decides between candidates that do not both state the cue, and it cannot
+///    judge whether a statement is true;
+/// 4. newest canonical timestamp, kind, id — the existing total order, which
+///    keeps repeated calls over the same candidates from reordering.
+fn compare_ranked(
+    left_key: &RankKey,
+    left: &ScoredRecall,
+    right_key: &RankKey,
+    right: &ScoredRecall,
+) -> std::cmp::Ordering {
+    right
+        .score
+        .cmp(&left.score)
+        .then_with(|| right_key.phrase.cmp(&left_key.phrase))
+        .then_with(|| {
+            if left_key.phrase && right_key.phrase {
+                left_key.len.cmp(&right_key.len)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
+        .then_with(|| {
+            left.candidate
+                .kind
+                .as_str()
+                .cmp(right.candidate.kind.as_str())
+        })
+        .then_with(|| left.candidate.id.cmp(&right.candidate.id))
+}
+
+/// Sort a scored set with the shared key order, computing each candidate's
+/// evidence once rather than per comparison.
+fn rank_scored(mut scored: Vec<ScoredRecall>, query: &str) -> Vec<ScoredRecall> {
+    let mut keyed: Vec<(RankKey, ScoredRecall)> = scored
+        .drain(..)
+        .map(|scored| (rank_key(&scored.candidate.content, query), scored))
+        .collect();
+    keyed.sort_by(|(left_key, left), (right_key, right)| {
+        compare_ranked(left_key, left, right_key, right)
+    });
+    keyed.into_iter().map(|(_, scored)| scored).collect()
+}
+
 // ---------------------------------------------------------------------------
 // Recall lanes
 // ---------------------------------------------------------------------------
@@ -894,11 +1826,72 @@ impl RecallCandidate {
     }
 }
 
+/// Explicit source evidence used by hosted recall, separate from body scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedRecallMatch {
+    Title,
+    SourceId,
+    /// An explicit per-scope alias registered for the source (LK-12A).
+    /// Exact normalized equality only — never inferred from titles or body.
+    Alias,
+}
+
+/// Recognise a complete hosted source handle, optionally prefixed by
+/// `source:`. An incidental ID within a longer query remains body search.
+pub fn recall_source_id(query: &str) -> Option<String> {
+    let query = query.trim();
+    let id = query.strip_prefix("source:").unwrap_or(query).trim();
+    let valid = match id.len() {
+        32 => id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        36 => id
+            .bytes()
+            .enumerate()
+            .all(|(position, byte)| match position {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            }),
+        _ => false,
+    };
+    valid.then(|| id.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+#[test]
+fn source_lookup_accepts_complete_handles_not_fragments_or_body_text() {
+    let short = "1234567890abcdef1234567890abcdef";
+    let uuid = "12345678-90ab-cdef-1234-567890abcdef";
+    assert_eq!(recall_source_id(short).as_deref(), Some(short));
+    assert_eq!(
+        recall_source_id(&format!("source: {}", uuid.to_ascii_uppercase())).as_deref(),
+        Some(uuid)
+    );
+    assert!(recall_source_id("1234").is_none());
+    assert!(recall_source_id("12345678-90ab-cdef-1234-567890abcdxx").is_none());
+    assert!(recall_source_id(&format!("How was {short} recorded?")).is_none());
+}
+
 /// A candidate plus the score that justified its selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoredRecall {
     pub score: u32,
     pub candidate: RecallCandidate,
+    /// True when this item was selected by the bounded typo pass rather than
+    /// by exact token overlap. Additive disclosure for the caller.
+    pub fuzzy: bool,
+    /// Stored title or source-handle evidence, not body overlap.
+    pub named_match: Option<NamedRecallMatch>,
+    // Set by the context packer; search retains the default preview.
+    preview_byte_limit: Option<usize>,
+}
+
+impl ScoredRecall {
+    /// The exact preview used for budget accounting and the hosted response.
+    pub fn preview(&self) -> RecallPreview {
+        recall_preview_with_limit(
+            &self.candidate.content,
+            self.preview_byte_limit.unwrap_or(usize::MAX),
+        )
+    }
 }
 
 /// Deterministic ranking shared by both recall lanes: score descending, then
@@ -910,28 +1903,205 @@ pub fn rank_recall(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,
 ) -> Vec<ScoredRecall> {
-    let mut scored: Vec<ScoredRecall> = candidates
+    let scored: Vec<ScoredRecall> = candidates
         .into_iter()
         .map(|candidate| ScoredRecall {
             score: context_score(&candidate.content, query),
             candidate,
+            fuzzy: false,
+            named_match: None,
+            preview_byte_limit: None,
         })
         .filter(|scored| scored.score > 0)
         .collect();
-    scored.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.candidate.revision.cmp(&left.candidate.revision))
-            .then_with(|| {
-                left.candidate
-                    .kind
-                    .as_str()
-                    .cmp(right.candidate.kind.as_str())
+    rank_scored(scored, query)
+}
+
+/// Put the store's ordered exact name candidates before ordinary body recall.
+/// Reuse a source handle only once; a same-ID belief is a different kind.
+pub fn rank_recall_with_named(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let mut sources = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut ranked = Vec::with_capacity(named.len());
+    for source in named {
+        if source.kind != RecallKind::Note
+            || !ids.insert(source.id.clone())
+            || source
+                .source_id
+                .as_ref()
+                .is_some_and(|source| !sources.insert(source.clone()))
+        {
+            continue;
+        }
+        ranked.push(ScoredRecall {
+            score: context_score(&source.content, query),
+            candidate: source,
+            fuzzy: false,
+            named_match: Some(matched_by),
+            preview_byte_limit: None,
+        });
+    }
+    ranked.extend(rank_recall(
+        candidates.into_iter().filter(|candidate| {
+            candidate.kind != RecallKind::Note
+                || (!ids.contains(&candidate.id)
+                    && candidate
+                        .source_id
+                        .as_ref()
+                        .is_none_or(|source| !sources.contains(source)))
+        }),
+        query,
+    ));
+    ranked
+}
+
+// ---------------------------------------------------------------------------
+// Bounded typo tolerance (EW4)
+// ---------------------------------------------------------------------------
+
+/// Shortest token allowed into the fuzzy pass. Below this the edit budget
+/// matches too much: `her` vs `heron` is a different word, not a typo.
+pub const FUZZY_MIN_TOKEN_LEN: usize = 5;
+
+/// Length at which the budget widens from one edit to two. Two edits on a short
+/// token is guesswork; on a long token it is a plausible transposition.
+pub const FUZZY_WIDENED_TOKEN_LEN: usize = 8;
+
+/// Prefix length used to widen the fetch probe. A misspelt token is never
+/// matched by `LIKE %misspelt%`, so the fallback probes a short prefix inside
+/// the same scope, statement and row clamp. No new index, no wider authority.
+pub const FUZZY_PROBE_PREFIX: usize = 4;
+
+/// True when the bounded edit distance between two tokens is within budget.
+///
+/// Optimal string alignment (insert/delete/substitute/adjacent transpose), so a
+/// transposition like `pochaed` -> `pochade` costs one edit rather than two.
+/// This is a typo tolerance, not a spell corrector: it never suggests a word,
+/// it only decides whether the stored token is close enough to the typed one.
+pub fn fuzzy_token_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return false;
+    }
+    let (shorter, longer) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if shorter.chars().count() < FUZZY_MIN_TOKEN_LEN {
+        return false;
+    }
+    // Two edits are only plausible when BOTH sides are long. Gating on the
+    // longer side alone let a six-character token consume a two-edit budget
+    // against a long partner, which is wider than the recorded ladder.
+    let budget = if shorter.chars().count() >= FUZZY_WIDENED_TOKEN_LEN {
+        2
+    } else {
+        1
+    };
+    within_edit_budget(shorter, longer, budget)
+}
+
+/// True when the optimal string alignment distance is at most `max`.
+pub fn within_edit_budget(left: &str, right: &str, max: usize) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > max {
+        return false;
+    }
+    let mut previous_previous: Vec<usize> = vec![0; right.len() + 1];
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current: Vec<usize> = vec![0; right.len() + 1];
+    for (row, left_char) in left.iter().enumerate() {
+        current[0] = row + 1;
+        let mut row_minimum = current[0];
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != right_char);
+            let deletion = previous[column + 1] + 1;
+            let insertion = current[column] + 1;
+            let mut best = substitution.min(deletion).min(insertion);
+            if row > 0
+                && column > 0
+                && left_char == &right[column - 1]
+                && left[row - 1] == *right_char
+            {
+                best = best.min(previous_previous[column - 1] + 1);
+            }
+            current[column + 1] = best;
+            row_minimum = row_minimum.min(best);
+        }
+        if row_minimum > max {
+            return false;
+        }
+        std::mem::swap(&mut previous_previous, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()] <= max
+}
+
+/// Prefix probe patterns for a fallback fetch: one per long-enough query token,
+/// deduplicated and bounded, so the widened probe stays small.
+pub fn fuzzy_probe_patterns(query: &str) -> Vec<String> {
+    let mut patterns: Vec<String> = Vec::new();
+    for token in lighting_core::lexical::context_tokens(query) {
+        if token.chars().count() < FUZZY_MIN_TOKEN_LEN {
+            continue;
+        }
+        let prefix: String = token.chars().take(FUZZY_PROBE_PREFIX).collect();
+        let pattern = format!("%{}%", escape_like(&prefix));
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+        if patterns.len() >= 4 {
+            break;
+        }
+    }
+    patterns
+}
+
+/// Rank candidates with the fuzzy budget, used only when exact matching found
+/// nothing. Exact token matches dominate (two points) over tolerated typos (one
+/// point), so a fuzzy pass can never outrank an exact hit that exists.
+pub fn rank_recall_fuzzy(
+    candidates: impl IntoIterator<Item = RecallCandidate>,
+    query: &str,
+) -> Vec<ScoredRecall> {
+    let query_tokens = lighting_core::lexical::context_tokens(query);
+    let scored: Vec<ScoredRecall> = candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let candidate_tokens = lighting_core::lexical::context_tokens(&candidate.content);
+            let mut score = 0u32;
+            let mut fuzzy_hit = false;
+            for token in &query_tokens {
+                if candidate_tokens.iter().any(|existing| existing == token)
+                    || candidate_tokens
+                        .iter()
+                        .any(|existing| lighting_core::lexical::tokens_match(token, existing))
+                {
+                    score += 2;
+                } else if candidate_tokens
+                    .iter()
+                    .any(|existing| fuzzy_token_match(token, existing))
+                {
+                    score += 1;
+                    fuzzy_hit = true;
+                }
+            }
+            (score > 0).then_some(ScoredRecall {
+                score,
+                candidate,
+                fuzzy: fuzzy_hit,
+                named_match: None,
+                preview_byte_limit: None,
             })
-            .then_with(|| left.candidate.id.cmp(&right.candidate.id))
-    });
-    scored
+        })
+        .collect();
+    rank_scored(scored, query)
 }
 
 /// Result of assembling a bounded context pack from ranked candidates.
@@ -954,29 +2124,102 @@ impl RecallPack {
     }
 }
 
-/// Assemble a bounded context pack. Selection stops at the first candidate
-/// that would exceed either budget, exactly like the existing hosted budget
-/// rule, so item order matches what the caller sees.
+/// Assemble a bounded context pack.
+///
+/// The item budget stops selection (nothing further can fit by count), but a
+/// candidate that exceeds the *token* budget is skipped rather than treated as
+/// the end of the list: an oversized top hit used to hide every smaller hit
+/// behind it, returning zero items at a one-item budget. The budgets stay hard
+/// and `truncated` still reports the cut, so the caller is told rather than
+/// quietly short-changed.
 pub fn assemble_context(
     candidates: impl IntoIterator<Item = RecallCandidate>,
     query: &str,
     item_budget: usize,
     token_budget: usize,
 ) -> RecallPack {
-    let ranked = rank_recall(candidates, query);
+    // One budgeting authority: the exact and typo passes share `pack_ranked`,
+    // so they cannot disagree about what fits.
+    pack_ranked(rank_recall(candidates, query), item_budget, token_budget)
+}
+
+/// Apply the same item/token budget to the optional hosted title lane.
+pub fn assemble_context_with_named(
+    candidates: Vec<RecallCandidate>,
+    named: Vec<RecallCandidate>,
+    matched_by: NamedRecallMatch,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> RecallPack {
+    pack_ranked(
+        rank_recall_with_named(candidates, named, matched_by, query),
+        item_budget,
+        token_budget,
+    )
+}
+
+/// Assemble a context pack, falling back to bounded typo tolerance only when
+/// the exact pass produced no items.
+///
+/// "No items" is judged on the caller's own ranked result, so it already
+/// carries that caller's scope, `archived`/`stale` filters and row clamp — the
+/// fallback inherits the same authorisation, it never widens it. The returned
+/// flag tells the caller which pass answered, so a typo hit can never be
+/// mistaken for an exact one.
+pub fn assemble_context_fallback(
+    candidates: Vec<RecallCandidate>,
+    query: &str,
+    item_budget: usize,
+    token_budget: usize,
+) -> (RecallPack, bool) {
+    let exact = assemble_context(candidates.clone(), query, item_budget, token_budget);
+    if !exact.no_match() {
+        return (exact, false);
+    }
+    let fuzzy = pack_ranked(
+        rank_recall_fuzzy(candidates, query),
+        item_budget,
+        token_budget,
+    );
+    (fuzzy, true)
+}
+
+/// Apply the shared item/token budget to an already ranked list.
+fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usize) -> RecallPack {
     let candidate_count = ranked.len();
     let mut items = Vec::new();
     let mut estimated_tokens = 0usize;
     let mut truncated = false;
-    for scored in ranked {
+    const ITEM_OVERHEAD: usize = 24;
+    for mut scored in ranked {
         if items.len() >= item_budget {
             truncated = true;
             break;
         }
-        let item_tokens = scored.candidate.content.len() / 4 + 24;
+        let bytes = if scored.named_match.is_some() {
+            // Reserve the item/handle estimate first. With no bytes left,
+            // the exact handle is still useful even with an empty preview.
+            let Some(preview_tokens) = (token_budget - estimated_tokens).checked_sub(ITEM_OVERHEAD)
+            else {
+                truncated = true;
+                continue;
+            };
+            scored.preview_byte_limit = Some(preview_tokens.saturating_mul(4));
+            scored.preview().text.len()
+        } else {
+            scored.candidate.content.len()
+        };
+        let item_tokens = bytes / 4 + ITEM_OVERHEAD;
         if estimated_tokens + item_tokens > token_budget {
+            // Skip, never stop. Stopping here is what let one oversized top hit
+            // hide every smaller hit behind it: an item_budget of 1 with a 512
+            // token budget returned ZERO items, and `truncated` claimed the
+            // budget had cut the pack while nothing had been offered at all.
+            // The budget stays hard — this candidate is refused — and the flag
+            // still reports that selection was cut.
             truncated = true;
-            break;
+            continue;
         }
         estimated_tokens += item_tokens;
         items.push(scored);
@@ -986,6 +2229,66 @@ pub fn assemble_context(
         estimated_tokens,
         truncated,
         candidate_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recall previews
+// ---------------------------------------------------------------------------
+
+/// How much note/claim body travels in a discovery result by default.
+///
+/// Discovery is not hydration: a client that needs the full bytes follows the
+/// item's exact handle (`source_id` -> `lantern_get_source`). Keeping the
+/// default small is what stops one imported 40 KB note from consuming an
+/// entire context budget.
+pub const RECALL_PREVIEW_CHARS: usize = 480;
+
+/// A bounded preview plus the facts needed to decide whether to hydrate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallPreview {
+    /// Preview text, cut on a character boundary and with trailing whitespace
+    /// removed so it never ends mid-padding.
+    pub text: String,
+    /// True only when `text` is shorter than the stored content.
+    pub truncated: bool,
+    /// Character count of the full stored content, not of `text`.
+    pub total_chars: usize,
+}
+
+/// Build a bounded preview of recalled content.
+///
+/// Character-based, not byte-based: a multi-byte character is never split, so
+/// the preview is always valid UTF-8. `truncated` is explicit in both
+/// directions, so a caller can tell "this is the whole thing" from "this is a
+/// prefix" without guessing.
+pub fn recall_preview(content: &str) -> RecallPreview {
+    recall_preview_with_limit(content, usize::MAX)
+}
+
+fn recall_preview_with_limit(content: &str, max_bytes: usize) -> RecallPreview {
+    let total_chars = content.chars().count();
+    if total_chars <= RECALL_PREVIEW_CHARS && content.len() <= max_bytes {
+        return RecallPreview {
+            text: content.to_owned(),
+            truncated: false,
+            total_chars,
+        };
+    }
+    let cut = content
+        .char_indices()
+        .nth(RECALL_PREVIEW_CHARS)
+        .map(|(index, _)| index)
+        .unwrap_or(content.len());
+    let cut = content.floor_char_boundary(cut.min(max_bytes));
+    let mut text = content[..cut].trim_end().to_owned();
+    if text.is_empty() {
+        text = content[..cut].to_owned();
+    }
+    RecallPreview {
+        text,
+        truncated: true,
+        total_chars,
     }
 }
 
@@ -1025,6 +2328,41 @@ mod tests {
         assert!(pi.can_write && pi.can_read);
         assert!(authenticate(&entries, "token-guess").is_err());
         assert!(authenticate(&entries, "").is_err());
+    }
+
+    #[test]
+    fn deploy_proof_bearer_is_fail_closed_and_scoped() {
+        let token = "synthetic-deploy-proof-test";
+        let hash = hex_digest(token.as_bytes());
+        for invalid_hash in ["", "bad", &"g".repeat(64)] {
+            assert!(matches!(
+                authenticate_deploy_proof(invalid_hash, token),
+                Err(CoreError::Auth)
+            ));
+        }
+        for wrong_token in ["", "unrelated-token", hash.as_str()] {
+            assert!(matches!(
+                authenticate_deploy_proof(&hash, wrong_token),
+                Err(CoreError::Auth)
+            ));
+        }
+        let principal = authenticate_deploy_proof(&hash, token).expect("proof bearer");
+        let proof_scope = Scope::from([("project".to_owned(), "deploy-proof".to_owned())]);
+        let other_scope = Scope::from([("project".to_owned(), "lantern".to_owned())]);
+        assert_eq!(principal.principal, "lantern-deploy-proof");
+        assert_eq!(
+            principal.scopes.as_slice(),
+            std::slice::from_ref(&proof_scope)
+        );
+        assert!(!principal.workshop_steward);
+        authorize(&principal, Tool::Search, Some(&proof_scope)).expect("read proof scope");
+        authorize(&principal, Tool::Correct, Some(&proof_scope)).expect("write proof scope");
+        for tool in [Tool::Search, Tool::Correct] {
+            assert!(matches!(
+                authorize(&principal, tool, Some(&other_scope)),
+                Err(CoreError::Forbidden(_))
+            ));
+        }
     }
 
     #[test]
@@ -1163,10 +2501,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_eight_tools() {
+    fn catalog_lists_every_declared_tool() {
         let catalog = tool_catalog();
         let tools = catalog["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 8);
+        // 9 memory tools (incl. EW5 lantern_get_section) + 4 ACCESS-001 §6
+        // access-administration tools (set/get/list + the dedicated
+        // credential-binding surface).
+        assert_eq!(tools.len(), 13);
         for tool in tools {
             let name = tool["name"].as_str().expect("name");
             assert!(Tool::from_name(name).is_some(), "unknown tool {name}");
@@ -1472,5 +2813,338 @@ mod tests {
         assert!(pack.no_match());
         assert!(!pack.truncated);
         assert_eq!(pack.estimated_tokens, 0);
+    }
+    #[test]
+    fn short_content_is_not_truncated() {
+        let preview = recall_preview("The copper heron is on shelf nine.");
+        assert_eq!(preview.text, "The copper heron is on shelf nine.");
+        assert!(!preview.truncated);
+        assert_eq!(preview.total_chars, 34);
+    }
+
+    #[test]
+    fn exactly_at_the_bound_is_not_truncated() {
+        let content = "x".repeat(RECALL_PREVIEW_CHARS);
+        let preview = recall_preview(&content);
+        assert!(!preview.truncated, "the bound itself is still complete");
+        assert_eq!(preview.total_chars, RECALL_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn one_char_over_the_bound_truncates_and_reports_the_total() {
+        let content = "y".repeat(RECALL_PREVIEW_CHARS + 1);
+        let preview = recall_preview(&content);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.chars().count(), RECALL_PREVIEW_CHARS);
+        assert_eq!(preview.total_chars, RECALL_PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn multibyte_content_is_cut_on_a_character_boundary() {
+        // Two-byte characters up to the bound must not be split.
+        let content = format!("{}{}", "é".repeat(RECALL_PREVIEW_CHARS), "🏮 tail");
+        let preview = recall_preview(&content);
+        assert!(preview.truncated);
+        assert_eq!(preview.text.chars().count(), RECALL_PREVIEW_CHARS);
+        assert!(std::str::from_utf8(preview.text.as_bytes()).is_ok());
+        assert_eq!(preview.total_chars, content.chars().count());
+    }
+
+    #[test]
+    fn trailing_whitespace_is_trimmed_but_whitespace_only_content_is_kept() {
+        let padded = format!("{}\n\n   ", "z".repeat(RECALL_PREVIEW_CHARS));
+        let preview = recall_preview(&padded);
+        assert!(preview.truncated);
+        assert!(preview.text.ends_with('z'), "trailing padding is trimmed");
+        // A prefix that is nothing but whitespace must not become empty.
+        let spaces = format!("{}end", " ".repeat(RECALL_PREVIEW_CHARS));
+        let spacing = recall_preview(&spaces);
+        assert!(spacing.truncated);
+        assert!(!spacing.text.is_empty());
+    }
+    #[test]
+    fn canonical_timestamp_shape_is_enforced_not_assumed() {
+        assert!(is_canonical_timestamp("2026-11-29T00:00:00.000000000Z"));
+        assert!(is_canonical_timestamp("2026-01-01T23:59:59.999999999Z"));
+        // Natural-language and short forms must be rejected, not coerced.
+        for bad in [
+            "23rd",
+            "2026-11-23",
+            "2026-11-29T00:00:00Z",
+            "2026-11-29 00:00:00.000000000Z",
+            "2026-13-01T00:00:00.000000000Z",
+            "2026-11-32T00:00:00.000000000Z",
+            "2026-11-29T24:00:00.000000000Z",
+        ] {
+            assert!(!is_canonical_timestamp(bad), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn recorded_window_parses_and_refuses_impossible_ranges() {
+        assert_eq!(parse_recorded_window(&json!({})).expect("absent"), None);
+
+        let window = parse_recorded_window(&json!({
+            "recorded_after": "2026-11-20T00:00:00.000000000Z",
+            "recorded_before": "2026-11-28T00:00:00.000000000Z"
+        }))
+        .expect("valid window")
+        .expect("present");
+        assert_eq!(
+            window.after.as_deref(),
+            Some("2026-11-20T00:00:00.000000000Z")
+        );
+
+        // Malformed dates are a typed refusal, never a silent no-op.
+        assert!(matches!(
+            parse_recorded_window(&json!({ "recorded_after": "23rd" })),
+            Err(CoreError::Invalid(_))
+        ));
+        // Inverted ranges are refused: an empty window is almost always a typo.
+        assert!(matches!(
+            parse_recorded_window(&json!({
+                "recorded_after": "2026-11-28T00:00:00.000000000Z",
+                "recorded_before": "2026-11-20T00:00:00.000000000Z"
+            })),
+            Err(CoreError::Invalid(_))
+        ));
+        // Equal bounds are legitimate and simply select nothing.
+        let equal = parse_recorded_window(&json!({
+            "recorded_after": "2026-11-20T00:00:00.000000000Z",
+            "recorded_before": "2026-11-20T00:00:00.000000000Z"
+        }))
+        .expect("equal bounds allowed");
+        assert!(equal.is_some());
+    }
+
+    #[test]
+    fn get_section_parses_and_refuses_blank_or_unbounded_cues() {
+        let parsed = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "  Rollback  Plan "
+        }))
+        .expect("section read");
+        // require_text trims the cue's edges; interior spacing is folded
+        // later by section_heading_key at match time.
+        assert_eq!(parsed.heading, "Rollback  Plan");
+        assert_eq!(parsed.max_bytes, DEFAULT_SECTION_MAX_BYTES);
+
+        let capped = parse_get_section(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "Plan",
+            "max_bytes": 64
+        }))
+        .expect("capped section read");
+        assert_eq!(capped.max_bytes, 64);
+
+        for bad in [
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "   "}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "x".repeat(513)}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 0}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1", "heading": "Plan", "max_bytes": 1048577}),
+            json!({"scope": {"project": "smoke"}, "source_id": "s1"}),
+        ] {
+            assert!(parse_get_section(&bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn find_sections_matches_folded_headings_and_reports_every_duplicate() {
+        let content = "# Guide\n\nIntro.\n\n## Rollback Plan\n\nFirst rollback body.\n\n\
+                       ### Nested Detail\n\nChild.\n\n## Rollback  Plan\n\nSecond rollback body.\n\n\
+                       ```\n## Rollback Plan\n```\n\n#not-a-heading\n";
+        let hits = find_sections(content, "rollback plan");
+        assert_eq!(hits.len(), 2, "both duplicates, fenced lookalike excluded");
+        assert_eq!(hits[0].level, 2);
+        assert_eq!(hits[0].heading, "Rollback Plan");
+        let first_text = &content[hits[0].start_byte..hits[0].end_byte];
+        assert!(first_text.starts_with("## Rollback Plan"));
+        assert!(first_text.contains("Nested Detail"), "section spans nest");
+        let second_text = &content[hits[1].start_byte..hits[1].end_byte];
+        assert!(second_text.contains("Second rollback body."));
+        assert!(
+            second_text.contains("## Rollback Plan"),
+            "fenced lookalike stays body text, not a hit"
+        );
+
+        assert!(find_sections(content, "No Such Heading").is_empty());
+        assert!(
+            find_sections(content, "Rollback").is_empty(),
+            "exact, not prefix"
+        );
+        assert!(find_sections(content, "   ").is_empty());
+    }
+
+    #[test]
+    fn find_sections_caps_ambiguous_matches() {
+        let mut content = String::new();
+        for index in 0..MAX_SECTION_MATCHES + 4 {
+            content.push_str(&format!(
+                "## Repeat {index}\n\n## Repeat\n\nBody {index}.\n"
+            ));
+        }
+        let hits = find_sections(&content, "repeat");
+        assert_eq!(hits.len(), MAX_SECTION_MATCHES);
+    }
+
+    #[test]
+    fn get_section_refuses_u64_max_bytes_that_would_wrap_on_wasm32() {
+        // 2^32 + 5 wraps to 5 under a naive `as usize` on wasm32; the
+        // u64 range check must refuse it on every target.
+        for value in [4_294_967_301u64, u64::MAX, 1_048_577] {
+            let bad = json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "heading": "Plan",
+                "max_bytes": value
+            });
+            assert!(parse_get_section(&bad).is_err(), "must refuse {value}");
+        }
+        let neg = json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "heading": "Plan",
+            "max_bytes": -1
+        });
+        assert!(parse_get_section(&neg).is_err());
+    }
+
+    #[test]
+    fn plan_sections_caps_aggregate_bytes_and_discloses_omissions() {
+        // Eight duplicate headings, each section far larger than the
+        // per-section bound the caller asked for.
+        let mut content = String::new();
+        for index in 0..MAX_SECTION_MATCHES {
+            content.push_str(&format!(
+                "## Repeat\n\n{} {}\n\n",
+                "x".repeat(100_000),
+                index
+            ));
+        }
+        let hits = find_sections(&content, "repeat");
+        assert_eq!(hits.len(), MAX_SECTION_MATCHES);
+        let plan = plan_sections(&content, &hits, 1_048_576);
+        assert!(plan.total_bytes <= MAX_SECTION_TOTAL_BYTES);
+        assert_eq!(
+            plan.total_bytes,
+            plan.sections.iter().map(|s| s.text.len()).sum::<usize>()
+        );
+        assert!(plan.budget_truncated);
+        assert!(plan.omitted_sections > 0);
+        assert_eq!(plan.sections.len() + plan.omitted_sections, hits.len());
+        // The partially-funded section reports an absolute continuation.
+        let cut = plan
+            .sections
+            .iter()
+            .find(|s| s.truncated)
+            .expect("one section is cut by the aggregate cap");
+        let resume = cut.next_offset.expect("absolute resume offset");
+        assert_eq!(resume, cut.hit.start_byte + cut.text.len());
+        assert!(content.is_char_boundary(resume));
+    }
+
+    #[test]
+    fn plan_sections_multibyte_truncation_resumes_on_a_boundary() {
+        // "# Titre\n\n" is 9 bytes; each "é" is two more. A 14-byte cap
+        // requests mid-third-é (bytes 9..14) and must snap back to 13,
+        // with the absolute next_offset landing on the third é.
+        let content = "# Titre\n\néééééééé\n\n# Autre\n\nfin\n";
+        let hits = find_sections(content, "titre");
+        assert_eq!(hits.len(), 1);
+        let plan = plan_sections(content, &hits, 14);
+        assert_eq!(plan.sections.len(), 1);
+        assert!(plan.budget_truncated, "per-section cut is disclosed");
+        let section = &plan.sections[0];
+        assert!(section.truncated);
+        assert_eq!(section.text.len(), 13);
+        assert!(section.text.ends_with('é'));
+        let resume = section.next_offset.expect("resume");
+        assert_eq!(resume, hits[0].start_byte + 13);
+        assert!(content.is_char_boundary(resume));
+        assert!(content[resume..].starts_with('é'));
+        assert_eq!(plan.omitted_sections, 0);
+        assert!(plan.total_bytes <= MAX_SECTION_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn source_span_caps_bytes_and_reports_where_to_resume() {
+        let content = "0123456789";
+        let whole = source_span(content, 0, 64);
+        assert_eq!(whole.text, content);
+        assert!(!whole.truncated);
+        assert_eq!(whole.next_offset, None);
+
+        let first = source_span(content, 0, 4);
+        assert_eq!(first.text, "0123");
+        assert!(first.truncated);
+        assert_eq!(first.span_start, 0);
+        assert_eq!(first.span_end, 4);
+        assert_eq!(first.next_offset, Some(4));
+
+        // Resuming from the reported offset yields the remainder and no loss.
+        let second = source_span(content, first.next_offset.expect("resume"), 64);
+        assert_eq!(format!("{}{}", first.text, second.text), content);
+        assert!(!second.truncated);
+    }
+
+    #[test]
+    fn source_span_never_splits_a_character_and_handles_past_the_end() {
+        // "é" is two bytes; a 1-byte cap must snap back, not split it.
+        let content = "é🏮";
+        let snapped = source_span(content, 0, 1);
+        assert_eq!(snapped.text, "");
+        assert_eq!(snapped.span_end, 0);
+        assert!(snapped.truncated);
+
+        let one_char = source_span(content, 0, 2);
+        assert_eq!(one_char.text, "é");
+        assert_eq!(one_char.span_end, 2);
+        assert_eq!(one_char.next_offset, Some(2));
+        // The next hop starts cleanly on the four-byte character.
+        let next = source_span(content, 2, 4);
+        assert_eq!(next.text, "🏮");
+        assert!(!next.truncated);
+
+        let past_end = source_span(content, 999, 8);
+        assert_eq!(past_end.text, "");
+        assert_eq!(past_end.span_start, content.len());
+        assert!(!past_end.truncated);
+    }
+
+    #[test]
+    fn get_source_requires_bounds_for_a_partial_read() {
+        let whole = parse_get_source(&json!({ "scope": {"project": "smoke"}, "source_id": "s1" }))
+            .expect("whole read");
+        assert_eq!(whole.max_bytes, None);
+
+        let capped = parse_get_source(&json!({
+            "scope": {"project": "smoke"},
+            "source_id": "s1",
+            "offset": 10,
+            "max_bytes": 32
+        }))
+        .expect("capped read");
+        assert_eq!(capped.offset, Some(10));
+        assert_eq!(capped.max_bytes, Some(32));
+
+        // An offset without a cap would silently return the whole tail.
+        assert!(matches!(
+            parse_get_source(&json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "offset": 10
+            })),
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_get_source(&json!({
+                "scope": {"project": "smoke"},
+                "source_id": "s1",
+                "max_bytes": 0
+            })),
+            Err(CoreError::Invalid(_))
+        ));
     }
 }

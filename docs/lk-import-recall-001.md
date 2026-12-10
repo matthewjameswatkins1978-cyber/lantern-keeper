@@ -129,3 +129,64 @@ exactly.
 Base revision `a87e6d5` already pins SurrealDB `=4.0.1` with SurrealKV `1.4.0`
 (owner-approved native standard); this candidate adds no native database code
 and changes no dependency, lockfile entry or migration.
+
+## Hosted named-document candidate (LK-RECALL-DOCTRINE-001)
+
+The general note lane above is intentionally newest-first and bounded. A
+named imported document can therefore be missing from the set to be ranked,
+regardless of the user's result limit. For cues of 2+ substantive tokens
+and at most 120 characters, search and context now probe stored source titles
+inside the same authorised scope and recorded-time window. Archived notes
+stay excluded. The probe returns at most eight notes and does not enlarge
+the 128-row broad lanes. Its rows are identified by `literal-source-title`
+in `reasons`; ordinary body results retain their order.
+
+Exact titles precede names followed by a conventional subtitle separator.
+A colon, spaced dash or vertical bar is normalised at subtitle boundaries.
+Within that distinction, source time is a deterministic tie-break, not
+canonical version metadata. SQLite uses ASCII case-insensitive comparison.
+This is not a general alias registry, full Unicode normalisation, or a claim
+that ordinary unlabelled notes have title metadata. Named context results
+reserve room for the exact `source_id` and shorten the returned preview
+on a UTF-8 boundary to fit the remaining estimated token budget. The source
+handle still resolves to the full bytes. Single-word cues and cues over
+120 characters do not trigger the title probe.
+
+The regression test (`cargo test -p lighting-store-d1 --test named_recall`)
+seeds more than 128 newer mentions, imports an older long guide, and checks
+title recovery, packed previews, scope, archive, date, title ordering,
+literal punctuation and the small candidate cap. Local SQLite's query plan
+uses the scope+archive index before source lookups. The extra query is still
+a scan **within** that scope, not an indexed title point lookup: measure live
+D1 rows read and latency before any rollout. No schema, credentials,
+permissions or migration are needed for this candidate.
+
+A query consisting of a complete hosted 32-hex source handle or UUID
+(optionally prefixed by `source:`) selects the exact active note in the same
+scope and time window. It records `exact-source-id` in `reasons` and skips
+keyword and fuzzy fallback, including on a miss. This does not change the
+separate exact-evidence retrieval tool or allow archived notes into recall.
+
+## Explicit source aliases (LK-12A, candidate)
+
+An alias is an explicit, per-scope pointer from a normalized name to one or
+more sources. Normalization is Unicode lowercase with whitespace collapsed;
+matching is exact equality on the `source_alias` PRIMARY KEY — never a title
+or body scan, never fuzzy inference. Registration (statement-level, in
+`register_source_alias`) inserts only when an active note with that source
+already exists in the same scope, and rejects empty or >120-character
+normalized aliases. Resolution is alias-first (`CROSS JOIN` pins the alias
+table as outer loop, then a `(scope_hash, source_id)` index lookup per alias
+row), capped at eight rows. Collisions return every in-scope match;
+search/context disclose `named_candidates`/`named_ambiguous` rather than
+crowning the newest. No production alias rows exist yet, and no write tool
+exposes registration until a governed, reversible path is decided.
+
+**Release ordering is load-bearing.** Apply migration `0005_source_alias`
+*before* deploying a worker build containing the alias lane: the worker
+probes `source_alias` on ordinary searches, and against a pre-0005 schema
+search fails closed with an explicit missing-schema error — never a silent
+empty lane. Roll back in reverse: worker first (earlier builds never query
+the table), then the table/index may remain harmlessly or be dropped. Never
+drop it before the worker rollback. Empty-but-migrated table is a plain
+miss on every alias cue, covered by the fixture tests.

@@ -513,9 +513,15 @@ fn correction_current_history_and_evidence_align() {
         "denied scope sees nothing at the point read (zero rows)"
     );
 
-    // receipts: keyed idempotency + mutation receipt both durable.
+    // receipts: keyed idempotency + mutation receipts durable. Two
+    // receipts here, not one: the remember carries its own (LK pairing
+    // repair gate, Dec 2026) plus the correction's.
     assert_eq!(count(&conn, "correction_idempotency"), 1, "one receipt");
-    assert_eq!(count(&conn, "mutation_receipt"), 1, "one mutation receipt");
+    assert_eq!(
+        count(&conn, "mutation_receipt"),
+        2,
+        "remember + correction receipts"
+    );
     let notes = rows_for(&conn, &memory_note_list(SCOPE_A, 10));
     assert_eq!(notes.len(), 1, "note listed in its own scope");
     let denied_notes = rows_for(&conn, &memory_note_list(SCOPE_B, 10));

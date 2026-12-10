@@ -200,3 +200,87 @@ async fn historical_queries_and_lineage_preserve_evolution()
     let _ = std::fs::remove_dir_all(path);
     Ok(())
 }
+
+#[tokio::test]
+async fn phrase_search_limit_returns_ranked_top_k_and_unbounded_stays_complete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = test_path();
+    let config = embedded_config(path.clone());
+    let store = SurrealStore::connect(&config).await?;
+    store.initialise_schema().await?;
+    let repository = SurrealMemoryRepository::new(store.clone());
+    repository.migrate().await?;
+
+    let now = Utc::now();
+    const TOTAL: usize = 500;
+    for index in 0..TOTAL {
+        let memory = Memory::new(NewMemory {
+            content: format!(
+                "alpha candidate number {index}: measured for the bounded query proof."
+            ),
+            kind: MemoryKind::Fact,
+            project_id: None,
+            confidence: 0.5,
+            importance: index as f32 / TOTAL as f32,
+            recorded_at: now,
+            known_at: now,
+            observed_at: None,
+            valid_from: now,
+            valid_until: None,
+            derived_from: Vec::new(),
+            updates: Vec::new(),
+            extends: Vec::new(),
+            supersedes: Vec::new(),
+            contradicts: Vec::new(),
+            supports: Vec::new(),
+            agent: "lucy".to_owned(),
+        })?;
+        repository.store(memory).await?;
+    }
+
+    // Complete enumeration (export contract): no limit -> every match.
+    let started = std::time::Instant::now();
+    let complete = repository
+        .search(&MemorySearchQuery {
+            phrase: Some("alpha".to_owned()),
+            include_inactive: true,
+            ..Default::default()
+        })
+        .await?;
+    let complete_elapsed = started.elapsed();
+    assert_eq!(complete.len(), TOTAL, "unbounded search must stay complete");
+
+    // Ranked top-k bound: applied after ORDER BY, never a pre-ranking cut.
+    let started = std::time::Instant::now();
+    let bounded = repository
+        .search(&MemorySearchQuery {
+            phrase: Some("alpha".to_owned()),
+            include_inactive: true,
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await?;
+    let bounded_elapsed = started.elapsed();
+    assert_eq!(bounded.len(), 50, "bound must cap the ranked candidates");
+    assert!(
+        bounded
+            .windows(2)
+            .all(|pair| pair[0].importance >= pair[1].importance),
+        "bound must keep the ORDER BY ranking intact"
+    );
+    assert!(
+        bounded.iter().any(|memory| memory.importance >= 0.998_f32),
+        "the top-ranked row must survive the bound"
+    );
+
+    // Measured benefit on a disposable embedded DB4 store (rows returned).
+    println!(
+        "measure: rows {TOTAL} -> {} | query {:?} -> {:?}",
+        bounded.len(),
+        complete_elapsed,
+        bounded_elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(path);
+    Ok(())
+}

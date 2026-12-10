@@ -1,6 +1,6 @@
 [package]
 name = "lighting-store-d1"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,3 +11,4 @@ lighting-core = { path = "../lighting-core" }
 [dev-dependencies]
 lantern-mcp-core = { path = "../lantern-mcp-core" }
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = { workspace = true }

@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "lantern-mcp-core"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "lighting-core",
  "lighting-store-d1",
@@ -411,7 +411,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lighting-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -424,14 +424,14 @@ dependencies = [
 
 [[package]]
 name = "lighting-store-d1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lighting-core",
 ]
 
 [[package]]
 name = "lighting-worker"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "lantern-mcp-core",
  "lighting-core",

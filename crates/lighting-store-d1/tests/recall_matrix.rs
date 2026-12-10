@@ -11,7 +11,7 @@
 //! Run with `cargo test -p lighting-store-d1 --test recall_matrix -- --nocapture`
 //! to print the measurement table.
 
-use lantern_mcp_core::{RecallCandidate, RecallKind, assemble_context};
+use lantern_mcp_core::{RecallCandidate, RecallKind, assemble_context, recall_preview};
 use lighting_store_d1::{
     REMEMBER_ATTR_SCHEMA_SQL, REMEMBER_SCHEMA_SQL, SCHEMA_SQL, SqlStatement, SqlValue,
     search_beliefs, search_memory_notes,
@@ -51,6 +51,11 @@ const NOTES_SCOPE_A: &[Fixture] = &[
         id: "note-plural-herons",
         content: "Two herons were counted at the reed bed.",
         created_at: "2026-11-24T08:00:00.000000000Z",
+    },
+    Fixture {
+        id: "note-dated",
+        content: "Recorded on 2026-11-23 for the audit trail.",
+        created_at: "2026-11-23T08:00:00.000000000Z",
     },
     Fixture {
         id: "note-archived-heron",
@@ -372,4 +377,101 @@ fn recall_matrix_baseline_vs_candidate() {
     assert_eq!(pack.items.len(), 1);
     assert!(pack.truncated);
     assert!(!pack.no_match());
+}
+
+/// EW2 proof (LK-1.1-EASY-WINS): compact previews plus the honest date-cue
+/// boundary. Discovery must not ship a whole long note, and date language that
+/// only a human understands must abstain rather than pretend.
+#[test]
+fn easy_win_previews_bound_context_bytes_and_date_cues_abstain() {
+    let conn = open_schema().expect("schema");
+    seed(&conn);
+
+    // 1. An exact date string in the body is lexical, so it is recallable.
+    let query = "2026-11-23";
+    let (candidate, _, _) = candidate_items(&conn, SCOPE_A, query);
+    report(
+        "exact-date-cue",
+        query,
+        &baseline_ids(&conn, SCOPE_A, query),
+        &candidate,
+    );
+    assert_eq!(
+        candidate,
+        vec![("note-dated".to_owned(), RecallKind::Note)],
+        "an exact date in the body is a lexical match"
+    );
+
+    // 2. Approximate date language is NOT lexical: abstain, do not guess.
+    for query in ["around the 23rd", "a few days ago"] {
+        let (candidate, truncated, candidates) = candidate_items(&conn, SCOPE_A, query);
+        report(
+            "approximate-date-cue",
+            query,
+            &baseline_ids(&conn, SCOPE_A, query),
+            &candidate,
+        );
+        assert!(
+            candidate.is_empty(),
+            "approximate date language is not semantic recall: {query}"
+        );
+        assert!(!truncated);
+        assert_eq!(candidates, 0);
+    }
+
+    // 2b. Measured noise, not a capability: "last Tuesday" is never resolved
+    //     to a date, it merely shares the common word "last" with an unrelated
+    //     note. Recorded so this cannot be mistaken for temporal recall, and
+    //     so a future temporal lane has a red-to-green target.
+    let query = "last Tuesday";
+    let (candidate, _, _) = candidate_items(&conn, SCOPE_A, query);
+    report(
+        "temporal-word-noise",
+        query,
+        &baseline_ids(&conn, SCOPE_A, query),
+        &candidate,
+    );
+    assert_eq!(
+        candidate,
+        vec![("note-distractor".to_owned(), RecallKind::Note)],
+        "the match is the word 'last', not the date"
+    );
+
+    // 3. Preview bounding: a long imported note must not ship whole in a
+    //    discovery result, and must keep its exact-evidence handle.
+    let long_body = format!(
+        "# Long ledger\n\n{}copper heron shelf\n",
+        "line of workshop notes\n".repeat(120)
+    );
+    let long_note = RecallCandidate::note(
+        "note-long-ledger".to_owned(),
+        long_body.clone(),
+        "2026-11-22T08:00:00.000000000Z".to_owned(),
+        "src-note-long-ledger".to_owned(),
+    );
+    let pack = assemble_context(
+        vec![long_note.clone()],
+        "copper heron shelf",
+        32,
+        TOKEN_BUDGET,
+    );
+    assert_eq!(pack.items.len(), 1);
+    let preview = recall_preview(&long_body);
+    assert!(preview.truncated, "the body exceeds the discovery bound");
+    assert_eq!(preview.total_chars, long_body.chars().count());
+    assert!(
+        preview.text.len() < long_body.len(),
+        "the preview must be smaller than the stored body"
+    );
+    assert_eq!(
+        long_note.source_id.as_deref(),
+        Some("src-note-long-ledger"),
+        "the hydration handle survives the preview"
+    );
+    println!(
+        "preview-bytes case: full={} preview={} saved={}",
+        long_body.len(),
+        preview.text.len(),
+        long_body.len() - preview.text.len()
+    );
 }

@@ -64,6 +64,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate deployment credentials before build
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID LANTERN_WORKER_URL LANTERN_MCP_DEPLOY_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            printf '::error::Missing required GitHub Actions secret(s): %s\n' "${missing[*]}"
+            exit 1
+          fi
+          # Never print credential values or raw authentication responses.
+          if ! curl --silent --show-error --fail --max-time 15 \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/tokens/verify" \
+            | jq -e '.success == true and .result.status == "active"' >/dev/null; then
+            echo "::error::Cloudflare account deployment token is invalid, expired or unavailable"
+            exit 1
+          fi
+          if ! curl --silent --show-error --fail --max-time 15 \
+            -H "Authorization: Bearer ${LANTERN_MCP_DEPLOY_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"lantern-deploy-preflight","version":"0.1.0"}}}' \
+            "${LANTERN_WORKER_URL}/mcp" \
+            | jq -e '.result.serverInfo.name == "lantern-keeper-mcp"' >/dev/null; then
+            echo "::error::Synthetic proof credential or Worker endpoint failed authentication"
+            exit 1
+          fi
+          echo "Deployment credentials present and authentication preflight passed."
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -143,7 +176,10 @@ jobs:
           INIT="$(mcp_call '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"lantern-deploy-proof","version":"0.1.0"}}}')"
           echo "$INIT" | jq -e '.result.protocolVersion == "2026-07-28"' >/dev/null
           echo "$INIT" | jq -e '.result.serverInfo.name == "lantern-keeper-mcp"' >/dev/null
-          echo "server version: $(echo "$INIT" | jq -r '.result.serverInfo.version')"
+          EXPECTED_VERSION="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path ../../Cargo.toml \
+            | jq -er '.packages[] | select(.name == "lantern-mcp-core") | .version')"
+          jq -e --arg version "$EXPECTED_VERSION" '.result.serverInfo.version == $version' <<< "$INIT" >/dev/null
+          echo "server version: $EXPECTED_VERSION"
 
           echo "== 2. tools/list =="
           TOOLS="$(mcp_call '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')"
@@ -193,6 +229,15 @@ jobs:
           echo "$RECEIPT2" | jq -e '.replayed == true' >/dev/null
           [ "$(echo "$RECEIPT2" | jq -r '.receipt_id')" = "$RECEIPT_ID" ]
 
+          # Search deliberately returns token-overlap matches. Snapshot the
+          # persisted canary state to prove the denied requests made no writes.
+          canary_state() {
+            wrangler d1 execute lantern-keeper --remote --config wrangler.jsonc --json \
+              --command "SELECT current_value, updated_at, payload, (SELECT COUNT(*) FROM belief_revision WHERE belief_id = 'deploy-proof-b1') AS revisions, (SELECT COUNT(*) FROM correction_idempotency WHERE scope_hash = '${SCOPE_HASH}') AS correction_keys, (SELECT COUNT(*) FROM mutation_receipt WHERE scope_hash = '${SCOPE_HASH}') AS receipts FROM belief WHERE id = 'deploy-proof-b1' AND scope_hash = '${SCOPE_HASH}'" \
+              | jq -eSc '.[0].results[0] | select(.current_value == "synthetic-1-fixed")'
+          }
+          BEFORE_DENIALS="$(canary_state)"
+
           echo "== 8. stale expected_revision -> 409 revision_conflict, nothing written =="
           CONFLICT_PAYLOAD="$(jq -nc '{jsonrpc:"2.0",id:8,method:"tools/call",params:{name:"lantern_correct",arguments:{belief_id:"deploy-proof-b1",scope:{"project":"deploy-proof"},expected_revision:"1999-01-01T00:00:00Z",new_value:"synthetic-should-not-apply",idempotency_key:("deploy-proof-conflict-" + (env.GITHUB_RUN_ID // "x"))}}}')"
           CONFLICT="$(mcp_status "$CONFLICT_PAYLOAD")"
@@ -208,8 +253,32 @@ jobs:
           echo "$INVALID" | tail -n +2 | jq -e 'has("error")' >/dev/null
 
           echo "== 10. nothing from steps 8/9 persisted =="
-          POST_FAIL="$(mcp_call '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"synthetic-should-not-apply","scope":{"project":"deploy-proof"},"limit":64}}}')"
-          echo "$POST_FAIL" | jq -r '.result.content[0].text' | jq -e '.count == 0' >/dev/null
+          AFTER_DENIALS="$(canary_state)"
+          [ "$BEFORE_DENIALS" = "$AFTER_DENIALS" ]
+
+          echo "== 11. unrelated cue returns no match =="
+          NO_MATCH="$(mcp_call '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"qzxvkjwplmfrt","scope":{"project":"deploy-proof"},"limit":1}}}')"
+          echo "$NO_MATCH" | jq -r '.result.content[0].text' | jq -e '.count == 0 and .results == []' >/dev/null
+
+          echo "== 12. unentitled scope -> 200 + isError typed forbidden (LK-021-B) =="
+          FORBID_PAYLOAD="$(jq -nc '{jsonrpc:"2.0",id:12,method:"tools/call",params:{name:"lantern_get_source",arguments:{scope:{"project":"lantern"},source_id:"ffff01ffff01ffff01ffff01ffff01ffff01"}}}')"
+          FORBID="$(mcp_status "$FORBID_PAYLOAD")"
+          FORBID_CODE="$(echo "$FORBID" | sed -n '1p')"
+          [ "$FORBID_CODE" = "200" ]
+          echo "$FORBID" | tail -n +2 | jq -e '.result.isError == true' >/dev/null
+          echo "$FORBID" | tail -n +2 | jq -r '.result.content[0].text' | jq -e '.typed == "forbidden"' >/dev/null
+
+          echo "== 13. in-scope unknown id -> 200 + isError typed not_found (LK-021-B) =="
+          NOTFOUND_PAYLOAD="$(jq -nc '{jsonrpc:"2.0",id:13,method:"tools/call",params:{name:"lantern_get_source",arguments:{scope:{"project":"deploy-proof"},source_id:"ffff01ffff01ffff01ffff01ffff01ffff01"}}}')"
+          NOTFOUND="$(mcp_status "$NOTFOUND_PAYLOAD")"
+          NOTFOUND_CODE="$(echo "$NOTFOUND" | sed -n '1p')"
+          [ "$NOTFOUND_CODE" = "200" ]
+          echo "$NOTFOUND" | tail -n +2 | jq -e '.result.isError == true' >/dev/null
+          echo "$NOTFOUND" | tail -n +2 | jq -r '.result.content[0].text' | jq -e '.typed == "not_found"' >/dev/null
+
+          echo "== 14. valid follow-up read after refusals =="
+          AFTER_REFUSALS="$(mcp_call '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"lantern_search","arguments":{"query":"synthetic-1-fixed","scope":{"project":"deploy-proof"},"limit":64}}}')"
+          echo "$AFTER_REFUSALS" | jq -r '.result.content[0].text' | jq -e '.count >= 1' >/dev/null
 
           echo "MCP synthetic read/write proof: PASS (deploy ${GITHUB_SHA})"
 

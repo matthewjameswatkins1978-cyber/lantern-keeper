@@ -27,6 +27,8 @@ pub use epistemic_store::{SurrealEpistemicError, SurrealEpistemicRepository};
 pub use export::{ExportError, ExportSummary, RestoreSummary};
 pub use ledger_store::SurrealLedgerRepository;
 pub use memory_path_store::SurrealMemoryPathRepository;
-pub use memory_store::SurrealMemoryRepository;
+pub use memory_store::{
+    MAX_RANKED_ROWS, RankedLane, RankedMemories, RankedMemory, SurrealMemoryRepository,
+};
 pub use receipt_store::{SurrealReceiptError, SurrealReceiptRepository};
 pub use source_store::SurrealSourceRepository;
