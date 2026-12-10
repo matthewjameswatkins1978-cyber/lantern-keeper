@@ -117,6 +117,31 @@ def main() -> int:
         failures.append("the proof step does not derive EXPECTED_TOOLS from the catalogue source")
 
     migrations_step = workflow_step_run("Apply D1 migrations")
+    backup_step = workflow_step_run("Backup D1 before migration")
+    deploy_step = workflow_step_run("Deploy worker")
+    rollback_step = workflow_step_run("Roll back worker traffic")
+    identity_step = workflow_step_run("Assert deploy target identity")
+    import yaml as _yaml
+    _steps = _yaml.safe_load(open(WORKFLOW, encoding="utf-8"))["jobs"]["deploy-and-prove"]["steps"]
+    _names = [str(s.get("name", "")) for s in _steps]
+    if not (_names.index("Backup D1 before migration (restore gate)") < _names.index("Apply D1 migrations before deploying (ordered, idempotent)")):
+        failures.append("the backup/restore gate does not run before migrations")
+    if "d1 export" not in backup_step or "pre-migration-backup.sql" not in backup_step:
+        failures.append("the backup gate does not export the target database to a named backup file")
+    if "never downgrade" not in migrations_step or "schema_marker" not in migrations_step:
+        failures.append("0001 is not guarded against replaying over an existing schema marker (downgrade risk)")
+    if "EXPECTED_SCHEMA" not in migrations_step:
+        failures.append("the migration step does not assert the derived schema_version afterwards")
+    if "versions list" not in deploy_step or "lantern-prior-version" not in deploy_step:
+        failures.append("the deploy step does not pin the exact prior version before deploying")
+    if deploy_step.index("versions list") > deploy_step.index("wrangler deploy"):
+        failures.append("the prior version is captured only after deploy starts")
+    if "CURRENT_VERSION" not in rollback_step or "Traffic unchanged" not in rollback_step:
+        failures.append("the rollback step does not compare live traffic against the pin before restoring")
+    if 'wrangler rollback "$PRIOR_VERSION"' not in rollback_step:
+        failures.append("the rollback step does not restore the exact pinned prior version")
+    if "LANTERN_WORKER_URL" not in identity_step or "EXPECTED_WORKER" not in identity_step.split("LANTERN_WORKER_URL")[-1]:
+        failures.append("the proof URL is not bound to the declared deploy target")
     if "--remote" not in migrations_step:
         failures.append("the migration step does not target the deployed D1 instance")
     for required in ("0002_*", "0003_*"):

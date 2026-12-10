@@ -116,6 +116,28 @@ The workflow file parses as YAML and its step order is now:
 11 rollback traffic on failure       <- new, last, if: failure()
 ```
 
+## Independent local qualification addendum (LK-REL-030-A, Ember)
+
+Disposable local Worker/D1 only (wrangler 4.168.0 dev --local, fresh persist dir, jobs=4; no deploy, no remote calls, no credentials beyond a locally generated deploy-proof secret in gitignored .dev.vars):
+
+- Target identity: wrangler.jsonc declares worker `lantern-keeper-mcp`, database `lantern-keeper` (`10d518bf-…`); the Assert step now also binds `LANTERN_WORKER_URL` to `https://<declared-worker>.…` and refuses otherwise.
+- Migration replay (fresh local D1): 0001-0005 apply cleanly; marker `hosted-3`, `source_alias` + `memory_item_source_scope` present.
+- MCP proof mirroring the workflow steps 1-14 against localhost: initialize (name/version 0.2.1), tools/list == exact 9-tool non-steward set (no lantern_access_*), seed belief, search, keyed correction with receipt, fresh-session read-back, idempotent replay (same receipt), stale revision -> 409, invalid envelope -> 400, canary state unchanged after refusals (value/revision/key/receipt counts identical), no-match count==0, wrong-scope get_source -> 200 typed `forbidden`, in-scope unknown id -> 200 typed `not_found`. All PASS. Extra observed case: wrong-scope search returns 200 isError typed `forbidden` (no rows), i.e. scope isolation holds.
+- Backup/restore: local D1 sqlite dump imported into a fresh persist dir reproduced schema_version, belief/revision/receipt counts, canary value, and the alias index exactly. (wrangler 4.168 `d1 export` accepts no custom --persist-to locally, so the rehearsal used the underlying local sqlite dump; the workflow gate uses remote export, whose restore path is the same SQL import.)
+- Rollback fakes (`scripts/test-deploy-rollback-fakes.py`, committed): post-change traffic restores the pinned prior version; unchanged traffic is a no-op (no rollback call); missing pin is a no-op. Live `wrangler rollback` remains unverified (needs a real prior deployment) — structural + fake evidence only.
+- Migration interruption/retry: unguarded 0001 replay on a hosted-3 copy reproduced the downgrade (hosted-3 -> hosted-1); the guarded step skips 0001 whenever a schema marker exists, and a fresh DB interrupted after 0001 retries through 0002-0005 ending at hosted-3 with no duplicate-column errors. Non-numeric pragma/probe results fail closed.
+
+### Native/hosted feature matrix (evidence-bound, not feature claims)
+
+| Capability | Native (lighting-service/Surreal) | Hosted (Worker/D1) | Evidence |
+|---|---|---|---|
+| MCP tool catalogue (13) | same lantern-mcp-core catalogue served by the native transport | same catalogue; non-steward principals see 9 (access tools removed) | qualify script derivation + local tools/list exact-set PASS |
+| lantern_access_* management | not in native catalogue path | steward-only, D1 access store | catalogue grep; deploy-proof principal is non-steward by construction |
+| Scoped soft-memory reads (EW6 #47) | service/store scoped path (in PR #47, pending integration) | scope_hash-qualified D1 queries; deploy-proof scope {project: deploy-proof} | local proof: wrong-scope search typed forbidden; #47 still OPEN, not merged |
+| Adaptive lesson applicability (#46) | pure lighting-core predicate only, NOT wired into either compile path yet | same — no hosted wiring | PR-B (DeepSeek) owns compiler wiring; predicate gates nothing in production today |
+| Named-document recall (#36) | native title/alias lane exists in service recall | hosted search is the #36 defect site | fixtures/recall-doctrine-001/acceptance-v1.json (unexecuted acceptance) |
+| Backup/restore | local SurrealKV files (operator-held) | D1 export (workflow gate added); restore = SQL import rehearsed locally | local dump/import equality above |
+
 ## What this does NOT prove
 
 - **Nothing was deployed.** The proof steps (health, search, correction, replay,
