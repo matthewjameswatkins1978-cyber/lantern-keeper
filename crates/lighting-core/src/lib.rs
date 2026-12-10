@@ -50,7 +50,8 @@ pub use epistemic::{
     FrameAction, GraphRelation, MemoryItem, MemoryItemKind, MemoryItemSearch, NewBelief, NewClaim,
     NewGraphRelation, NewMemoryItem, PredicateDefinition, PredicateDefinitionStatus,
     PredicateStatus, Proposal, ReconciliationAction, ReconciliationDecision, RelationKind, Scope,
-    Stance, Trace, TrustClass, normalize_registry_key, normalize_scope, propagate_stale_beliefs,
+    ScopedMemoryAccess, ScopedMemoryItems, ScopedMemoryQuery, Stance, Trace, TrustClass,
+    memory_item_authorized, normalize_registry_key, normalize_scope, propagate_stale_beliefs,
     reconcile_claim, scope_hash, scopes_overlap,
 };
 pub use ledger::{

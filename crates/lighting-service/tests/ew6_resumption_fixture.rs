@@ -183,6 +183,8 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
                 originator_actor_id: Some("matthew".to_owned()),
                 transmitter_actor_id: None,
                 holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+                scope: None,
+                visible_to_holders: Vec::new(),
                 salience: item["salience"].as_f64().unwrap_or(0.5) as f32,
             })
             .await?;
@@ -229,6 +231,8 @@ async fn seed() -> Result<(EpistemicService, Seeded), Box<dyn std::error::Error>
                 originator_actor_id: Some("matthew".to_owned()),
                 transmitter_actor_id: None,
                 holder_actor_id: Some("shared:matthew-lucy".to_owned()),
+                scope: None,
+                visible_to_holders: Vec::new(),
                 salience: 0.4,
             })
             .await?;
@@ -314,9 +318,36 @@ fn resume_envelope(pack: &lighting_core::ContextPack) -> Value {
     })
 }
 
-#[tokio::test]
-async fn resume_envelope_is_whitelisted_complete_and_smaller_than_baseline()
+/// Debug builds of the embedded store need more than the default thread stack.
+/// The gates run on an explicitly sized thread (the same convention as
+/// `ew6_heldout_resumption`), so a green run does not depend on `RUST_MIN_STACK`.
+/// This overflow reproduces on the pre-EW6 baseline `bb6d31a`, so it is a test
+/// harness bound rather than a scoped-soft-memory regression.
+#[test]
+fn resume_envelope_is_whitelisted_complete_and_smaller_than_baseline()
 -> Result<(), Box<dyn std::error::Error>> {
+    let worker = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| -> Result<(), String> {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => return Err(format!("runtime: {error}")),
+            };
+            runtime
+                .block_on(run_resume_envelope_gates())
+                .map_err(|error| error.to_string())
+        })?;
+    match worker.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err("ew6 resumption fixture thread panicked".into()),
+    }
+}
+
+async fn run_resume_envelope_gates() -> Result<(), Box<dyn std::error::Error>> {
     let corpus: Value = serde_json::from_str(CORPUS)?;
     let expect = &corpus["expect"];
     let (service, seeded) = seed().await?;

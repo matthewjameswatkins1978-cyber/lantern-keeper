@@ -398,6 +398,22 @@ pub struct MemoryItem {
     pub originator_actor_id: Option<String>,
     pub transmitter_actor_id: Option<String>,
     pub holder_actor_id: Option<String>,
+    /// Explicit, trusted scope binding written by the capture path.
+    ///
+    /// `None` means the record predates scope binding, so it is EXCLUDED from
+    /// every scoped read instead of defaulting to visible.
+    #[serde(default)]
+    pub scope: Option<Scope>,
+    /// Holders explicitly granted read access in addition to the owner
+    /// (`holder_actor_id`). Empty means owner-only.
+    #[serde(default)]
+    pub visible_to_holders: Vec<String>,
+    /// Canonical hash of the normalized `scope`, written by the same constructor
+    /// that normalizes it. The store uses it as an exact, indexable bound for
+    /// scoped reads; [`memory_item_authorized`] still re-checks the whole scope
+    /// and the holder, so this key is a coarse bound, never a second authority.
+    #[serde(default)]
+    pub scope_key: Option<String>,
     pub salience: f32,
     pub reinforcement_count: u64,
     pub last_reinforced_at: Option<DateTime<Utc>>,
@@ -415,7 +431,23 @@ impl MemoryItem {
     pub fn new(input: NewMemoryItem) -> Result<Self, EpistemicError> {
         validate_unit(input.salience, "memory salience")?;
         let content = non_blank(input.content, "memory item content")?;
-        let dedupe_key = format!("{:?}|{}", input.kind, content);
+        let scope = match input.scope {
+            Some(scope) => Some(normalize_scope(&scope)?),
+            None => None,
+        };
+        let visible_to_holders = normalize_holders(input.visible_to_holders)?;
+        let scope_key = scope.as_ref().map(scope_hash);
+        // Dedupe identity is the whole capture, not the content: identical text
+        // captured in another scope, by another holder, or with another visible
+        // holder set is a different record that must never resolve to this
+        // record's row.
+        let dedupe_key = capture_dedupe_key(
+            input.kind,
+            scope_key.as_deref(),
+            input.holder_actor_id.as_deref(),
+            &visible_to_holders,
+            &content,
+        );
         Ok(Self {
             id: MemoryItemId::new(uuid::Uuid::new_v4().to_string())
                 .map_err(|_| EpistemicError::Identifier)?,
@@ -426,6 +458,9 @@ impl MemoryItem {
             originator_actor_id: input.originator_actor_id,
             transmitter_actor_id: input.transmitter_actor_id,
             holder_actor_id: input.holder_actor_id,
+            scope,
+            scope_key,
+            visible_to_holders,
             salience: input.salience,
             reinforcement_count: 0,
             last_reinforced_at: None,
@@ -443,6 +478,25 @@ impl MemoryItem {
         self.lesson_applicability = applicability;
         self
     }
+
+    /// True when `other` is the same capture: identical kind, content,
+    /// normalized scope, holder and visible holders.
+    ///
+    /// Stores use this to refuse returning a different capture's row for a
+    /// replayed capture. Visible holders are compared as sets, matching the
+    /// order-insensitive identity key, so collection order can never fork or
+    /// falsely collide a capture identity.
+    pub fn shares_capture_identity(&self, other: &Self) -> bool {
+        let mut mine = self.visible_to_holders.clone();
+        let mut theirs = other.visible_to_holders.clone();
+        mine.sort();
+        theirs.sort();
+        self.kind == other.kind
+            && self.content == other.content
+            && self.scope_key == other.scope_key
+            && self.holder_actor_id == other.holder_actor_id
+            && mine == theirs
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -454,6 +508,10 @@ pub struct NewMemoryItem {
     pub originator_actor_id: Option<String>,
     pub transmitter_actor_id: Option<String>,
     pub holder_actor_id: Option<String>,
+    /// Trusted scope binding. `None` stays unbound and is excluded from scoped reads.
+    pub scope: Option<Scope>,
+    /// Explicit extra holders allowed to read this record in its scope.
+    pub visible_to_holders: Vec<String>,
     pub salience: f32,
     pub created_at: DateTime<Utc>,
 }
@@ -523,6 +581,11 @@ pub struct ContextPack {
     pub legacy_beliefs: Vec<Belief>,
     #[serde(default)]
     pub soft_memories: Vec<MemoryItem>,
+    /// True when a scoped soft-memory read stopped at its bound with more
+    /// authorized rows available. Derived from a `limit + 1` fetch, so it never
+    /// invents a suppressed total.
+    #[serde(default)]
+    pub soft_memory_capped: bool,
     #[serde(default)]
     pub source_refs: Vec<String>,
     #[serde(default)]
@@ -640,6 +703,154 @@ pub enum EpistemicRepositoryError {
     Operation(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("epistemic record was not found")]
     NotFound,
+}
+
+/// A scoped soft-memory read: the caller's normalized scope and explicit holder.
+///
+/// Authorization is EXACT canonical scope equality plus an explicit holder
+/// check. Scope overlap never authorizes; overlap can only influence relevance
+/// after authorization, which is the caller's concern, not this predicate's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedMemoryAccess {
+    pub scope: Scope,
+    pub holder: String,
+}
+
+impl ScopedMemoryAccess {
+    pub fn new(scope: Scope, holder: impl Into<String>) -> Result<Self, EpistemicError> {
+        Ok(Self {
+            scope: normalize_scope(&scope)?,
+            holder: non_blank(holder.into(), "memory holder")?,
+        })
+    }
+}
+
+/// Bounded scoped read request. `limit` is a hard bound: authorization runs
+/// before the bound, so the window stays small without trusting the store.
+#[derive(Clone, Debug)]
+pub struct ScopedMemoryQuery {
+    pub phrase: Option<String>,
+    pub limit: usize,
+    pub access: ScopedMemoryAccess,
+}
+
+/// Result of a bounded scoped read.
+///
+/// `capped` comes from a `limit + 1` fetch, never from a second COUNT, so a
+/// caller can disclose truncation honestly instead of inventing a total.
+#[derive(Clone, Debug)]
+pub struct ScopedMemoryItems {
+    pub items: Vec<MemoryItem>,
+    pub capped: bool,
+}
+
+/// Is this soft-memory record readable under `access`?
+///
+/// Order matters:
+/// 1. an unbound record (`scope: None`) is never authorized, so legacy records
+///    stay out of scoped reads instead of defaulting to visible;
+/// 2. the record's normalized scope must hash EQUAL to the caller's normalized
+///    scope. Overlap is deliberately not enough: a generic caller scope cannot
+///    widen a narrower record and a narrow caller scope cannot reach a broader
+///    one;
+/// 3. the caller must be the record's owner (`holder_actor_id`) or appear
+///    explicitly in `visible_to_holders`.
+pub fn memory_item_authorized(item: &MemoryItem, access: &ScopedMemoryAccess) -> bool {
+    let Some(scope) = item.scope.as_ref() else {
+        return false;
+    };
+    if scope_hash(scope) != scope_hash(&access.scope) {
+        return false;
+    }
+    match item.holder_actor_id.as_deref() {
+        Some(owner) if owner == access.holder => true,
+        _ => item
+            .visible_to_holders
+            .iter()
+            .any(|holder| holder == &access.holder),
+    }
+}
+
+/// Trim, reject blanks and drop duplicates so a permission list round-trips the
+/// same way every time.
+fn normalize_holders(holders: Vec<String>) -> Result<Vec<String>, EpistemicError> {
+    let mut normalized: Vec<String> = Vec::new();
+    for holder in holders {
+        let holder = non_blank(holder, "memory holder")?.trim().to_owned();
+        if !normalized.contains(&holder) {
+            normalized.push(holder);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Separator inside [`capture_dedupe_key`].
+///
+/// Every field of a bound key is length-prefixed, so a separator inside a scope
+/// value, a holder id or the content can never move a field boundary: no two
+/// different captures can derive the same key.
+const CAPTURE_IDENTITY_SEPARATOR: char = '\u{1f}';
+
+/// Length-prefixed, tagged rendering of one optional identity field.
+///
+/// `0` means absent and `{len}:{value}` means present, so an absent field and a
+/// present empty field never share an encoding.
+fn capture_identity_field(value: Option<&str>) -> String {
+    match value {
+        None => String::from("0"),
+        Some(value) => format!("{}:{}", value.len() + 1, value),
+    }
+}
+
+/// Length-prefixed, order-insensitive rendering of a visible-holder set.
+///
+/// The leading count fixes how many length-prefixed entries follow, so holder
+/// ids may contain any separator or comma without forking or merging a set.
+fn capture_identity_holders(visible_to_holders: &[String]) -> String {
+    let mut holders = visible_to_holders.to_vec();
+    holders.sort();
+    holders.dedup();
+    let mut encoded = format!("{}:", holders.len());
+    for holder in &holders {
+        encoded.push_str(&format!("{}:{}", holder.len(), holder));
+    }
+    encoded
+}
+
+/// The capture identity of a memory item: kind, normalized scope, holder,
+/// visible holders, and content.
+///
+/// Store-level dedupe uses this identity rather than content alone, because
+/// content alone is not an identity: the same sentence captured in another
+/// scope, by another holder, or with another visible-holder set is a different
+/// record, and a replay must never resolve to another capture's row.
+///
+/// A capture with no scope, no holder and no visible holders keeps the exact
+/// pre-scope `Kind|content` key, so a row written before scope binding existed
+/// still replays as itself instead of duplicating. That is safe because the
+/// store does not trust the key: it decodes the matching row and returns it only
+/// when [`MemoryItem::shares_capture_identity`] accepts the whole capture.
+/// Every bound capture uses the tagged, length-prefixed form, which can never
+/// equal a legacy key or another bound key.
+fn capture_dedupe_key(
+    kind: MemoryItemKind,
+    scope_key: Option<&str>,
+    holder_actor_id: Option<&str>,
+    visible_to_holders: &[String],
+    content: &str,
+) -> String {
+    let bound = scope_key.is_some() || holder_actor_id.is_some() || !visible_to_holders.is_empty();
+    if !bound {
+        return format!("{kind:?}|{content}");
+    }
+    format!(
+        "capture{sep}{kind:?}{sep}{scope}{sep}{holder}{sep}{holders}{sep}{len}:{content}",
+        sep = CAPTURE_IDENTITY_SEPARATOR,
+        scope = capture_identity_field(scope_key),
+        holder = capture_identity_field(holder_actor_id),
+        holders = capture_identity_holders(visible_to_holders),
+        len = content.len(),
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -825,6 +1036,35 @@ pub trait EpistemicRepository: Send + Sync {
         &self,
         query: &MemoryItemSearch,
     ) -> Result<Vec<MemoryItem>, EpistemicRepositoryError>;
+
+    /// Bounded scoped read of soft memory.
+    ///
+    /// The default implementation reuses `search_memory_items`, applies
+    /// [`memory_item_authorized`], and keeps one row beyond `limit` so `capped`
+    /// is honest without a second COUNT. A store may override this with a native
+    /// scoped query; the contract (authorized rows only, hard bound, disclosed
+    /// cap) is identical either way.
+    async fn search_memory_items_scoped(
+        &self,
+        query: &ScopedMemoryQuery,
+    ) -> Result<ScopedMemoryItems, EpistemicRepositoryError> {
+        let limit = query.limit.max(1);
+        let candidates = self
+            .search_memory_items(&MemoryItemSearch {
+                phrase: query.phrase.clone(),
+                include_archived: false,
+                limit: 0,
+            })
+            .await?;
+        let mut items: Vec<MemoryItem> = candidates
+            .into_iter()
+            .filter(|item| memory_item_authorized(item, &query.access))
+            .take(limit + 1)
+            .collect();
+        let capped = items.len() > limit;
+        items.truncate(limit);
+        Ok(ScopedMemoryItems { items, capped })
+    }
     async fn append_trace(&self, trace: Trace) -> Result<Trace, EpistemicRepositoryError>;
     async fn enqueue_proposal(
         &self,

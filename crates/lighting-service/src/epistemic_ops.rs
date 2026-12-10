@@ -1113,6 +1113,30 @@ impl EpistemicService {
             .map_err(map_repository_error)
     }
 
+    /// Capture one soft memory item.
+    ///
+    /// # Trust boundary
+    ///
+    /// This is a *native* service API. Its authority-bearing inputs —
+    /// `scope`, `holder_actor_id` and `visible_to_holders` — are trusted local
+    /// caller inputs, exactly like every other native `EpistemicService`
+    /// mutation: the trust boundary is the local process and the operator
+    /// running it, not the JSON body. Two consequences are deliberate and must
+    /// not be described as hosted enforcement:
+    ///
+    /// * the hosted MCP surface does not route here at all — `lighting-worker`
+    ///   depends on `lighting-core` and `lighting-store-d1`, never on
+    ///   `lighting-service`, so no network request can reach this method to
+    ///   spoof a holder, widen a grant or fall back to an unscoped read
+    ///   (`scoped_soft_memory_capture_identity` asserts that dependency
+    ///   absence);
+    /// * the hosted remember path binds actor and scope itself, from the
+    ///   authenticated principal (`principal.principal` plus the authorized
+    ///   `scope_hash` in its idempotency composite key), so it never accepts a
+    ///   caller-chosen holder.
+    ///
+    /// Reads, by contrast, are fail-closed even natively: an unscoped read
+    /// never substitutes for an unauthorized scoped read.
     pub async fn remember_soft(
         &self,
         request: MemoryItemRequest,
@@ -1125,14 +1149,28 @@ impl EpistemicService {
             originator_actor_id: request.originator_actor_id,
             transmitter_actor_id: request.transmitter_actor_id,
             holder_actor_id: request.holder_actor_id,
+            scope: request.scope,
+            visible_to_holders: request.visible_to_holders,
             salience: request.salience,
             created_at: Utc::now(),
         })
         .map_err(map_domain_error)?;
-        self.repo
+        // Store dedupe is capture identity, not content alone: verify that what
+        // came back is the capture this caller submitted, so a replay can never
+        // hand this caller another scope's or holder's record. A store that
+        // returns a different identity is refused rather than trusted.
+        let submitted = item.clone();
+        let stored = self
+            .repo
             .store_memory_item(item)
             .await
-            .map_err(map_repository_error)
+            .map_err(map_repository_error)?;
+        if !stored.shares_capture_identity(&submitted) {
+            return Err(EpistemicOperationError::Invalid(
+                "memory store returned a record with a different capture identity".to_owned(),
+            ));
+        }
+        Ok(stored)
     }
 
     pub async fn search_soft(
@@ -1339,6 +1377,27 @@ impl EpistemicService {
             .await
             .map_err(map_repository_error)?;
         let claims = self.hydrate_lineage_claims(&beliefs).await?;
+        // Soft memory is authorized by explicit scope binding and holder
+        // permission, never by lexical overlap. With no identified holder
+        // nothing is authorized: the read fails closed rather than falling back
+        // to the unscoped lane.
+        let (memories, soft_memory_capped) = match request.actor.as_ref() {
+            Some(actor) => {
+                let access = lighting_core::ScopedMemoryAccess::new(scope.clone(), actor.clone())
+                    .map_err(map_domain_error)?;
+                let scoped = self
+                    .repo
+                    .search_memory_items_scoped(&lighting_core::ScopedMemoryQuery {
+                        phrase: None,
+                        limit: item_budget,
+                        access,
+                    })
+                    .await
+                    .map_err(map_repository_error)?;
+                (scoped.items, scoped.capped)
+            }
+            None => (Vec::new(), false),
+        };
         let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
             EpistemicOperationError::Invalid("context ID could not be created".to_owned())
         })?;
@@ -1353,10 +1412,11 @@ impl EpistemicService {
             pack_id,
             created_at: Utc::now(),
             beliefs,
-            memories: Vec::new(),
+            memories,
             claims,
         })
         .pack;
+        pack.soft_memory_capped = soft_memory_capped;
         self.attach_sections(&mut pack).await?;
         let encoded = serde_json::to_string(&pack).map_err(|error| {
             EpistemicOperationError::Invalid(format!(
@@ -2031,6 +2091,7 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         shared_beliefs,
         legacy_beliefs,
         soft_memories: selected_memories,
+        soft_memory_capped: false,
         source_refs,
         episode_refs,
         sections: Vec::new(),
