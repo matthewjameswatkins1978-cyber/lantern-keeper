@@ -306,3 +306,78 @@ fn a_second_named_result_can_fit_as_handle_only_in_the_remaining_budget() {
     let preview = pack.items[1].preview();
     assert!(preview.text.is_empty() && preview.truncated);
 }
+
+#[test]
+fn imported_markdown_paths_match_basename_without_matching_directories() {
+    let db = open();
+    for (id, scope, title, date, archived) in [
+        (
+            "guide",
+            SCOPE,
+            "basic-memory/doctrine/Copper Heron — Workshop Guide.md",
+            OLD,
+            false,
+        ),
+        (
+            "other",
+            SCOPE,
+            "basic-memory/doctrine/Copper Heron — Supplement.md",
+            NEW,
+            false,
+        ),
+        (
+            "directory",
+            SCOPE,
+            "basic-memory/Copper Heron: Directory/Unrelated.md",
+            NEW,
+            false,
+        ),
+        (
+            "outside",
+            "outside",
+            "basic-memory/Copper Heron — Workshop Guide.md",
+            NEW,
+            false,
+        ),
+        (
+            "archived",
+            SCOPE,
+            "basic-memory/Copper Heron — Workshop Guide.md",
+            NEW,
+            true,
+        ),
+    ] {
+        note(
+            &db,
+            id,
+            scope,
+            title,
+            "Body unrelated to the title.",
+            date,
+            archived,
+        );
+    }
+    let full = read(
+        &db,
+        search_note_titles(SCOPE, "Copper Heron: Workshop Guide", None),
+    );
+    assert_eq!(full.len(), 1);
+    assert_eq!(full[0].id, "guide");
+    assert_eq!(full[0].content, "Body unrelated to the title.");
+    let short = read(&db, search_note_titles(SCOPE, "Copper Heron", None));
+    assert_eq!(
+        short.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["other", "guide"]
+    );
+    let window = RecordedWindow {
+        after: Some(AFTER.into()),
+        before: None,
+    };
+    assert!(
+        read(
+            &db,
+            search_note_titles(SCOPE, "Copper Heron: Workshop Guide", Some(&window))
+        )
+        .is_empty()
+    );
+}
