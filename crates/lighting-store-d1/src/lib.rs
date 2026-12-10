@@ -35,6 +35,11 @@ pub const REMEMBER_SCHEMA_SQL: &str = include_str!("../migrations/0002_hosted_re
 
 pub const REMEMBER_ATTR_SCHEMA_SQL: &str = include_str!("../migrations/0003_hosted_actor.sql");
 
+/// LK-12A explicit source-alias migration (additive). Tests apply it;
+/// deployment applies 0005 after the already-deployed migrations. Applying
+/// the schema creates no alias rows and grants nothing.
+pub const SOURCE_ALIAS_SCHEMA_SQL: &str = include_str!("../migrations/0005_source_alias.sql");
+
 /// Hard bound on candidates returned by a scoped read (v1.1: <=128 total).
 pub const MAX_CANDIDATES: usize = 128;
 
@@ -629,6 +634,83 @@ pub fn search_note_titles(
          ORDER BY (title = ?{cue_index} COLLATE NOCASE) DESC,
                   source_time DESC, created_at DESC, id ASC LIMIT ?"
     ));
+    params.push(SqlValue::Integer(MAX_TITLE_CANDIDATES as i64));
+    SqlStatement::new(sql, params)
+}
+
+/// Canonical form for an explicit alias: Unicode lowercase with every
+/// whitespace run collapsed to one space and edges trimmed. This is an
+/// exact-equality key, not a fuzzy or substring match: dropped accents,
+/// substituted letters, or reordered words are different keys. Welsh and
+/// English names normalize through the same rule; no transliteration is
+/// invented.
+pub fn normalize_alias(alias: &str) -> String {
+    alias
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Register one explicit alias for a source inside one scope. Registration
+/// is idempotent (`INSERT OR IGNORE` on the composite key) and creates no
+/// authority: it only makes this exact normalized name resolvable later.
+/// An alias that normalizes to empty registers nothing.
+pub fn register_source_alias(
+    scope_hash: &str,
+    alias: &str,
+    source_id: &str,
+    created_at: &str,
+) -> SqlStatement {
+    let alias_norm = normalize_alias(alias);
+    if alias_norm.is_empty() {
+        return SqlStatement::new(
+            "INSERT OR IGNORE INTO source_alias (scope_hash, alias_norm, source_id, created_at) SELECT ?1, ?2, ?3, ?4 WHERE 0",
+            vec![
+                scope_hash.into(),
+                alias_norm.into(),
+                source_id.into(),
+                created_at.into(),
+            ],
+        );
+    }
+    SqlStatement::new(
+        "INSERT OR IGNORE INTO source_alias (scope_hash, alias_norm, source_id, created_at) VALUES (?, ?, ?, ?)",
+        vec![
+            scope_hash.into(),
+            alias_norm.into(),
+            source_id.into(),
+            created_at.into(),
+        ],
+    )
+}
+
+/// Resolve an explicit alias inside the authorised scope: an indexed
+/// exact-equality point lookup on `source_alias`, joined to the scoped
+/// note projection. It never scans source titles or note bodies, never
+/// crosses scope (alias scope, note scope, and caller scope must agree),
+/// and returns every in-scope source the alias points at — capped at
+/// [`MAX_TITLE_CANDIDATES`], newest first only as a display order, never
+/// as a canonicality claim. More than one row is ambiguity the caller
+/// must disclose, not a version to pick silently.
+pub fn search_note_aliases(
+    scope_hash: &str,
+    alias: &str,
+    window: Option<&RecordedWindow>,
+) -> SqlStatement {
+    let alias_norm = normalize_alias(alias);
+    if alias_norm.is_empty() {
+        return SqlStatement::new(
+            "SELECT id, content, created_at, source_id FROM memory_item WHERE 0",
+            vec![],
+        );
+    }
+    let mut sql = String::from(
+        "SELECT m.id, m.content, m.created_at, m.source_id FROM source_alias a INNER JOIN memory_item m ON m.source_id = a.source_id WHERE a.scope_hash = ? AND a.alias_norm = ? AND m.scope_hash = a.scope_hash AND m.archived = 0 AND m.kind = 'note'",
+    );
+    let mut params = vec![scope_hash.into(), alias_norm.into()];
+    push_window(&mut sql, &mut params, "m.created_at", window);
+    sql.push_str(" ORDER BY m.created_at DESC, m.id ASC LIMIT ?");
     params.push(SqlValue::Integer(MAX_TITLE_CANDIDATES as i64));
     SqlStatement::new(sql, params)
 }

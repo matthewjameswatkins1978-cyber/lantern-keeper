@@ -4,10 +4,12 @@ use lantern_mcp_core::{
 };
 use lighting_store_d1::{
     MAX_CANDIDATES, MAX_TITLE_CANDIDATES, REMEMBER_ATTR_SCHEMA_SQL, REMEMBER_SCHEMA_SQL,
-    RecordedWindow, SCHEMA_SQL, SqlStatement, SqlValue, note_by_source_id, search_memory_notes,
+    RecordedWindow, SCHEMA_SQL, SOURCE_ALIAS_SCHEMA_SQL, SqlStatement, SqlValue, normalize_alias,
+    note_by_source_id, register_source_alias, search_memory_notes, search_note_aliases,
     search_note_titles,
 };
 use rusqlite::{Connection, params, params_from_iter, types::Value};
+use std::time::Instant;
 
 const SCOPE: &str = "workshop";
 const TITLE: &str = "Copper Heron";
@@ -17,7 +19,12 @@ const AFTER: &str = "2026-10-31T00:00:00.000000000Z";
 
 fn open() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    for schema in [SCHEMA_SQL, REMEMBER_SCHEMA_SQL, REMEMBER_ATTR_SCHEMA_SQL] {
+    for schema in [
+        SCHEMA_SQL,
+        REMEMBER_SCHEMA_SQL,
+        REMEMBER_ATTR_SCHEMA_SQL,
+        SOURCE_ALIAS_SCHEMA_SQL,
+    ] {
         db.execute_batch(schema).unwrap();
     }
     db
@@ -65,6 +72,33 @@ fn read(db: &Connection, query: SqlStatement) -> Vec<RecallCandidate> {
         })
         .unwrap()
         .map(Result::unwrap)
+        .collect()
+}
+
+fn run(db: &Connection, statement: SqlStatement) {
+    let bindings = statement.params.into_iter().map(|value| match value {
+        SqlValue::Text(x) => Value::Text(x),
+        SqlValue::Integer(x) => Value::Integer(x),
+        SqlValue::Real(x) => Value::Real(x),
+        SqlValue::Null => Value::Null,
+    });
+    db.execute(&statement.sql, params_from_iter(bindings))
+        .unwrap();
+}
+
+fn alias(db: &Connection, scope: &str, name: &str, source_id: &str) {
+    run(db, register_source_alias(scope, name, source_id, NEW));
+}
+
+fn alias_ids(
+    db: &Connection,
+    scope: &str,
+    name: &str,
+    window: Option<&RecordedWindow>,
+) -> Vec<String> {
+    read(db, search_note_aliases(scope, name, window))
+        .into_iter()
+        .map(|x| x.id)
         .collect()
 }
 
@@ -379,5 +413,224 @@ fn imported_markdown_paths_match_basename_without_matching_directories() {
             search_note_titles(SCOPE, "Copper Heron: Workshop Guide", Some(&window))
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn explicit_alias_finds_older_canonical_behind_broad_cap_without_body_overlap() {
+    let db = open();
+    let canonical = format!(
+        "# Copper Heron — Workshop Guide\n\n{}",
+        "The original guide. ".repeat(1600)
+    );
+    note(
+        &db,
+        "guide",
+        SCOPE,
+        "Copper Heron — Workshop Guide",
+        &canonical,
+        OLD,
+        false,
+    );
+    for i in 0..MAX_CANDIDATES + 12 {
+        note(
+            &db,
+            &format!("mention-{i:03}"),
+            SCOPE,
+            "Meeting notes",
+            "A short note that never carries either alias.",
+            NEW,
+            false,
+        );
+    }
+    // Two explicit names for the same source: English and Welsh.
+    alias(&db, SCOPE, "Copper Heron Doctrine", "source-guide");
+    alias(&db, SCOPE, "Doctrinaeth yr Eryr Copr", "source-guide");
+    alias(&db, SCOPE, "Copper Heron Doctrine", "source-guide"); // idempotent
+
+    for cue in ["copper heron doctrine", "DOCTRINAETH  YR ERYR COPR"] {
+        let found = read(&db, search_note_aliases(SCOPE, cue, None));
+        assert_eq!(found.len(), 1, "cue {cue}");
+        assert_eq!(found[0].id, "guide");
+        assert_eq!(found[0].content, canonical);
+        assert_eq!(found[0].source_id.as_deref(), Some("source-guide"));
+        let ranked = rank_recall_with_named(vec![], found.clone(), NamedRecallMatch::Alias, cue);
+        assert_eq!(ranked[0].named_match, Some(NamedRecallMatch::Alias));
+        let pack = assemble_context_with_named(vec![], found, NamedRecallMatch::Alias, cue, 1, 128);
+        assert_eq!(pack.items.len(), 1);
+        // The pack itself is not cut (one named item fits whole); the
+        // item's own preview is what the 128-token budget truncates.
+        assert!(pack.estimated_tokens <= 128 && !pack.truncated);
+        let preview = pack.items[0].preview();
+        assert!(preview.truncated && canonical.starts_with(&preview.text));
+        assert_eq!(
+            pack.items[0].candidate.source_id.as_deref(),
+            Some("source-guide")
+        );
+    }
+    // A near-miss is a different key: aliases are exact, never fuzzy.
+    assert!(alias_ids(&db, SCOPE, "Copper Heron Doctrin", None).is_empty());
+    assert!(alias_ids(&db, SCOPE, "Heron Copper Doctrine", None).is_empty());
+}
+
+#[test]
+fn alias_collision_returns_every_in_scope_match_and_never_leaks_scope() {
+    let db = open();
+    for (id, scope, title, date, archived) in [
+        ("old", SCOPE, "First Version", OLD, false),
+        ("new", SCOPE, "Second Version", NEW, false),
+        ("outside", "outside", "Outside Version", NEW, false),
+        ("archived", SCOPE, "Archived Version", NEW, true),
+    ] {
+        note(
+            &db,
+            id,
+            scope,
+            title,
+            "Body carries no alias text.",
+            date,
+            archived,
+        );
+    }
+    alias(&db, SCOPE, "Workshop Doctrine", "source-old");
+    alias(&db, SCOPE, "Workshop Doctrine", "source-new");
+    alias(&db, SCOPE, "Workshop Doctrine", "source-archived");
+    alias(&db, "outside", "Workshop Doctrine", "source-outside");
+
+    // Collision: both live in-scope matches survive, tagged Alias. Newest
+    // first is display order only; neither is dropped or crowned canonical.
+    let found = read(&db, search_note_aliases(SCOPE, "workshop doctrine", None));
+    assert_eq!(
+        found.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        ["new", "old"]
+    );
+    let ranked =
+        rank_recall_with_named(vec![], found, NamedRecallMatch::Alias, "workshop doctrine");
+    assert_eq!(ranked.len(), 2);
+    assert!(
+        ranked
+            .iter()
+            .all(|r| r.named_match == Some(NamedRecallMatch::Alias))
+    );
+
+    // Scope confinement both ways, wrong-scope and archive controls.
+    assert_eq!(
+        alias_ids(&db, "outside", "Workshop Doctrine", None),
+        ["outside"]
+    );
+    assert!(alias_ids(&db, "nowhere", "Workshop Doctrine", None).is_empty());
+    assert!(alias_ids(&db, SCOPE, "No Such Alias", None).is_empty());
+    let window = RecordedWindow {
+        after: Some(AFTER.into()),
+        before: None,
+    };
+    assert_eq!(
+        alias_ids(&db, SCOPE, "Workshop Doctrine", Some(&window)),
+        ["new"]
+    );
+}
+
+#[test]
+fn alias_normalization_is_unicode_lowercase_and_whitespace_only() {
+    assert_eq!(
+        normalize_alias("  Deddf   Hawliau Ŵales "),
+        "deddf hawliau ŵales"
+    );
+    assert_eq!(normalize_alias("COPPER\tHERON"), "copper heron");
+    assert_eq!(normalize_alias("   "), "");
+
+    let db = open();
+    note(
+        &db,
+        "act",
+        SCOPE,
+        "Deddf Hawliau Ŵales",
+        "The Act text.",
+        OLD,
+        false,
+    );
+    alias(&db, SCOPE, "Deddf Hawliau Ŵales", "source-act");
+    assert_eq!(alias_ids(&db, SCOPE, "deddf  hawliau ŵales", None), ["act"]);
+    assert_eq!(alias_ids(&db, SCOPE, "DEDDF HAWLIAU ŴALES", None), ["act"]);
+    // Accents are identity, not decoration: dropping ŵ is a different key.
+    assert!(alias_ids(&db, SCOPE, "deddf hawliau wales", None).is_empty());
+    // Empty alias registers nothing and resolves nothing.
+    alias(&db, SCOPE, "   ", "source-act");
+    assert!(alias_ids(&db, SCOPE, "", None).is_empty());
+    assert!(alias_ids(&db, SCOPE, "   ", None).is_empty());
+}
+
+#[test]
+fn alias_lookup_is_an_indexed_point_read_not_a_corpus_scan() {
+    let db = open();
+    note(
+        &db,
+        "guide",
+        SCOPE,
+        "Copper Heron — Workshop Guide",
+        "Body.",
+        OLD,
+        false,
+    );
+    alias(&db, SCOPE, "Copper Heron Doctrine", "source-guide");
+    for i in 0..2000 {
+        note(
+            &db,
+            &format!("filler-{i:04}"),
+            SCOPE,
+            "Filler title",
+            "Filler body about many unrelated workshop matters.",
+            NEW,
+            false,
+        );
+        alias(
+            &db,
+            SCOPE,
+            &format!("Filler Alias {i}"),
+            &format!("source-filler-{i:04}"),
+        );
+    }
+    let statement = search_note_aliases(SCOPE, "copper heron doctrine", None);
+    let mut plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", statement.sql))
+        .unwrap();
+    let bindings = statement
+        .params
+        .iter()
+        .map(|value| match value {
+            SqlValue::Text(x) => Value::Text(x.clone()),
+            SqlValue::Integer(x) => Value::Integer(*x),
+            SqlValue::Real(x) => Value::Real(*x),
+            SqlValue::Null => Value::Null,
+        })
+        .collect::<Vec<_>>();
+    let details = plan
+        .query_map(params_from_iter(bindings), |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    eprintln!("alias query plan: {details:?}");
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("SEARCH a USING") && d.contains("source_alias")),
+        "alias lookup must SEARCH via the alias index, got {details:?}"
+    );
+    assert!(
+        !details.iter().any(|d| d.starts_with("SCAN")),
+        "alias lookup must not scan any table, got {details:?}"
+    );
+    let started = Instant::now();
+    let found = read(
+        &db,
+        search_note_aliases(SCOPE, "copper heron doctrine", None),
+    );
+    let elapsed = started.elapsed();
+    eprintln!("alias lookup over 2000 notes + 2000 aliases: {elapsed:?}");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "guide");
+    assert!(
+        elapsed.as_millis() < 1000,
+        "point lookup took {elapsed:?} over a 2000-note corpus"
     );
 }

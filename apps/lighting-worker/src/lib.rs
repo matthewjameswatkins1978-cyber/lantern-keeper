@@ -411,6 +411,8 @@ async fn call_tool(
                 "truncated": candidate_count > results.len(),
                 "lanes_capped": capped,
                 "fuzzy_fallback": fuzzy_fallback,
+                "named_candidates": rows.named.len(),
+                "named_ambiguous": rows.named.len() > 1,
                 "ranking": rows.ranking(),
                 "lanes": rows.lanes(),
                 "scope_hash": scope_hash
@@ -485,6 +487,8 @@ async fn call_tool(
                 "fuzzy_fallback": fuzzy_fallback,
                 "recorded_after": args.window.as_ref().and_then(|w| w.after.clone()),
                 "recorded_before": args.window.as_ref().and_then(|w| w.before.clone()),
+                "named_candidates": rows.named.len(),
+                "named_ambiguous": rows.named.len() > 1,
                 "ranking": rows.ranking(),
                 "lanes": rows.lanes(),
                 "scope_hash": scope_hash
@@ -651,13 +655,18 @@ struct HostedRecallRows {
 impl HostedRecallRows {
     fn capped(&self) -> bool {
         lanes_capped(&self.beliefs, &self.notes)
-            || (self.matched_by == NamedRecallMatch::Title
-                && self.named.len() >= store::MAX_TITLE_CANDIDATES)
+            || (matches!(
+                self.matched_by,
+                NamedRecallMatch::Title | NamedRecallMatch::Alias
+            ) && self.named.len() >= store::MAX_TITLE_CANDIDATES)
     }
 
     fn ranking(&self) -> &'static str {
         match self.matched_by {
             NamedRecallMatch::SourceId => "exact source ID in the requested scope",
+            NamedRecallMatch::Alias => {
+                "explicit source alias in the requested scope; multiple matches are ambiguous and newest-first is not canonicality"
+            }
             NamedRecallMatch::Title => {
                 "bounded scoped title matches and token overlap (not native compile_select parity)"
             }
@@ -667,6 +676,7 @@ impl HostedRecallRows {
     fn lanes(&self) -> &[&str] {
         match self.matched_by {
             NamedRecallMatch::SourceId => &["source-id"],
+            NamedRecallMatch::Alias => &["source-alias"],
             NamedRecallMatch::Title => &["typed-belief", "ordinary-note", "source-title"],
         }
     }
@@ -674,6 +684,9 @@ impl HostedRecallRows {
 
 /// The caller has already authorised this exact scope. A complete source ID
 /// uses one scoped read and never falls back to body matches for that handle.
+/// Precedence is SourceId > Alias > Title: an explicit alias hit is likewise
+/// the whole named lane, so a registered name never competes with body or
+/// title guesses.
 async fn read_primary_recall(
     env: &Env,
     scope_hash: &str,
@@ -687,6 +700,31 @@ async fn read_primary_recall(
             named: d1_rows(env, &store::note_by_source_id(scope_hash, &id, window)).await?,
             matched_by: NamedRecallMatch::SourceId,
         });
+    }
+    // Explicit alias next: an exact, in-scope pointer. One indexed point
+    // lookup (no title/body scan); a hit is the whole named lane — no body
+    // lanes and no title read. Any token count is eligible because the
+    // match is exact equality, unlike the token-gated title cue below.
+    let alias_cue = query
+        .trim()
+        .trim_matches('"')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !alias_cue.is_empty() && alias_cue.chars().count() <= 120 {
+        let aliases = d1_rows(
+            env,
+            &store::search_note_aliases(scope_hash, &alias_cue, window),
+        )
+        .await?;
+        if !aliases.is_empty() {
+            return Ok(HostedRecallRows {
+                beliefs: Vec::new(),
+                notes: Vec::new(),
+                named: aliases,
+                matched_by: NamedRecallMatch::Alias,
+            });
+        }
     }
     let patterns = query_patterns(query);
     let beliefs = d1_rows(
@@ -766,6 +804,7 @@ fn recall_item_json(scored: &ScoredRecall) -> Value {
         let reason = match matched_by {
             NamedRecallMatch::Title => "literal-source-title",
             NamedRecallMatch::SourceId => "exact-source-id",
+            NamedRecallMatch::Alias => "explicit-source-alias",
         };
         reasons.insert(0, reason.to_owned());
     }
