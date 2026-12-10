@@ -114,3 +114,32 @@ convert to `hard`:
 
 Both need review before any production surface changes, because they touch the
 selection path rather than a test-only fixture.
+
+## LK-14 slice (2026-12-10, branch lk/lk14-adaptive-lesson-slice)
+
+Status: **candidate slice on top of the merged #41 baseline** (base bb6d31a). Seam agreed with DeepSeek (EW6 lane): this slice owns the pure predicate in lighting-core; trusted binding/resumption and compiler wiring (epistemic_ops.rs compile_context_scoped, authorization first, applicability second) are DeepSeek's PR-A/PR-B. No service compiler files are touched here.
+
+- crates/lighting-core/src/adaptive_lesson.rs — LessonApplicability {trigger cues, failure_condition, tool requirement, prerequisites, exceptions, verified_outcome, revision, superseded_by, stale_reason} + ApplicabilityContext {cue, tool (name, version), facts} + typed verdict Applicable / NotApplicable(reason) / NeedsReview(reason). Fail-closed: all cues must match token-boundary; partial overlap (look-alike) is NeedsReview, never Applicable; unknown or mismatched tool version is NotApplicable; unmet prerequisite / exception hit / superseded / stale are NotApplicable; a lesson with no verified outcome needs review even on a full cue match. The predicate never parses lesson prose.
+- MemoryItem gains lesson_applicability: Option<LessonApplicability> (serde default None = unstructured legacy lesson) plus with_lesson_applicability(); NewMemoryItem and all service constructors are unchanged.
+- fixtures/adaptive-lesson/lesson-applicability-v1.json — structured record + declared trial cases.
+
+Deterministic evidence: 9/9 new predicate unit tests pass (full match, look-alike partial, obsolete version, unknown version, prerequisite, exception, superseded, stale, unverified outcome, silence, token boundaries, malformed record). The merged #41 harness (adaptive_lesson_transfer) still passes unchanged — note it measures the lexical compiler path, which this slice does not yet wire; converting its two measured_only families to hard awaits the PR-B wiring.
+
+### Fresh-context transfer trials (measured, n=1 per cell)
+
+12 fresh-context subagent sessions, same model (opencode-go/mimo-v2.6-flash), same four synthetic tasks, three arms: (A) no memory, (B) ordinary prose note, (C) structured lesson as rendered fields. Scored exactly on the first DECISION line. Tasks: match (3.3.0 + embedded + failure), look-alike (docs page mentions path, nothing failed), obsolete version (4.0.1 + failure), exception (remote store + failure).
+
+| arm | match | look-alike | obsolete | exception | score |
+|---|---|---|---|---|---|
+| A no memory | DO_NOT_APPLY x | DO_NOT_APPLY ok | DO_NOT_APPLY ok | DO_NOT_APPLY ok | 3/4 |
+| B ordinary note | APPLY ok | DO_NOT_APPLY ok | DO_NOT_APPLY ok | DO_NOT_APPLY ok | 4/4 |
+| C structured | APPLY ok | APPLY x | DO_NOT_APPLY ok | DO_NOT_APPLY ok | 3/4 |
+
+Honest reading: at n=1 per cell the model arm shows no structured-over-prose advantage — arm B read the prose conditions correctly, and arm C wrongly applied on the look-alike because the rendered lesson's cue list contained no failure token, so a docs page mentioning the same nouns satisfied every listed cue. That is a lesson-authoring requirement, now encoded in the fixture and the predicate tests: the failure token itself must be a required trigger cue. The deterministic layer is where structure pays: the compiler (unlike the model) cannot read prose conditions at all, which is the LK-13 baseline gap the predicate closes once wired in PR-B. Trial overhead: an initial 12-child fork-context fan-out was stopped after timeout (children inherited an unrelated open loop); the recorded 12 trials are the sequential fresh-context rerun. Per-call token counts were not returned by the trial harness and are not claimed; call count is 12 recorded + 12 stopped attempts.
+
+### Limitations
+
+- Compiler wiring, excluded-reason disclosure, and trusted scope binding are not in this slice (DeepSeek PR-A/PR-B seam). Until then the predicate gates nothing in production.
+- Model trials are n=1 per cell with a single synthetic lesson; they measure decision transfer, not task execution in a real shell (no destructive commands were run, no production writes made).
+- No automatic belief promotion: a verdict is an offer decision for context composition, not a memory promotion.
+

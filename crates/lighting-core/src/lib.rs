@@ -10,6 +10,7 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod adaptive_lesson;
 pub mod authority;
 pub mod bounded;
 pub mod bridge_intent;
@@ -24,6 +25,10 @@ pub mod source;
 pub mod source_outline;
 pub mod write_envelope;
 
+pub use adaptive_lesson::{
+    ApplicabilityContext, ApplicabilityVerdict, LessonApplicability, LessonApplicabilityError,
+    NeedsReviewReason, NotApplicableReason, ToolRequirement,
+};
 pub use authority::{
     AuthenticationClass, AuthorityCheck, AuthorityDecision, AuthorityError, AuthorityGrant,
     AuthorityLedger, AuthorityRequest, AuthorityRevocation, AuthorityScope, DenyReason, Principal,

@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::adaptive_lesson::LessonApplicability;
 use crate::{
     BeliefId, BeliefRevisionId, ClaimId, ContextPackId, MemoryItemId, ProposalId, TraceId,
 };
@@ -404,6 +405,10 @@ pub struct MemoryItem {
     pub archived: bool,
     pub created_at: DateTime<Utc>,
     pub dedupe_key: String,
+    /// Structured lesson applicability (LK-14). None = unstructured legacy
+    /// lesson; the predicate in daptive_lesson is not consulted.
+    #[serde(default)]
+    pub lesson_applicability: Option<LessonApplicability>,
 }
 
 impl MemoryItem {
@@ -428,7 +433,15 @@ impl MemoryItem {
             archived: false,
             created_at: input.created_at,
             dedupe_key,
+            lesson_applicability: None,
         })
+    }
+
+    /// Attach structured lesson applicability (LK-14). Service wiring that
+    /// reads it lands separately; None keeps legacy behaviour.
+    pub fn with_lesson_applicability(mut self, applicability: Option<LessonApplicability>) -> Self {
+        self.lesson_applicability = applicability;
+        self
     }
 }
 

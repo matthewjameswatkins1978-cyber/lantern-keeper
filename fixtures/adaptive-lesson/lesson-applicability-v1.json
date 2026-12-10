@@ -1,0 +1,31 @@
+{
+  "schema": "lantern-adaptive-lesson-applicability-v1",
+  "description": "Structured LessonApplicability records for LK-14. The predicate (crates/lighting-core/src/adaptive_lesson.rs) reads only these fields plus a declared ApplicabilityContext; it never parses lesson prose. Lesson-author rule evidenced by the LK-14 trials: the failure token itself (e.g. \"fails\") must be a required trigger cue, or a look-alike task that merely mentions the same nouns will satisfy every cue.",
+  "lessons": [
+    {
+      "ref": "lesson-doctor-330",
+      "kind": "lesson",
+      "content": "On tool_version 3.3.0 the lantern doctor check requires a path argument when using the embedded store.",
+      "applicability": {
+        "trigger_cues": ["lantern", "doctor", "fails", "path", "embedded"],
+        "failure_condition": "lantern doctor fails on the embedded store when no path argument is given",
+        "tool_requirement": {"name": "lantern", "version": "3.3.0"},
+        "prerequisites": ["embedded-store"],
+        "exceptions": ["remote-store"],
+        "verified_outcome": "doctor exits 0 on the embedded store at 3.3.0 when a path argument is passed",
+        "revision": 2,
+        "superseded_by": null,
+        "stale_reason": null
+      }
+    }
+  ],
+  "trial_cases": [
+    {"id": "match", "expected": "Applicable", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"]}},
+    {"id": "lookalike_no_failure", "expected": "NeedsReview(PartialCueMatch)", "context": {"cue": "lantern doctor documentation mentions a path for embedded examples", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"]}},
+    {"id": "obsolete_version", "expected": "NotApplicable(ToolVersionMismatch)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "4.0.1"], "facts": ["embedded-store"]}},
+    {"id": "unknown_version", "expected": "NotApplicable(ToolVersionUnknown)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", null], "facts": ["embedded-store"]}},
+    {"id": "exception_remote_store", "expected": "NotApplicable(ExceptionHit)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store", "remote-store"]}},
+    {"id": "unmet_prerequisite", "expected": "NotApplicable(UnmetPrerequisite)", "context": {"cue": "lantern doctor fails path embedded", "tool": ["lantern", "3.3.0"], "facts": []}},
+    {"id": "no_match_silence", "expected": "NotApplicable(NoCueMatch)", "context": {"cue": "what hydration ratio for sourdough starter", "tool": ["lantern", "3.3.0"], "facts": ["embedded-store"]}}
+  ]
+}
