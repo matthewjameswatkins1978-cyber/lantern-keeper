@@ -318,7 +318,28 @@ impl LessonApplicability {
     /// every trigger cue present, a recorded verified outcome, and an
     /// attributable evidence link for that outcome.
     pub fn assess(&self, context: &ApplicabilityContext<'_>) -> ApplicabilityVerdict {
-        if context.task_cue.len() > MAX_CONTEXT_CUE_LEN || context.facts.len() > MAX_CONTEXT_FACTS {
+        // Bound every caller-supplied field by length BEFORE any
+        // normalization or cloning, so oversized inputs cannot cause
+        // unbounded work or be echoed into verdicts/reasons.
+        let context_bounded = context.task_cue.len() <= MAX_CONTEXT_CUE_LEN
+            && context.facts.len() <= MAX_CONTEXT_FACTS
+            && context.facts.iter().all(|fact| fact.len() <= MAX_FACT_LEN)
+            && context
+                .tool
+                .map(|(name, version)| {
+                    name.len() <= MAX_TOOL_NAME_LEN
+                        && version.is_none_or(|v| v.len() <= MAX_TOOL_VERSION_LEN)
+                })
+                .unwrap_or(true)
+            && context
+                .observed_failure
+                .is_none_or(|code| code.len() <= MAX_FAILURE_CODE_LEN);
+        if !context_bounded {
+            return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
+                detail: "context exceeds bounded metadata limits".into(),
+            });
+        }
+        if false {
             return ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability {
                 detail: "context exceeds bounded metadata limits".into(),
             });
@@ -817,6 +838,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oversized_context_inputs_fail_closed_before_normalization() {
+        let lesson = doctor_lesson();
+        let long = "x".repeat(4096);
+        let verdict = lesson.assess(&context(
+            "lantern doctor fails path embedded",
+            Some(("lantern", Some("3.3.0"))),
+            &[long.as_str()],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability { .. })
+        ));
+        let verdict = lesson.assess(&context(
+            "lantern doctor fails path embedded",
+            Some((long.as_str(), Some("3.3.0"))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability { .. })
+        ));
+        let verdict = lesson.assess(&context(
+            "lantern doctor fails path embedded",
+            Some(("lantern", Some(long.as_str()))),
+            &["embedded-store"],
+        ));
+        assert!(matches!(
+            verdict,
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability { .. })
+        ));
+        let ctx = ApplicabilityContext {
+            task_cue: "lantern doctor fails path embedded",
+            tool: Some(("lantern", Some("3.3.0"))),
+            facts: &["embedded-store"],
+            observed_failure: Some(long.as_str()),
+        };
+        assert!(matches!(
+            lesson.assess(&ctx),
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::InvalidApplicability { .. })
+        ));
+    }
     #[test]
     fn legacy_records_without_new_fields_roundtrip_and_fail_closed() {
         // A pre-gate serialized record: no required_failure, no
