@@ -111,6 +111,14 @@ def main() -> int:
         failures.append("steward-only access tools leaked into the non-steward expectation")
 
     proof = workflow_step_run("MCP health")
+    if "initialize attempt=" not in proof or "error_code=" not in proof:
+        failures.append("the initialize step prints no redacted diagnostics (protocol/name/version/error_code)")
+    if "mcp_status" not in proof or "transport=failure" not in proof or "last_shape" not in proof:
+        failures.append("the initialize wait does not capture transport failures or label exhaustion shape")
+    if "seq 1 12" not in proof:
+        failures.append("the initialize step has no bounded propagation wait")
+    if ".result.serverInfo.version == $version" not in proof:
+        failures.append("the exact server-version assertion was weakened or removed")
     if "length == 8" in proof:
         failures.append("the proof step still asserts the stale tools/list length of 8")
     if "EXPECTED_TOOLS" not in proof:
