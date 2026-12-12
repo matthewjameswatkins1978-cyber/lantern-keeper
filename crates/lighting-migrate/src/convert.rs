@@ -728,6 +728,9 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
         "trace" => &["id", "payload", "created_at"],
         "memory_item" => &[
             "id",
+            // Read by transform_memory_item for the native `kind`, so its absence here was a
+            // false `unmodelled_column:kind` warning on every memory row (Ember F-A4b).
+            "kind",
             "payload",
             "content",
             "archived",
@@ -895,6 +898,15 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
                 // owner the host never recorded. It is counted here so the loss is explicit
                 // rather than silent.
                 warnings.push("holder_absent_scoped_reads_excluded");
+            } else {
+                // The scoped read filters on this COLUMN. A holder that exists only inside the
+                // payload can never match `holder_actor_id = $holder`, so the converted row is
+                // unreachable while looking perfectly converted (Ember F-A4) - the same
+                // payload-versus-column mistake as scope_key, in the opposite direction.
+                object.insert(
+                    "holder_actor_id".to_owned(),
+                    decoded["holder_actor_id"].clone(),
+                );
             }
             warnings.push("dedupe_key_synthesized");
         }
