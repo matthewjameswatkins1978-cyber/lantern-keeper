@@ -74,6 +74,63 @@ for(const l of logs){
 const changed=compile(parse(source.with(1,source[1].replace('to empty','to spent'))));
 console.log('stale mismatches',logs.filter(l=>lookup(l)!==lookup(l,changed)).length);
 assert.notEqual(lookup([0,1,0]),lookup([0,1,0],changed));
+// Independent consumer: compare the delivered artifact to the current
+// local interpretation, including all reachable future observations.
+function accept(input,local){
+  if(!input || !Array.isArray(input.edges)||!Array.isArray(input.yes)||
+      !Array.isArray(input.symbols)||input.symbols.length!==events.length||
+      input.symbols.some((x,i)=>x!==events[i])||
+      input.edges.length<1||input.edges.length>36||
+      input.edges.length!==input.yes.length) return {reason:'shape'};
+  for(let i=0;i<input.edges.length;i++){
+    const row=input.edges[i];
+    if(!Array.isArray(row)||row.length!==events.length||typeof input.yes[i]!=='boolean'||
+       !Array.from(row).every(x=>Number.isInteger(x)&&x>=0&&x<input.edges.length))
+      return {reason:'shape'};
+  }
+  const queue=[[initial(),0,[]]], seen=new Set();
+  for(const [s,q,path] of queue){
+    const id=[s.status,s.mode,q].join('/');
+    if(seen.has(id)) continue;
+    seen.add(id);
+    if(input.yes[q]!==permits(s)) return {reason:'meaning',path};
+    for(const [i,e] of events.entries())
+      queue.push([execute({...s},local.get(e)),input.edges[q][i],[...path,e]]);
+  }
+  return {reason:'equal',pairs:seen.size};
+}
+const packet=JSON.parse(JSON.stringify({...machine,symbols:events}));
+assert.equal(accept(packet,parse(source.slice().reverse())).reason,'equal');
+const drift=parse(source.with(1,source[1].replace('to empty','to spent')));
+assert.deepEqual(accept(packet,drift).path,['grant','cancel','grant']);
+assert.equal(accept({...packet,symbols:events.slice().reverse()},rules).reason,'shape');
+assert.equal(accept({...packet,yes:[]},rules).reason,'shape');
+let differing=0,equivalent=0;
+for(let q=0;q<packet.edges.length;q++) for(let e=0;e<6;e++)
+  for(let r=0;r<packet.edges.length;r++){
+    if(packet.edges[q][e]===r) continue;
+    const other=structuredClone(packet);
+    other.edges[q][e]=r;
+    const result=accept(other,rules);
+    if(result.reason==='equal') equivalent++;
+    else {
+      differing++;
+      const log=result.path.map(x=>events.indexOf(x));
+      assert.notEqual(lookup(log,other),native(log));
+    }
+  }
+console.log('single-edge mutations differing / equivalent',differing,equivalent);
+const wire=JSON.stringify(packet);
+const times=[];
+for(let round=0;round<9;round++){
+  const t=performance.now();
+  for(let i=0;i<1000;i++){
+    const candidate=JSON.parse(wire);
+    assert.equal(accept(candidate,parse(source)).reason,'equal');
+  }
+  if(round>=2) times.push(performance.now()-t);
+}
+console.log('bytes, median us to decode, parse and verify',wire.length,times.sort((a,b)=>a-b)[3]);
 // End-to-end batches. Warm process, fresh per-batch preparation. Event
 // encoding and external validation are shared and excluded. Synthetic CPU only.
 const arms={
