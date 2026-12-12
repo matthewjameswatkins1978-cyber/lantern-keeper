@@ -167,6 +167,31 @@ Practical consequence for a client: branching on hosted refusal *text* to distin
 "scope not granted" from "wrong access kind" works hosted and silently degrades natively.
 Branch on the family, or ask the surface for its reason field — do not parse prose.
 
+## Read-side tenancy gap: identity is enforced, scope is not (found while repairing F-B6)
+
+Repairing Ember's F-B6 (the scoped context route served the unscoped compile) made the
+distinction visible: **the native read surface enforces identity but not tenancy on most of
+its read routes**, because those routes carry no scope at all.
+
+Audited by tracing every unscoped read call in `epistemic_ops.rs` back to its service method:
+
+| route | service method | scope input | consequence in Require mode |
+| --- | --- | --- | --- |
+| `POST /api/v1/epistemic/context` | `compile_context_scoped` when a scope is supplied | yes | filtered — fixed at 510af469 |
+| `GET /api/v1/beliefs/search` | `search_beliefs` → `list_claims(false)` + `list_beliefs(true)` | **none** | any authenticated caller sees every belief and claim |
+| `POST /api/v1/memory-items/search` | `search_soft` → `search_memory_items` | **none** | any authenticated caller sees every soft-memory item |
+| `GET /api/v1/beliefs/{id}/explain` | `explain_belief` → `list_beliefs(true)` | **none** | same |
+| `GET /api/v1/claims` | `list_claims` | **none** | same |
+
+This is not a filter that can be repaired inside the route: the DTOs have no scope field, so
+adding one is an **API change with client consequences**, exactly the shape of Ember's F-B7
+(two error envelopes). It is recorded rather than slipped in, and it is the honest answer to
+"is the native lane tenant-safe?" — today: no, it is caller-safe.
+
+The mitigations that do exist and are verified: the router-wide credential gate (every mutating
+`/api/v1` request needs a credential in Require mode), scope authorization on every
+scope-bearing write route, and now scope filtering on the scoped context compile.
+
 ## Next action
 
 Build the behavioural harness: one request set, driven against native stdio and the
