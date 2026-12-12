@@ -68,3 +68,25 @@ for(let i=1;i<=80;i++){
 const rate=Math.max(...probabilities.map((r,k)=>Number(k<=16?r.pos:r.neg)/Number(r.den)));
 console.log('single, independent pair, shared duplicate',rate,1-(1-rate)**2,rate);
 assert.ok(rate<.025 && 1-(1-rate)**2>.025);
+// Price only a small neighborhood of the existing thresholds. Preserve
+// polarity at representative alternatives, and split a family budget
+// conservatively without assuming independence.
+const candidates=[];
+for(let mask=0;mask<32;mask++){
+  const t=rows.map(([a,b],i)=>[a+((mask>>i)&1),b-(i===3?(mask>>4):0)]);
+  if(!sound(t,2)) continue;
+  const alt=crossing(t,40), low=crossing(t,0);
+  if(low.neg!==low.den || alt.pos*10n<9n*alt.den) continue;
+  candidates.push({t,p:alt.pos});
+}
+assert.ok(candidates.length);
+candidates.sort((a,b)=>a.p>b.p?-1:a.p<b.p?1:0);
+const pair=candidates[0].t;
+console.log('feasible, selected, P(use | 40)',candidates.length,pair,
+  Number(candidates[0].p)/Number(probabilities[40].den));
+for(let k=0;k<=80;k++){
+  const r=crossing(pair,k);
+  assert.ok((k<=16?r.pos:r.neg)*80n<=r.den);
+}
+// Same decision duplicated vs multiple distinct decisions is consequential.
+// The frozen protocol assumptions must still be checked outside this model.
