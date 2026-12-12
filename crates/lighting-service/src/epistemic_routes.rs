@@ -174,11 +174,19 @@ pub async fn reconcile_claim(
 
 pub async fn create_belief(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<BeliefRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // BeliefRequest carries a scope, so this is a scope-bearing write: the router gate
+    // guarantees a credential, this guarantees the caller may write *that* scope.
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
     match service.create_belief(request).await {
         Ok(belief) => (
             StatusCode::CREATED,

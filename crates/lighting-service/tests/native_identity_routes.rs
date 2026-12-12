@@ -523,3 +523,50 @@ async fn the_router_gate_covers_a_route_with_no_guard_of_its_own()
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }
+
+fn belief_body(scope: &Scope) -> String {
+    serde_json::json!({
+        "holder_key": "holder-a",
+        "subject_key": "unit-a",
+        "predicate_key": "status",
+        "current_value": "green",
+        "scope": scope
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_belief_write_for_an_ungranted_scope_is_forbidden()
+-> Result<(), Box<dyn std::error::Error>> {
+    // BeliefRequest carries a scope, so credential-only gating is not enough: a caller
+    // granted scope A must not write a belief into scope B. This was the last
+    // scope-bearing write route still relying on the router gate alone.
+    let harness = harness("belief-scope", IdentityMode::Require).await?;
+
+    let (status, body) = post(
+        &harness,
+        "/api/v1/beliefs",
+        belief_body(&other()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(code(&body), "scope_forbidden");
+
+    let (status, body) = post(
+        &harness,
+        "/api/v1/beliefs",
+        belief_body(&lantern()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a granted scope must pass, got {} body: {body}",
+        status.as_u16()
+    );
+
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
