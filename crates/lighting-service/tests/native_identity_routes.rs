@@ -19,7 +19,8 @@ use lighting_core::{PrincipalId, Scope};
 use lighting_service::epistemic_ops::EpistemicService;
 use lighting_service::{AppState, build_router, identity::IdentityMode};
 use lighting_store_surreal::{
-    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealStore,
+    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealMemoryRepository,
+    SurrealStore,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -96,13 +97,24 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
         .set_grant(&principal, &ScopeGrant::new(lantern(), true, true)?)
         .await?;
 
-    let epistemic =
-        EpistemicService::new(Arc::new(SurrealEpistemicRepository::new(store))).with_identity(
-            lighting_service::identity::IdentityService::new(identity_repo, mode),
-        );
+    // One identity service shared by both write lanes, so the harness cannot accidentally
+    // test a lane that was wired differently from production.
+    let identity_service = lighting_service::identity::IdentityService::new(identity_repo, mode);
+
+    SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+    let memory = lighting_service::memory_ops::MemoryService::new(Arc::new(
+        SurrealMemoryRepository::new(store.clone()),
+    ))
+    .with_identity(identity_service.clone());
+
+    let epistemic = EpistemicService::new(Arc::new(SurrealEpistemicRepository::new(store)))
+        .with_identity(identity_service);
 
     let mut state = AppState::new_unready();
     state.epistemic_service = Some(epistemic);
+    state.memory_service = Some(memory);
     state.mark_ready();
 
     Ok(Harness {
@@ -417,6 +429,63 @@ async fn the_scoped_context_read_is_guarded_like_a_write_route()
         status.as_u16()
     );
 
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+fn remember_body() -> String {
+    serde_json::json!({"content": "a remembered fact", "kind": "fact"}).to_string()
+}
+
+#[tokio::test]
+async fn every_memory_lane_route_requires_a_credential() -> Result<(), Box<dyn std::error::Error>> {
+    // The memory lane carries no scope — only project_id — so its guard is
+    // authentication without tenancy. Untested guards are the ones that turn out not to
+    // be wired, which is exactly what happened to the epistemic routes in production.
+    let harness = harness("memory-lane", IdentityMode::Require).await?;
+
+    for (uri, body) in [
+        ("/api/v1/memories", remember_body()),
+        ("/api/v1/memories/recall", "{}".to_owned()),
+        ("/api/v1/memories/context", "{}".to_owned()),
+        ("/api/v1/memories/memory-1/supersede", "{}".to_owned()),
+    ] {
+        let (status, response) = post(&harness, uri, body, None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{uri} must require a credential in Require mode; body: {response}"
+        );
+        assert_eq!(code(&response), "credential_required", "{uri}");
+    }
+
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_memory_write_passes_the_guard_with_a_live_credential()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = harness("memory-allowed", IdentityMode::Require).await?;
+    let (status, body) = post(
+        &harness,
+        "/api/v1/memories",
+        remember_body(),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn off_mode_keeps_the_memory_lane_permissive() -> Result<(), Box<dyn std::error::Error>> {
+    // The legacy default must stay byte-for-byte the old behaviour for anonymous
+    // callers, or flipping nothing would still break every existing client.
+    let harness = harness("memory-legacy", IdentityMode::Off).await?;
+    let (status, body) = post(&harness, "/api/v1/memories", remember_body(), None).await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }
