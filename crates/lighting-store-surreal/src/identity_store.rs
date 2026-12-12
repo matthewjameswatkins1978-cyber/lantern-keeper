@@ -50,6 +50,13 @@ DEFINE FIELD IF NOT EXISTS scope.* ON access_grant TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS can_read ON access_grant TYPE bool;
 DEFINE FIELD IF NOT EXISTS can_write ON access_grant TYPE bool;
 DEFINE INDEX IF NOT EXISTS access_grant_principal ON access_grant FIELDS principal;
+
+UPSERT __lighting_schema:bootstrap CONTENT {
+    project: "Lantern Keeper",
+    service: "Lighting",
+    schema_version: 13,
+    updated_at: time::now()
+};
 "#;
 
 #[derive(Debug, Error)]

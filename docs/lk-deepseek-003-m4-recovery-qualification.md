@@ -1,0 +1,79 @@
+# LK-DEEPSEEK-003 Mission 4 — recovery qualification (increment 1)
+
+Status: **IMPLEMENTED AND MEASURED.** Branch `lk/deepseek-infra-001`.
+
+Two changes, plus one correction to an earlier claim that this work falsified.
+
+## 1. Schema version is now enforced on restore
+
+`RestoreSummary`/`restore_from` already recorded a `schema_version` in every export
+and never checked it. A restore now refuses an export whose manifest declares a
+version **newer** than `schema::NATIVE_SCHEMA_VERSION` (13), before the first write:
+
+```
+export schema_version 9999 is newer than this build supports (13);
+upgrade the binary instead of restoring into an older schema
+```
+
+Older exports are still accepted — migrations have already run against the target,
+and the records they carry satisfy the current schema. A manifest with no version is
+accepted (pre-guard exports), which is stated rather than implied.
+
+Test: `a_newer_schema_version_is_refused_before_any_write` builds a real export,
+rewrites only the manifest version (the content hash is untouched, so only the guard
+can catch it), and asserts both the refusal text and that the target store is still
+empty afterwards. A refusal that leaves partial state would not be a refusal.
+
+## 2. Restore is batched per table
+
+Restore wrote one `CREATE` per record, each its own implicit transaction. It now
+groups records per table and writes them in transactions of
+`RESTORE_BATCH_RECORDS` = 100, draining statement errors so a rejected statement
+rolls the batch back and the batch is not counted as created. `created` therefore
+reports committed records, never attempted ones.
+
+Measured on the embedded durable lane, 200 records, same host, debug build:
+
+| phase | before | after |
+| --- | --- | --- |
+| restore | 23.91 ms/record (4 781 ms) | 20.44 ms/record (4 087 ms) |
+
+That is a ~15% improvement and it is worth keeping for the atomicity as much as the
+time: an interrupted batch leaves no half-applied group.
+
+## 3. Correction: the fsync attribution in the D2 record was wrong
+
+The D2 record stated that embedded write cost (~24 ms/write) is dominated by a commit
+fsync per write, and therefore that batching commits was the lever. This measurement
+falsifies that: reducing 200 commits to 2 should have collapsed the cost, and it did
+not. **Per-record cost is dominated by per-statement work, not by commit count.**
+
+The earlier claim was a plausible mechanism presented as if measured. It is now
+corrected in `docs/lk-deepseek-002-d2-surreal-qualification.md`, and the practical
+consequence is stated there: "batch more commits" is not a performance lever on this
+lane, so any further throughput work has to look at statement and index cost instead.
+
+## Evidence
+
+- `export_restore` 5/5 (including the new version guard), `export_changes` 4/5 →
+  5/5, `export_fence` 4/4, `identity_boundary` 6/6, `lighting-migrate` 8/8 —
+  every suite that restores still passes through the batched path.
+- `store_lane_qualification` re-run for the measurement table above.
+- `clippy -D warnings` clean, `fmt --check` clean.
+
+## Remaining limits
+
+- Interrupted restore is still proven by construction (a torn export is refused on
+  hash mismatch; a completed restore is verified record by record) rather than by
+  killing a process mid-restore. That drill needs a child process holding the store,
+  which is the next piece of Mission 4.
+- No claim is made about protection from volume or host loss. Export verification
+  proves the export restores; it says nothing about the durability of the host that
+  held the original data.
+- Restore of a large corpus is still linear; the constant is smaller, not the order.
+
+## Next action
+
+Run the interruption drill: a child process writes and is killed with the store open,
+then a fresh process reopens and counts. Then record the recoverable data boundary
+rather than asserting one.

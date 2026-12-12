@@ -280,3 +280,59 @@ async fn verification_names_records_absent_from_an_unrestored_target()
     let _ = std::fs::remove_dir_all(empty_path);
     Ok(())
 }
+
+/// A restore must refuse an export from a newer schema rather than restore part of
+/// it. The manifest is the only place that version is recorded, so tampering with it
+/// here is exactly the "older binary, newer data" case the check exists for.
+#[tokio::test]
+async fn a_newer_schema_version_is_refused_before_any_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source_path = test_path("export-schema-source");
+    let export_path = test_path("export-schema");
+    let restore_path = test_path("export-schema-restore");
+
+    let source_store =
+        SurrealStore::connect(&embedded_config(source_path.clone(), "source")).await?;
+    initialise_store(&source_store).await?;
+    SurrealMemoryRepository::new(source_store.clone())
+        .store(proof_memory("schema version guard"))
+        .await?;
+    let exported = source_store.export_to(&export_path).await?;
+    assert_eq!(exported.record_count, 1);
+
+    // Claim the export came from a future schema. The content hash is unchanged, so
+    // only the version check can catch this.
+    let manifest_path = export_path.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path)?)?;
+    manifest["schema_version"] = serde_json::json!(9999);
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+    let restore_store =
+        SurrealStore::connect(&embedded_config(restore_path.clone(), "restored")).await?;
+    initialise_store(&restore_store).await?;
+
+    let error = restore_store
+        .restore_from(&export_path)
+        .await
+        .expect_err("a newer schema version must be refused");
+    assert!(
+        error.to_string().contains("newer than this build supports"),
+        "refusal must name the version gap, got: {error}"
+    );
+
+    // Nothing was written: a refusal before the first record is the whole point.
+    let after = restore_store
+        .export_to(test_path("export-schema-after"))
+        .await?;
+    assert_eq!(
+        after.record_count, 0,
+        "a refused restore must not leave partial state"
+    );
+
+    let _ = std::fs::remove_dir_all(source_path);
+    let _ = std::fs::remove_dir_all(export_path);
+    let _ = std::fs::remove_dir_all(restore_path);
+    let _ = std::fs::remove_dir_all(after.directory);
+    Ok(())
+}

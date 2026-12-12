@@ -109,3 +109,30 @@ cargo test -p lighting-store-surreal --test store_lane_qualification -- --nocapt
 `RUST_MIN_STACK` is required on this Windows host: the store test binaries overflow
 the default 2 MiB test-thread stack in debug builds. This is pre-existing at
 `0975cb6` and is recorded in `docs/lk-ew6-scoped-soft-memory-implementation.md`.
+
+## Correction (LK-DEEPSEEK-003 Mission 4): the fsync attribution above is wrong
+
+This record originally stated that the embedded write cost (~24 ms/write) is
+dominated by a commit fsync per write, and therefore that reducing commits was the
+performance lever. Mission 4 measured that directly by batching restore into 2
+transactions instead of 200:
+
+| phase | one commit per record | 2 commits for 200 records |
+| --- | --- | --- |
+| restore (200 records) | 23.91 ms/record | 20.44 ms/record |
+
+If commit fsync dominated, that change should have collapsed the cost. It moved it
+by ~15%. **The per-record cost is dominated by per-statement work — statement
+parsing, index maintenance and value-log writes — not by commit count.**
+
+Two consequences, stated plainly:
+
+- the "server lane is faster because it does not fsync" reading of §"What the
+  numbers actually mean" is not supported by measurement. The server lane is faster
+  for its own reasons and its durability is still unconfigured; that part stands.
+  What does not stand is the fsync explanation I attached to it.
+- "batch more commits" is not a lever on this lane. Further throughput work has to
+  look at statement and index cost, which is where the time actually goes.
+
+The original text is left above rather than rewritten, because a record of a wrong
+claim plus its correction is more useful to the next engineer than a quiet edit.
