@@ -145,3 +145,26 @@ Changed at master (hosted lane grew materially):
 4. `lighting-core/src/epistemic.rs` and `crates/lighting-store-surreal/src/epistemic_store.rs` changed (LK-12A alias recall, adaptive-lesson types per Mimo's cognitive audit `docs/lk-mimo-001-phase-a-cognitive-audit.md` @ a2b5506). Surreal-store §6.2 claims were verified at 4a6bb91; the listed defect sites may have shifted line numbers at master — re-verify each site before any fix.
 
 Consequence for Phase B/C: qualification and migration design must target master @ `9ec43a0`, not 4a6bb91; the §8 items above (access plane in hosted schema, alias lane, 13-tool catalog) expand both the migration dataset surface and the parity-check surface.
+
+## 9. Re-verification for LK-DEEPSEEK-002 (2026-12-12)
+
+- `origin/master` is still `9ec43a0` and `lk/deepseek-infra-001` is based directly on
+  it, so §8 remains current truth and no delta reconciliation was required.
+- The §6.2/§7.6 export gap is **closed** on this branch: `correction_idempotency`,
+  `bounded_receipt`, `bounded_cas` and `bridge_intent` are now exported and
+  restorable, `context_pack` is restorable (the allow-list asymmetry is fixed), and
+  `bridge_intent.processed_at` was added to the datetime field map — without which
+  those SCHEMAFULL rows could not have been restored even once exported. Restore
+  reports `verified` after re-checking every exported record id, and the new
+  `verify_restored_from` names the absent records instead of only a total.
+  Still open: restore issues one statement per record rather than one transaction
+  per table, so recovery time grows linearly with record count.
+- Superseding `docs/SURREALKV_QUALIFICATION.md`, which still describes the 3.3.0 pin
+  and states that restore tooling and a backup policy do not exist. Measured 4.0.1
+  numbers for both lanes plus crash-recovery evidence are in
+  `docs/lk-deepseek-002-d2-surreal-qualification.md`; commercial readiness and costs
+  are in `docs/lk-deepseek-002-d7-commercial-readiness.md`.
+- Environment fact for anyone running these suites on this host: the store test
+  binaries overflow the default 2 MiB test-thread stack in debug builds. Verified
+  against the pristine baseline `0975cb6`, so it is pre-existing, not a regression.
+  Run them with `RUST_MIN_STACK=16777216`.

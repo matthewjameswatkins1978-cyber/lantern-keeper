@@ -1,6 +1,9 @@
 # SurrealKV Qualification
 
-Status: **SUPPORTING CURRENT — qualification record**
+Status: **STALE for the engine version — do not rely on the numbers below.**
+This record describes the retired 3.3.0 pin. Measured SurrealDB 4.0.1 numbers for
+both storage lanes, plus crash-recovery evidence, are in
+`docs/lk-deepseek-002-d2-surreal-qualification.md`. Retained as history.
 
 ## Decision
 
