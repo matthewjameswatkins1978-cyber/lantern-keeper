@@ -87,10 +87,13 @@ file that has never been restored is not evidence. See
 `docs/lk-deepseek-001-phase-a-audit.md` §6.2 and the D3/D4 work on this branch.
 
 - **RPO**: time since the last verified export. Target one fenced export per day.
-- **RTO (measured, current corpus ≈4 000 records)**: ~96 s on the embedded lane,
-  ~14 s on the server lane, plus verification. Plan **2–5 minutes**.
-- RTO scales linearly with record count today because restore creates one record
-  per statement; batching per table is the queued improvement (D6).
+- **RTO (measured, current corpus ≈4 000 records)**: **~9 s** on either lane in a
+  release build, plus verification — plan **under a minute** end to end. The earlier
+  "~96 s embedded / ~14 s server" figure here came from debug-build measurements and is
+  withdrawn; see the release re-run in `docs/lk-deepseek-002-d2-surreal-qualification.md`.
+- RTO is still linear in record count: restore now writes per-table transaction
+  batches rather than one statement per record, so the constant is smaller, not the
+  order. This was the D6 batching item, now landed.
 - Restore drills must target a fresh isolated database, never the live one.
 
 ## 6. Upgrade and rollback
