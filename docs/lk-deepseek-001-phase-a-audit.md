@@ -2,7 +2,7 @@
 
 Mission: LK-ACCELERATION-001, Agent 1 (DeepSeek lane: infrastructure, consolidation, operational reliability).
 
-Status: **draft**. Facts below are verified against the working revision (audit children cite path:line). Sections marked PENDING are still in flight. Nothing here is a release claim.
+Status: **draft**. Facts below are verified against the working revision (audit children cite path:line). Nothing here is a release claim.
 
 - Revision audited: `lk/pairing-provider-002` @ `4a6bb91619ab53a05f40e55cff54a7625fa847ec` (pushed to origin, verified via `git ls-remote`).
 - Audit lane worktree: `D:\Projects\lantern-ds-infra` on `lk/deepseek-infra-001` (same base commit).
@@ -19,8 +19,8 @@ The single semantic authority is `lighting-core` (no I/O by design, `crates/ligh
 
 ## 2. Deployment topologies present in the tree
 
-- **A. Embedded SurrealKV** — normal local path via `lighting-store-surreal` (feature `kv-surrealkv`). PENDING(child audit): exact switch/config points.
-- **B. Standalone SurrealDB on same host** — fully scripted at this revision: `scripts/start-surreal.ps1` starts SurrealDB 4.0.1 (`--bind 127.0.0.1:8000`, `surrealkv:$DataDir` backend, version-gated, readiness-probed via `surreal is-ready`, PID file `.lighting-runtime/surrealdb.json`); `stop-surreal.ps1`, `check-surreal.ps1` exist.
+- **A. Embedded SurrealKV** — normal local path via `lighting-store-surreal`. The embedded/remote switch is **runtime env config, not a cargo feature**: `LIGHTING_STORAGE` = `embedded-surrealkv` (default) | `remote-surreal` (`ss/src/config.rs:4-6,51-59,77-81`); single switch point `SurrealStore::connect` (`ss/src/connection.rs:62-71`) via `surrealdb::engine::any::Any` — all repositories are engine-agnostic across both lanes.
+- **B. Standalone SurrealDB on same host** — fully scripted at this revision: `scripts/start-surreal.ps1` starts SurrealDB 4.0.1 (`--bind 127.0.0.1:8000`, `surrealkv:$DataDir` backend, version-gated, readiness-probed via `surreal is-ready`, PID file `.lighting-runtime/surrealdb.json`); `stop-surreal.ps1`, `check-surreal.ps1` exist. Remote URL default `ws://127.0.0.1:8000` (`ss/src/config.rs:5`); **remote durability is unconfigured** (`ss/src/connection.rs:64`).
 - **C. Hosted Worker + D1** — `apps/lighting-worker` + `crates/lighting-store-d1` (src/lib.rs, 3 migrations, 9 test files). Implements a narrow keyed-write seam (remember + correction) and scoped reads only — see §6.1.
 
 ## 3. Migration dataset (Phase C source truth)
@@ -37,6 +37,7 @@ The single semantic authority is `lighting-core` (no I/O by design, `crates/ligh
 1. New deterministic reader: D1 export SQL → Lantern logical export (manifest.json + ndjson, per `docs/recovery.md`). Must preserve stable identities, provenance, revisions, supersession/stale state, scopes, idempotency receipts, and the access plane. TIMESTAMP NORMALISATION AND NULL/MISSING HANDLING TO BE SPECIFIED against actual D1 rows.
 2. `lighting restore` (`apps/lighting/src/main.rs:271`) into the configured store — the same command targets embedded SurrealKV or remote SurrealDB.
 3. Independent semantic verification: resolved knowledge, historical retrieval, scope enforcement, client behaviour across stores. The existing parity harness (`crates/parity-harness`) proves reconcile-decision parity (native vs WASM, one fixture) — it does NOT provide store-to-store parity. A cross-store semantic parity harness is a Phase C deliverable.
+4. **Exporter gap discovered (must close)**: the native logical export omits `correction_idempotency`, `bounded_receipt`, `bounded_cas`, `bridge_intent`, `__lighting_schema` entirely (`export.rs:105-141,169`) and `context_pack` is exported but refused at restore — the mission requires idempotency receipts to survive migration, so Phase C needs the reader to carry them AND the exporter/restore allow-list fixed.
 
 ## 5. Open PR / release state (verified 2026-12-12 via gh)
 
@@ -74,7 +75,29 @@ Known hosted divergences (test-evidenced):
 - Hosted `source` has no scope column; the `memory_item` join confines exact-byte reads; wrong-owner ≡ unknown id at the seam (`tests/source_owner_isolation.rs:46-47,128-189`).
 - Schema drift: hosted `memory_item` carries `scope_hash`/`archived`; native `MemoryItem` does not (`0001_hosted_schema.sql:155-157`).
 
-### 6.2 Surreal store lane — PENDING (audit child 2 in flight)
+### 6.2 Surreal store lane (lighting-store-surreal) — audited
+
+All 8 core repository traits implemented (`epistemic_store.rs:198` with all 34 methods, `memory_store.rs:281`, `bounded_store.rs:241`, `memory_path_store.rs:70`, `ledger_store.rs:41`, `bridge_intent_store.rs:54`, `source_store.rs:78`, `envelope_native.rs:80`). `AuthorityRepository` and `SurrealReceiptRepository` are crate-local (no core trait exists, `authority_store.rs:174`, `receipt_store.rs:53-170`).
+
+Query plans (exact, for Phase B qualification):
+- BM25 full-text exists for memory (`DEFINE ANALYZER lantern_ws` + `memory_fts` on `searchable`, `memory_store.rs:589-592`, consumed by ranked lane 3 `memory_store.rs:240-270`).
+- **No index on any sort key** (`created_at`, `updated_at`, `issued_at`, `salience`, …) — every `ORDER BY` read is a scan.
+- Full-table scans: all claims/beliefs/relations/registry defs/proposals (with `OR payload CONTAINS`), authority grants/revocations, ledger without source filter, receipts (`SELECT *` + `count() GROUP ALL`), bridge intents, sources by kind+title, memory base `WHERE 1 = 1`, memory_item, export/restore dumps (`epistemic_store.rs:235,288,690,754,852,977`; `authority_store.rs:86,102`; `ledger_store.rs:136`; `receipt_store.rs:90,151`; `memory_store.rs:131,379`; `export.rs:354,515`).
+- `search_memory_items` emits `LIMIT` only when `limit > 0` → **0 = unbounded scan** and phrase search uses `content CONTAINS`, bypassing BM25 (`epistemic_store.rs:690-706,694`).
+- `LIMIT 50` hard caps on link listings may silently truncate (`memory_path_store.rs:369,397,424`); `dependency_closure` walks `memory_relation` with per-belief point lookups (N+1, `bounded_store.rs:468-527`); `list_claims` fetches every claim then filters `unmapped_only` in Rust (`epistemic_store.rs:229-254`).
+- Graph edges are real relations (`RELATE`/`TYPE RELATION ENFORCED`, `memory_path_store.rs:286,306,771,775`); legacy flat `episode_project`/`episode_marker` tables are dead schema (`memory_path_store.rs:747-756`).
+
+Transactions/durability:
+- Three explicit `BEGIN/COMMIT` batch sites: correction batch, guarded belief transition, bounded idempotent transition (`epistemic_store.rs:489,534`; `epistemic_store.rs:423,431`; `bounded_store.rs:314,354`); `NATIVE_PARTIAL_COMMIT_RISK` marked RETIRED (`envelope_native.rs:39-40`). CAS inside the transaction via `THROW` guard + unique `(belief_id, seq)` arbiter (`epistemic_store.rs:72,88-90`; `bounded_store.rs:347,42`).
+- Statement rejections must be drained via `take_errors`/`refuse_statements` (`epistemic_store.rs:1061-1064`), duplicated in `authority_store.rs:34` and `receipt_store.rs:34`.
+- **TOCTOU windows mitigated only by unique indexes** (read-then-write outside transactions): ledger ingest, receipt append chain, source revision logic, bridge claim, envelope/correction dedupe lookups (`ledger_store.rs:52-67`; `receipt_store.rs:75-128`; `source_store.rs:84-122`; `bridge_intent_store.rs:66-79`; `envelope_native.rs:100-176`).
+- Schema bootstrap records `version: 1` but **never enforces it**; migrations run as independent queries per repository with no version gate (`schema.rs:3-8`; `connection.rs:119-129`).
+- Embedded URL forces `versioned=true&sync=every` (sync-per-commit, `connection.rs:64`); explicit `shutdown` required (`connection.rs:95-100`); SurrealKV exclusive directory lock documented in tests (`tests/ledger_repository.rs:79,141`).
+
+Export/restore (Phase C/D critical):
+- Export writes 4 NDJSON groups + memories + manifest with hash (`export.rs:86-217`); restore is verify-then-restore with hash recomputed in export order, refusing all writes on mismatch (`export.rs:286-321`).
+- **Gaps: `correction_idempotency`, `bounded_receipt`, `bounded_cas`, `bridge_intent`, `__lighting_schema` are never exported** (`export.rs:105-141,169`); `context_pack` is exported but refused at restore (allow-list asymmetry, `export.rs:126` vs `454-478,340-343`); restore skips existing rows instead of UPSERTing and is **non-transactional** — one statement per record, mid-restore failure leaves partial state (`export.rs:354-378`).
+- Known defect: envelope always passes `episode_exists: false` → duplicate episode rows possible, no unique index on episode source-range (`envelope_native.rs:225`; `memory_path_store.rs:734-739`).
 
 ### 6.3 Service + client surface — audited
 
@@ -105,7 +128,9 @@ Divergence risks (surface):
 ## 7. Unresolved questions
 
 1. Identity consolidation: native principal is hard-coded `"matthew"`; hosted is secret/credential-based; the pairing control plane adds per-scope grants. Where the canonical identity model lands is a Phase E decision requiring coordinated review (Lucy + agents).
-2. Whether SurrealDB remote lane covers the full `EpistemicRepository` surface at 4.0.1 (child audit in flight).
+2. Remote-lane durability is unconfigured (`connection.rs:64`) and several repository surfaces (Source, MemoryPath, connect/schema) have remote-only test coverage (`tests/source_repository.rs:26`, `tests/memory_path_repository.rs:24`) — embedded-lane coverage for them is absent. Phase B qualification must measure both lanes explicitly.
 3. Whether the known hosted divergences (§6.1, §6.3) are accepted seams or defects to close — feeds the consolidation architecture.
 4. Workspace gap: hosted worker not compiled by workspace builds — decide whether to fix membership or formalise its independent build (CI implication).
 5. Workspace test baseline: blocked behind a concurrent build on the shared target dir at audit time; rerun in the isolated worktree.
+6. Export/restore completeness vs mission requirements: the mission requires migration to preserve idempotency receipts, but the native export omits `correction_idempotency`/`bounded_receipt` entirely — Phase C must close this gap (in the reader and possibly the exporter).
+7. Surreal-store defect queue for coordinated review (shared crate — DeepSeek proposes, Mimo/Lucy review before edits): episode duplication (`envelope_native.rs:225`), unbounded `search_memory_items` at limit=0 + BM25 bypass (`epistemic_store.rs:690-706`), LIMIT 50 truncation (`memory_path_store.rs:369,397,424`), non-transactional restore + no-UPSERT + context_pack asymmetry (`export.rs`), stale doc `lib.rs:3`, dead schema tables, unused `StoreConfig::websocket_address`, schema version never enforced.
