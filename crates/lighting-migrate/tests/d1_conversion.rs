@@ -343,12 +343,14 @@ async fn schema_mismatch_refuses_the_record_and_names_the_column()
     let outcome = convert_d1_export(&parsed);
     let entry = family(&outcome, "epistemic_claim");
     assert_eq!(entry.rows_converted, 0);
-    // The payload guard fires before the column guard, and that order is deliberate:
-    // an undecodable payload must never be written even when other columns are also
-    // wrong, because the write would poison every read of the family rather than fail.
+    // With the payload transform in place, a claim row that lacks a field the native
+    // struct requires is refused by the transform with the missing field named - it does
+    // not fall through to a decode failure, which would tell an operator less.
     assert_eq!(
-        entry.refused.get("payload_not_native_epistemic_claim"),
-        Some(&1)
+        entry.refused.get("missing_value"),
+        Some(&1),
+        "got {:?}",
+        entry.refused
     );
     assert!(
         !outcome.is_complete(),

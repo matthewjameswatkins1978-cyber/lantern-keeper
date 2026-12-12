@@ -327,6 +327,124 @@ struct RowOutcome {
     warnings: Vec<&'static str>,
 }
 
+/// Validate a rebuilt payload against its native type.
+///
+/// The decode guard is what makes a wrong mapping harmless: it degrades to a counted
+/// refusal instead of a store full of rows that native reads cannot decode (Ember F1).
+fn require_decodes(payload: String, family: &str) -> Result<String, String> {
+    let ok = match family {
+        "epistemic_claim" => payload_decodes::<lighting_core::Claim>(&payload),
+        "belief" => payload_decodes::<lighting_core::Belief>(&payload),
+        "belief_revision" => payload_decodes::<lighting_core::BeliefRevision>(&payload),
+        "memory_item" => payload_decodes::<lighting_core::MemoryItem>(&payload),
+        _ => true,
+    };
+    if ok {
+        Ok(payload)
+    } else {
+        Err(format!("payload_not_native_{family}"))
+    }
+}
+
+/// Build a native `Claim` payload from a hosted row, per Mimo's three decisions:
+/// the D1 id is embedded verbatim as canonical identity; the payload wins over a
+/// disagreeing column, and a disagreement about the semantic key is a refusal rather
+/// than a silent choice; absent hosted fields get a documented default, never an
+/// invention that looks like data.
+fn transform_claim(row: &D1Row) -> Result<String, String> {
+    let hosted = required_text(row, "payload")?;
+    let payload: Value =
+        serde_json::from_str(&hosted).map_err(|_| "payload_not_json".to_owned())?;
+
+    let id = required_text(row, "id")?;
+    let value_text = required_text(row, "value")?;
+
+    let payload_subject = payload
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let column_subject = text(row, "subject_key").map(str::to_owned);
+    if let (Some(payload_subject), Some(column_subject)) = (&payload_subject, &column_subject) {
+        if payload_subject != column_subject {
+            // subject|predicate is the grouping key for targeted invalidation, so a
+            // silent winner here would let two paths disagree about a record's group.
+            return Err("semantic_key_disagreement".to_owned());
+        }
+    }
+    let subject_key = payload_subject
+        .or(column_subject)
+        .ok_or_else(|| "missing_subject_key".to_owned())?;
+
+    let scope = payload
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let scope_hash = {
+        let normalised: Scope = scope
+            .as_object()
+            .map(|object| {
+                object
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value.as_str().map(|value| (key.clone(), value.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        lighting_core::scope_hash(&normalised)
+    };
+
+    let predicate_key = text(row, "predicate_key").map(str::to_owned);
+    let dedupe_key = format!(
+        "{}|{}|{}|{}",
+        subject_key,
+        predicate_key.as_deref().unwrap_or(""),
+        scope_hash,
+        value_text
+    );
+
+    let speaker = text(row, "speaker_actor_id").map(str::to_owned);
+    let originator = payload
+        .get("originator_actor_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| speaker.clone())
+        .ok_or_else(|| "missing_originator_actor_id".to_owned())?;
+    let speaker = speaker.unwrap_or_else(|| originator.clone());
+
+    let native = serde_json::json!({
+        "id": id,
+        "episode_id": text(row, "episode_id"),
+        "source_id": text(row, "source_id"),
+        "evidence_span": Value::Null,
+        "subject_key": subject_key,
+        "predicate_key": predicate_key,
+        "predicate_candidate": text(row, "predicate_candidate"),
+        "predicate_status": text(row, "predicate_status").unwrap_or("unmapped"),
+        "value": value_text,
+        "scope": scope,
+        "scope_hash": scope_hash,
+        "polarity": required_bool(row, "polarity").unwrap_or(true),
+        "originator_actor_id": originator,
+        "speaker_actor_id": speaker,
+        "transmitter_actor_id": text(row, "transmitter_actor_id"),
+        "holder_actor_id": text(row, "holder_actor_id"),
+        "stance": payload.get("stance").cloned().unwrap_or_else(|| Value::String("unobserved".to_owned())),
+        "framing_path": [],
+        "confidence": payload.get("confidence").cloned().unwrap_or_else(|| serde_json::json!(0.5)),
+        "known_at": required_timestamp(row, "known_at")
+            .or_else(|_| required_timestamp(row, "created_at"))?,
+        "valid_from": Value::Null,
+        "valid_to": Value::Null,
+        // Provenance, not invention: the D1 converter extracted these records.
+        "extractor": "d1-import",
+        "extractor_version": "1",
+        "created_at": required_timestamp(row, "created_at")?,
+        "dedupe_key": dedupe_key,
+    });
+    Ok(native.to_string())
+}
+
 /// Hosted columns this converter actually reads, per family.
 ///
 /// Anything else in a real export is reported as `unmodelled_column:<name>` rather than
@@ -431,7 +549,10 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             }
         }
         "epistemic_claim" => {
-            let payload = checked_payload(native_table, row, &mut warnings)?;
+            // Hosted claim payloads are not native-shaped. Rebuild under Mimo's decisions
+            // and validate against the native type, so a mapping mistake is a counted
+            // refusal rather than a row no read can decode.
+            let payload = require_decodes(transform_claim(row)?, "epistemic_claim")?;
             object.insert("payload".to_owned(), payload.into());
             object.insert(
                 "dedupe_key".to_owned(),
