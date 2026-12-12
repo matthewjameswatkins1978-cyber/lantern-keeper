@@ -358,6 +358,42 @@ fn c8_duplicate_history_revision_is_refused() {
     );
 }
 
+/// Astra checkpoint 12 lesson: pairwise compatibility does not imply global
+/// compatibility (quorum tasks). Three facts whose supporting records pair-
+/// wise share a revision (R1/R2, R2/R3, R1/R3) but share NO common revision
+/// across all three must not be jointly supported at a snapshot. A mechanism
+/// that checks pairs instead of the intersection reports Supported here.
+#[test]
+fn c10_quorum_pairwise_overlap_is_not_joint_support() {
+    let at = |id: &str, subject: &str, revision: &str| {
+        let mut record = evidence(id, key(subject, "p"), "v");
+        record.position = EvidencePosition::Revision(revision.to_owned());
+        record
+    };
+    let request = CompatibilityRequest {
+        conclusion: vec![fact("a", "p", "v"), fact("b", "p", "v"), fact("c", "p", "v")],
+        evidence: vec![
+            at("ra1", "a", "R1"),
+            at("ra2", "a", "R2"),
+            at("rb1", "b", "R2"),
+            at("rb2", "b", "R3"),
+            at("rc1", "c", "R1"),
+            at("rc2", "c", "R3"),
+        ],
+        history: None,
+        current_revision: None,
+        access: access(),
+    };
+    let report = assess_combination(&request).expect("assessment");
+    eprintln!("C10 overall={:?}", report.overall);
+    // Pairwise: a∩b={R2}, b∩c={R3}, a∩c={R1} — all non-empty.
+    // Global: a∩b∩c={} — no snapshot carries all three facts.
+    assert!(
+        !matches!(report.overall, OverallClaim::Supported { .. }),
+        "C10 FINDING: quorum-style pairwise overlap claimed joint support with no common revision"
+    );
+}
+
 /// Unused-import guards: keep Dependency and UnknownReason referenced so the
 /// file compiles warning-free as the API evolves.
 #[test]
