@@ -146,21 +146,33 @@ ran a reader). Refusing was the honest stopgap; carrying them needs a transform.
   enum's own encoding of "no class was recorded". `Direct`/`Derived` would assert something
   the host never said.
 
-### Status, measured
+### Status, measured (final)
 
 ```
-converted 14 of 23 rows; refused 4; incompatible 4
-native reads after restore: 2 claims, 2 beliefs, 0 memory items
+converted 16 of 23 rows; refused 2; incompatible 6
+native reads after restore: 2 claims, 2 beliefs, 2 memory items
 ```
 
-- **Claims and beliefs convert and are readable** through `list_claims` / `list_beliefs`.
-  For beliefs the projection columns are derived from the transformed payload rather than the
-  hosted columns, so a row cannot disagree with itself — that closes the disagreement shape
-  by construction, not by check.
-- **Memory items and belief revisions still refuse**, by name, and leave nothing behind.
+- **Claims, beliefs and memory items convert and are readable** through `list_claims`,
+  `list_beliefs` and `search_memory_items` — including the unscoped memory search that was
+  fatal on the pre-refusal revision Ember tested.
+- **Beliefs derive their projection columns from the transformed payload**, so a row cannot
+  disagree with itself; and a belief whose *payload scope* disagrees with its hosted scope
+  column refuses as `scope_disagreement`, because scope decides who can read the record.
+- **`belief_revision` is declared incompatible and stays that way**, not refused: native
+  needs `trace_id` and `transition_type` that the hosted row does not carry. The evidence and
+  the two conditions that would reopen it are in
+  `docs/lk-deepseek-002-d3-migration-inventory.md` §7.
 - A refused row can never reach the store: `require_decodes` validates every rebuilt payload
   against the native type last, so a mapping mistake degrades to a counted refusal instead of
-  the poison Ember found.
+  the poison this whole thread started from.
+
+### One check I withdrew on evidence
+
+I added a memory-item `scope_hash` comparison (payload-derived hash against the hosted
+column) and it refused **every real row**, because the hosted column is a *different hash
+function*. A check that always fires is not a check, so the comparison is gone and the reason
+is recorded in the code rather than in a commit message only.
 
 ### Known defect, recorded before a reviewer finds it
 
