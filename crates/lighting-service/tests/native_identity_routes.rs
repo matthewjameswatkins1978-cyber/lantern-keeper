@@ -278,17 +278,28 @@ async fn post(
     )
 }
 
+fn correction_body(scope: &Scope) -> String {
+    serde_json::json!({
+        "correction_text": "unit-a status is actually green",
+        "replacement_value": "green",
+        "scope": scope
+    })
+    .to_string()
+}
+
 #[tokio::test]
 async fn every_scope_bearing_write_route_requires_a_credential()
 -> Result<(), Box<dyn std::error::Error>> {
-    // The guard must be on every scope-bearing write route, not just the two that were
-    // convenient. A route that looks protected and is not is the failure this catches.
+    // The guard must be on every scope-bearing write route, not just the ones that were
+    // convenient. A route that looks protected and is not is the failure this catches,
+    // and the corrections route was guarded-but-unswept until this list included it.
     let harness = harness("all-writes", IdentityMode::Require).await?;
 
     for (uri, body) in [
         ("/api/v1/claims", claim_body(&lantern())),
         ("/api/v1/claims/live", live_claim_body(&lantern())),
         ("/api/v1/memory-items", memory_item_body(&lantern())),
+        ("/api/v1/corrections", correction_body(&lantern())),
     ] {
         let (status, response) = post(&harness, uri, body, None).await;
         assert_eq!(
@@ -299,6 +310,23 @@ async fn every_scope_bearing_write_route_requires_a_credential()
         assert_eq!(code(&response), "credential_required", "{uri}");
     }
 
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_correction_for_an_ungranted_scope_is_forbidden() -> Result<(), Box<dyn std::error::Error>>
+{
+    let harness = harness("correction-wrong-scope", IdentityMode::Require).await?;
+    let (status, body) = post(
+        &harness,
+        "/api/v1/corrections",
+        correction_body(&other()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(code(&body), "scope_forbidden");
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }
