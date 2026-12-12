@@ -524,6 +524,45 @@ async fn the_router_gate_covers_a_route_with_no_guard_of_its_own()
     Ok(())
 }
 
+#[tokio::test]
+async fn the_version_endpoint_reports_whether_enforcement_is_actually_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The mode defaults to `off`, so without this an operator cannot tell an enforced
+    // deployment from an unenforced one — the confusion that let the boundary be inert in
+    // production before it was wired. Mode and wiring are reported separately because a
+    // `require` mode with no service looks enforced and does nothing.
+    for (mode, expected) in [
+        (IdentityMode::Require, "require"),
+        (IdentityMode::Off, "off"),
+    ] {
+        let harness = harness("version-mode", mode).await?;
+        let response = harness
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/version")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["auth_mode"].as_str(), Some(expected), "body: {body}");
+        assert_eq!(
+            body["identity_wired"].as_bool(),
+            Some(true),
+            "the harness wires identity, so the endpoint must say so: {body}"
+        );
+        let _ = std::fs::remove_dir_all(harness._path);
+    }
+    Ok(())
+}
+
 fn belief_body(scope: &Scope) -> String {
     serde_json::json!({
         "holder_key": "holder-a",

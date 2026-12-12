@@ -20,6 +20,15 @@ pub struct VersionResponse {
     pub surrealdb_expected_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surrealdb_observed_version: Option<String>,
+    /// Whether a caller credential is required (`require`) or merely honoured (`off`).
+    /// Reported because the mode defaults to `off`: without this an operator cannot tell an
+    /// enforced deployment from an unenforced one, which is the exact confusion that let the
+    /// boundary be inert in production before it was wired.
+    pub auth_mode: &'static str,
+    /// Whether an identity service is actually attached. A `require` mode with no service is
+    /// a configuration that looks enforced and does nothing, so the two facts are reported
+    /// separately instead of one implying the other.
+    pub identity_wired: bool,
 }
 
 /// Response returned by `GET /health/ready`.
@@ -73,6 +82,10 @@ pub async fn public_health(
 
 /// Service version information.
 pub async fn version(State(state): State<AppState>) -> Json<VersionResponse> {
+    let identity = state
+        .epistemic_service
+        .as_ref()
+        .and_then(|service| service.identity());
     Json(VersionResponse {
         service: "Lighting",
         project: "Lantern Keeper",
@@ -80,6 +93,8 @@ pub async fn version(State(state): State<AppState>) -> Json<VersionResponse> {
         datastore_mode: state.datastore_mode.clone(),
         surrealdb_expected_version: state.surrealdb_expected_version,
         surrealdb_observed_version: state.surrealdb_observed_version.clone(),
+        auth_mode: identity.map_or("off", |service| service.mode().as_str()),
+        identity_wired: identity.is_some(),
     })
 }
 
