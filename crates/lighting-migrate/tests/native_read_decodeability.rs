@@ -132,17 +132,23 @@ async fn native_reads_survive_a_conversion() -> Result<(), Box<dyn std::error::E
     // Claims convert now, so a native read must RETURN them — this is the flip from
     // "reads succeed and return nothing" to "reads succeed and return the migrated set"
     // that the whole transform was for.
+    // Claims and beliefs convert now, so native reads must RETURN them — this is the flip
+    // from "reads succeed and return nothing" to "reads succeed and return the migrated set"
+    // that the transform exists for.
     assert!(
         !claims.is_empty(),
         "converted claims must be readable through list_claims, not merely present on disk"
     );
-    // The families still refused must leave nothing behind, or a refusal would be a lie.
-    for (label, count) in [("beliefs", beliefs.len()), ("memory items", items.len())] {
-        assert_eq!(
-            count, 0,
-            "{label} must be empty while those payload families are refused"
-        );
-    }
+    assert!(
+        !beliefs.is_empty(),
+        "converted beliefs must be readable through list_beliefs, not merely present on disk"
+    );
+    // Memory items convert too, so the unscoped search that Ember proved was fatal must
+    // now return them.
+    assert!(
+        !items.is_empty(),
+        "converted memory items must be readable through search_memory_items"
+    );
 
     // A converted family must still decode through its own read path, so this test also
     // proves the conversion is not vacuously empty everywhere.

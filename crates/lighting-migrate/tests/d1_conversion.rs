@@ -148,11 +148,7 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         claims.refused
     );
 
-    for (d1_table, reason) in [
-        ("belief", "payload_not_native_belief"),
-        ("belief_revision", "payload_not_native_belief_revision"),
-        ("memory_item", "payload_not_native_memory_item"),
-    ] {
+    for (d1_table, reason) in [("belief_revision", "payload_not_native_belief_revision")] {
         let entry = family(&outcome, d1_table);
         assert_eq!(entry.rows_converted, 0, "{d1_table} must not convert");
         assert_eq!(

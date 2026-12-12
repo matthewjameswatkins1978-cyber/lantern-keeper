@@ -351,6 +351,144 @@ fn require_decodes(payload: String, family: &str) -> Result<String, String> {
 /// disagreeing column, and a disagreement about the semantic key is a refusal rather
 /// than a silent choice; absent hosted fields get a documented default, never an
 /// invention that looks like data.
+/// Build a native `Belief` payload from a hosted row, per Mimo's state-vocabulary decision.
+///
+/// `sound → active`. Hosted state `stale` becomes native state `active` **plus** the native
+/// staleness triple preserved verbatim — never native `disputed`, because disputed means
+/// "contested by a claim" and drives challenger/conflict semantics, so mapping staleness
+/// onto it would make every stale row read as a live dispute.
+///
+/// Unknown hosted state vocabulary refuses by name rather than defaulting: a belief is a
+/// truth claim, and inventing its state is the one thing this converter must not do.
+fn transform_belief(row: &D1Row) -> Result<String, String> {
+    let hosted = required_text(row, "payload")?;
+    let payload: Value =
+        serde_json::from_str(&hosted).map_err(|_| "payload_not_json".to_owned())?;
+
+    let id = required_text(row, "id")?;
+    let hosted_state = required_text(row, "state")?;
+    let column_stale = required_bool(row, "stale").unwrap_or(false);
+    let (state, stale) = match hosted_state.as_str() {
+        "sound" => ("active", column_stale),
+        "stale" => ("active", true),
+        "active" | "superseded" | "archived" => (hosted_state.as_str(), column_stale),
+        other => return Err(format!("belief_state_unmapped:{other}")),
+    };
+
+    let scope = payload
+        .get("scope")
+        .cloned()
+        .or_else(|| text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok()))
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let scope_hash = {
+        let normalised: Scope = scope
+            .as_object()
+            .map(|object| {
+                object
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        value.as_str().map(|value| (key.clone(), value.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        lighting_core::scope_hash(&normalised)
+    };
+
+    let updated_at = required_timestamp(row, "updated_at")?;
+    let known_from = payload
+        .get("known_from")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| updated_at.clone());
+    // Hosted has no trust-class column and the payload may not carry one. `TrustClass::Unknown`
+    // is the enum's own encoding of "no class was recorded", so it is the honest value here —
+    // unlike Direct or Derived, which would assert something the host never said.
+    let trust_class = payload
+        .get("trust_class")
+        .cloned()
+        .unwrap_or_else(|| Value::String("unknown".to_owned()));
+    let confidence = payload
+        .get("confidence")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!(0.5));
+
+    let native = serde_json::json!({
+        "id": id,
+        "holder_key": required_text(row, "holder_key")?,
+        "subject_key": required_text(row, "subject_key")?,
+        "predicate_key": required_text(row, "predicate_key")?,
+        "current_value": required_text(row, "current_value")?,
+        "scope": scope,
+        "scope_hash": scope_hash,
+        "state": state,
+        "confidence": confidence,
+        "trust_class": trust_class,
+        "known_from": known_from,
+        "known_to": Value::Null,
+        "valid_from": Value::Null,
+        "valid_to": Value::Null,
+        "stale": stale,
+        "stale_since": text(row, "stale_since")
+            .and_then(|raw| normalize_timestamp(raw))
+            .map(Value::String),
+        "stale_reason": text(row, "stale_reason"),
+        "dependency_generation": required_int(row, "dependency_generation").unwrap_or(0),
+        "created_at": payload
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| updated_at.clone()),
+        "updated_at": updated_at,
+    });
+    Ok(native.to_string())
+}
+
+/// Build a native `MemoryItem` payload from a hosted row.
+///
+/// Two things here are deliberate rather than convenient:
+///
+/// * `scope` comes from `payload.scope` when it is an object, and stays `None` otherwise. The
+///   native doctrine is that an unbound record is EXCLUDED from every scoped read rather than
+///   defaulting to visible, and `scope_key` is therefore left absent too — deriving one here
+///   would duplicate lighting-core's normalisation and quietly make migrated records visible
+///   to scoped callers they were never granted to.
+/// * `visible_to_holders` is empty, which the codebase uses for "grants nobody extra
+///   visibility".
+fn transform_memory_item(row: &D1Row, dedupe_key: &str) -> Result<String, String> {
+    let hosted = required_text(row, "payload")?;
+    let payload: Value =
+        serde_json::from_str(&hosted).map_err(|_| "payload_not_json".to_owned())?;
+
+    let id = required_text(row, "id")?;
+    let scope = payload
+        .get("scope")
+        .filter(|scope| scope.is_object())
+        .cloned();
+
+    let native = serde_json::json!({
+        "id": id,
+        "episode_id": payload.get("episode_id").cloned().unwrap_or(Value::Null),
+        "source_id": payload.get("source_id").cloned().unwrap_or(Value::Null),
+        "kind": required_text(row, "kind")?,
+        "content": required_text(row, "content")?,
+        "originator_actor_id": payload.get("originator_actor_id").cloned().unwrap_or(Value::Null),
+        "transmitter_actor_id": payload.get("transmitter_actor_id").cloned().unwrap_or(Value::Null),
+        "holder_actor_id": payload.get("holder_actor_id").cloned().unwrap_or(Value::Null),
+        "scope": scope,
+        "visible_to_holders": [],
+        "scope_key": Value::Null,
+        "salience": required_float(row, "salience")?,
+        "reinforcement_count": 0,
+        "last_reinforced_at": Value::Null,
+        "pinned": false,
+        "archived": required_bool(row, "archived").unwrap_or(false),
+        "created_at": required_timestamp(row, "created_at")?,
+        "dedupe_key": dedupe_key,
+    });
+    Ok(native.to_string())
+}
+
 fn transform_claim(row: &D1Row) -> Result<String, String> {
     let hosted = required_text(row, "payload")?;
     let payload: Value =
@@ -511,7 +649,22 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
             "polarity",
             "known_at",
         ],
-        "belief" => &["id", "payload", "state", "stale", "updated_at"],
+        // Kept in step with transform_belief, for the same reason as claims.
+        "belief" => &[
+            "id",
+            "payload",
+            "state",
+            "stale",
+            "updated_at",
+            "holder_key",
+            "subject_key",
+            "predicate_key",
+            "current_value",
+            "scope",
+            "stale_since",
+            "stale_reason",
+            "dependency_generation",
+        ],
         "belief_revision" => &[
             "id",
             "payload",
@@ -604,17 +757,19 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "belief" => {
-            let payload = checked_payload(native_table, row, &mut warnings)?;
+            // Hosted belief payloads are not native-shaped and the state vocabulary
+            // differs. Rebuild under Mimo's decision, then derive the projection columns
+            // FROM the transformed payload so the row cannot disagree with itself.
+            let payload = require_decodes(transform_belief(row)?, "belief")?;
+            let decoded: Value =
+                serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
             if let Some(scope) = payload_scope(&payload) {
                 object.insert("scope".to_owned(), scope);
             }
             object.insert("payload".to_owned(), payload.into());
-            object.insert("state".to_owned(), required_text(row, "state")?.into());
-            object.insert("stale".to_owned(), required_bool(row, "stale")?.into());
-            object.insert(
-                "updated_at".to_owned(),
-                required_timestamp(row, "updated_at")?.into(),
-            );
+            object.insert("state".to_owned(), decoded["state"].clone());
+            object.insert("stale".to_owned(), decoded["stale"].clone());
+            object.insert("updated_at".to_owned(), decoded["updated_at"].clone());
         }
         "belief_revision" => {
             let payload = checked_payload(native_table, row, &mut warnings)?;
@@ -641,7 +796,11 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "memory_item" => {
-            let payload = checked_payload(native_table, row, &mut warnings)?;
+            // Native memory_item has a UNIQUE dedupe_key that the hosted row does not carry.
+            // Derived from the record identity, stable across re-runs, and reported.
+            let key = record_key("memory_item", row)?;
+            let dedupe_key = format!("d1:{key}");
+            let payload = require_decodes(transform_memory_item(row, &dedupe_key)?, "memory_item")?;
             object.insert("payload".to_owned(), payload.into());
             object.insert("content".to_owned(), required_text(row, "content")?.into());
             object.insert(
@@ -656,18 +815,7 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
                 "created_at".to_owned(),
                 required_timestamp(row, "created_at")?.into(),
             );
-            // Native memory_item has a UNIQUE dedupe_key that the hosted row does
-            // not carry. Derived from the record identity, which is stable across
-            // re-runs, and reported.
-            let key = record_key("memory_item", row)?;
-            object.insert("dedupe_key".to_owned(), format!("d1:{key}").into());
-            // Native memory_item requires an array here. Empty means owner-only,
-            // which is the value the rest of the codebase writes for a record that
-            // grants nobody extra visibility. `scope_key` and `holder_actor_id` are
-            // deliberately left absent: the native schema documents that an unbound
-            // record is excluded from every scoped read rather than defaulting to
-            // visible, which is the fail-closed direction, and deriving a native
-            // scope key here would duplicate lighting-core's normalisation.
+            object.insert("dedupe_key".to_owned(), dedupe_key.into());
             object.insert("visible_to_holders".to_owned(), Value::Array(Vec::new()));
             warnings.push("scope_binding_absent_fail_closed");
             warnings.push("dedupe_key_synthesized");

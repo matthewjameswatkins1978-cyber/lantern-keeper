@@ -112,3 +112,61 @@ Verified end to end on the synthetic fixture: 15 records created, 0 skipped,
 `verified: true`, run through the real `lighting` binary rather than only the library.
 
 boundary) which is also what unblocks the access-plane families.
+
+## Payload transform — decisions, status, and what is still refused
+
+The converter originally refused the four payload-bearing families because hosted payloads
+are not native-shaped: a converted belief hard-errored the scoped belief read for its whole
+scope, and a converted memory item killed unscoped search outright (found by Ember's
+independent pass, not by my parity test — which compared exported NDJSON artefacts and never
+ran a reader). Refusing was the honest stopgap; carrying them needs a transform.
+
+### Decisions (Mimo, and the reasons that make them reviewable)
+
+- **State vocabulary.** `sound → active`. Hosted state `stale` maps to native state `active`
+  **plus** `stale = true` with `stale_since` and `stale_reason` preserved verbatim. Mapping
+  staleness onto native `disputed` is forbidden: `disputed` means "contested by a claim" and
+  drives challenger/conflict semantics, so every converted stale row would read as a live
+  dispute.
+- **Predicate status.** `proposed → candidate`, `accepted → resolved` **only** when the row
+  carries a populated `predicate_key` (native semantics are Resolved iff a registry key is
+  present). `accepted` with no key refuses as `status_key_disagreement`; `proposed` with
+  neither key nor candidate refuses as `status_candidate_missing`; unknown vocabulary
+  refuses as `predicate_status_unmapped`.
+- **Identity.** The D1 id is embedded verbatim as canonical identity — record ids are cited
+  as exact provenance by compatibility reports and invalidation touched-sets, so fresh ids
+  would sever replay chains. Collisions refuse as `duplicate_identity`.
+- **Column vs payload.** Payload wins; a disagreement about the semantic key (`subject`)
+  refuses as `semantic_key_disagreement`, because `subject|predicate` is the grouping key
+  targeted invalidation binds to.
+- **Stance.** `Unobserved` for rows that carried none — Neutral and Uncertain are positive
+  assertions someone made, and writing one would invent an observation.
+- **Trust class (mine, flagged for challenge).** Hosted has no trust-class column, so a
+  belief's payload often lacks one; the default is native `TrustClass::Unknown`, which is the
+  enum's own encoding of "no class was recorded". `Direct`/`Derived` would assert something
+  the host never said.
+
+### Status, measured
+
+```
+converted 14 of 23 rows; refused 4; incompatible 4
+native reads after restore: 2 claims, 2 beliefs, 0 memory items
+```
+
+- **Claims and beliefs convert and are readable** through `list_claims` / `list_beliefs`.
+  For beliefs the projection columns are derived from the transformed payload rather than the
+  hosted columns, so a row cannot disagree with itself — that closes the disagreement shape
+  by construction, not by check.
+- **Memory items and belief revisions still refuse**, by name, and leave nothing behind.
+- A refused row can never reach the store: `require_decodes` validates every rebuilt payload
+  against the native type last, so a mapping mistake degrades to a counted refusal instead of
+  the poison Ember found.
+
+### Known defect, recorded before a reviewer finds it
+
+`consumed_columns` lagged the transforms twice — it listed only the columns the *old* arms
+read, so the unmodelled-column report would have emitted false warnings for columns the
+transform does read, turning a loss signal into noise. Both the claim and belief lists are
+now reconciled with their transforms. The lesson is structural: the list and the transform
+must change together, and nothing enforces that yet.
+
