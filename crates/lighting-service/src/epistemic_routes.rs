@@ -74,12 +74,35 @@ pub async fn list_claims(
 
 pub async fn record_correction(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<CorrectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
-    match service.record_correction(request).await {
+    // Caller identity first, then scope, then the write. In the legacy mode an
+    // unauthenticated caller keeps working under the documented operator
+    // principal; a presented credential is always honoured, so identity can
+    // never make a request less checked than it was.
+    let identity = service.identity();
+    let caller = match crate::identity::caller_from_headers(identity, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure.response(),
+    };
+    if let Err(failure) = crate::identity::authorize_scope(
+        identity,
+        &caller,
+        &request.scope,
+        lighting_core::identity::Access::Write,
+    )
+    .await
+    {
+        return failure.response();
+    }
+    match service
+        .record_correction_as(request, &caller.principal)
+        .await
+    {
         Ok(result) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"correction": result})),

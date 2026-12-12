@@ -30,7 +30,7 @@ pub use export::{
     CHANGE_REPORT_LIMIT, ChangeSet, ExportError, ExportSummary, RestoreSummary,
     RestoreVerification, SnapshotDescriptor, describe_snapshot, diff_snapshots, record_in_snapshot,
 };
-pub use identity_store::{SurrealIdentityError, SurrealIdentityRepository};
+pub use identity_store::{SurrealIdentityError, SurrealIdentityRepository, identity_record_key};
 pub use ledger_store::SurrealLedgerRepository;
 pub use logical::{EXPORT_FORMAT, EXPORT_GROUPS, LogicalRecord, write_logical_export};
 pub use memory_path_store::SurrealMemoryPathRepository;

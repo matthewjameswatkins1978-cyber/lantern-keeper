@@ -124,6 +124,10 @@ pub struct EpistemicService {
     repo: Arc<dyn EpistemicRepository>,
     source_repo: Option<Arc<dyn SourceRepository>>,
     memory_path_repo: Option<Arc<dyn MemoryPathRepository>>,
+    /// Native caller identity, when the service was wired with one. Absent means
+    /// the legacy behaviour: no credential is required and the documented
+    /// operator principal is used.
+    identity: Option<crate::identity::IdentityService>,
 }
 
 /// The computed half of a reconciliation (Q18 gap 5): everything a write
@@ -157,6 +161,7 @@ impl EpistemicService {
             repo,
             source_repo: None,
             memory_path_repo: None,
+            identity: None,
         }
     }
 
@@ -169,7 +174,21 @@ impl EpistemicService {
             repo,
             source_repo: Some(source_repo),
             memory_path_repo: Some(memory_path_repo),
+            identity: None,
         }
+    }
+
+    /// Wire caller identity into this service. Without it the service keeps the
+    /// legacy behaviour; with it, a presented credential is always honoured and
+    /// the mode decides whether one is required.
+    pub fn with_identity(mut self, identity: crate::identity::IdentityService) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// The identity service, if this service was wired with one.
+    pub fn identity(&self) -> Option<&crate::identity::IdentityService> {
+        self.identity.as_ref()
     }
 
     pub async fn capture_claim(
@@ -322,9 +341,28 @@ impl EpistemicService {
         })
     }
 
+    /// Record a correction under the legacy operator principal.
+    ///
+    /// Kept for callers that have no authenticated caller (reconciliation helpers
+    /// and existing tests). A request with a credential must go through
+    /// [Self::record_correction_as] so the idempotency key carries the real
+    /// principal instead of a constant.
     pub async fn record_correction(
         &self,
         request: CorrectionRequest,
+    ) -> Result<CorrectionResult, EpistemicOperationError> {
+        self.record_correction_as(request, CORRECTION_IDEMPOTENCY_PRINCIPAL)
+            .await
+    }
+
+    /// Record a correction under an explicit principal.
+    ///
+    /// The principal is part of the idempotency key, so two callers reusing the
+    /// same client key cannot replay each other's receipts.
+    pub async fn record_correction_as(
+        &self,
+        request: CorrectionRequest,
+        principal: &str,
     ) -> Result<CorrectionResult, EpistemicOperationError> {
         // Keyed idempotency envelope (LK-HOST-001 delta-2). With no key this
         // block is skipped entirely and the legacy path runs unchanged.
@@ -343,7 +381,7 @@ impl EpistemicService {
                     ));
                 }
                 let composite = format!(
-                    "{CORRECTION_IDEMPOTENCY_PRINCIPAL}|{}|{caller_key}",
+                    "{principal}|{}|{caller_key}",
                     lighting_core::scope_hash(&request.scope)
                 );
                 let payload_hash = correction_payload_hash(&request)?;

@@ -78,6 +78,64 @@ never carried.
   API. Hosted has `lantern_access_set/get/list`.
 - Existing client enrolments have a conversion path but no automated drill yet.
 
+## Route-level enforcement (part 3)
+
+The correction route now resolves a caller before it writes:
+
+1. `Authorization: Bearer <secret>` → `IdentityService::resolve` → a principal, or a
+   typed refusal (`credential_required` 401, `malformed_authorization` 401,
+   `credential_unknown` 401, `credential_revoked` 401, `principal_inactive` 401).
+2. `authorize_scope(caller, request.scope, Write)` → `scope_forbidden` 403 when the
+   caller holds no write grant for that exact scope.
+3. `record_correction_as(request, caller.principal)` — the composite idempotency key
+   is `principal|scope_hash|caller_key`, so the hard-coded operator principal is no
+   longer used on an authenticated path, and two principals reusing one client key
+   cannot replay each other's receipts.
+
+`record_correction` (no principal argument) remains, delegating to the legacy
+operator constant, so the reconciliation helpers and the existing suite are
+unaffected. `CORRECTION_IDEMPOTENCY_PRINCIPAL` is now documented as the legacy
+fallback rather than the identity of every correction.
+
+### Mode, and why the default is `off`
+
+`LIGHTING_AUTH_MODE=require` enforces identity on wired routes. The default remains
+`off`, and that is a deliberate, stated trade:
+
+- the native MCP surface has no credential check at all, and native clients send no
+  `Authorization` header; flipping the default would break every existing caller in
+  one release with no migration path;
+- `off` still honours a credential when one is presented, so a caller can upgrade
+  before the flag flips and immediately gets the stricter path. Identity can never
+  make a request *less* checked than it was.
+
+What `off` does **not** do is enforce scope for unauthenticated callers; that is the
+historical behaviour and it is named here rather than implied.
+
+### Evidence
+
+`crates/lighting-service/tests/native_identity_wiring.rs` (4 tests, real embedded
+identity store, two fictional principals):
+
+- `require` mode: missing header, malformed scheme, unknown secret and empty header
+  each refused with the distinct code; a live credential authorized on its granted
+  scope and refused on another; revocation effective on the very next resolve.
+- `off` mode: no header keeps the legacy principal unauthenticated, and a presented
+  credential is still authorized and still refused outside its grant.
+- unwired service: `caller_from_headers(None, ..)` and `authorize_scope(None, ..)`
+  behave exactly as before identity existed.
+- two principals are never the same caller, each authorized only within its own
+  grant, with a read-only grant refusing a write.
+
+Existing suite unaffected: `lighting-service` lib 88 passed / 1 ignored,
+`q18_correction_gap` 5/5.
+
+### Still not enforced (unchanged statement)
+
+Only the correction route is wired. The remaining native routes still accept scope
+from the request body without a credential, and there is no control-plane route for
+enrol/revoke. Wiring the rest is mechanical but consequential (each route needs a
+client-compatibility decision), so it is queued rather than half-done.
 ## Next action
 
 Wire authentication into the native routes: an extractor that resolves a bearer

@@ -20,6 +20,7 @@ pub mod episode_routes;
 pub mod epistemic_dto;
 pub mod epistemic_ops;
 pub mod epistemic_routes;
+pub mod identity;
 pub mod ledger_dto;
 pub mod ledger_ops;
 pub mod ledger_routes;
