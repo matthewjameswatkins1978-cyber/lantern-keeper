@@ -887,6 +887,15 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
                 // enough: the binding has to be projected, exactly as the capture path does.
                 object.insert("scope_key".to_owned(), decoded["scope_key"].clone());
             }
+            if decoded["holder_actor_id"].is_null() {
+                // The scoped read requires holder_actor_id = caller OR visible_to_holders
+                // CONTAINS caller. A migrated row with no recorded holder stays invisible to
+                // scoped reads even when its scope_key is correct. That is doctrine - no owner,
+                // no visibility - and inventing a holder to force visibility would assert an
+                // owner the host never recorded. It is counted here so the loss is explicit
+                // rather than silent.
+                warnings.push("holder_absent_scoped_reads_excluded");
+            }
             warnings.push("dedupe_key_synthesized");
         }
         "correction_idempotency" => {
