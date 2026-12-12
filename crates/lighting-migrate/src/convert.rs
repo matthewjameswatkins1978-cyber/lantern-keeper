@@ -484,10 +484,33 @@ fn transform_memory_item(row: &D1Row, dedupe_key: &str) -> Result<String, String
         serde_json::from_str(&hosted).map_err(|_| "payload_not_json".to_owned())?;
 
     let id = required_text(row, "id")?;
-    let scope = payload
-        .get("scope")
-        .filter(|scope| scope.is_object())
-        .cloned();
+    // Scope binding from the payload, using lighting_core's own normalisation: `scope_key` is
+    // defined as the hash of the normalised scope, so it is derived exactly as the native
+    // capture path derives it. Without it a migrated item is excluded from every scoped read
+    // (Ember F-A3), which would make migrated lessons vanish from scoped packs entirely.
+    let (scope, scope_key) = match payload.get("scope").filter(|scope| scope.is_object()) {
+        Some(raw) => {
+            let mut map: Scope = Scope::new();
+            if let Some(object) = raw.as_object() {
+                for (key, value) in object {
+                    if let Some(value) = value.as_str() {
+                        map.insert(key.clone(), value.to_owned());
+                    }
+                }
+            }
+            let normalised =
+                lighting_core::normalize_scope(&map).map_err(|_| "scope_invalid".to_owned())?;
+            let hash = lighting_core::scope_hash(&normalised);
+            let rendered = Value::Object(
+                normalised
+                    .into_iter()
+                    .map(|(key, value)| (key, Value::String(value)))
+                    .collect(),
+            );
+            (Some(rendered), Some(hash))
+        }
+        None => (None, None),
+    };
     // The hosted `scope_hash` column is NOT comparable with lighting_core::scope_hash: they
     // are different hash functions over the same scope (the hosted column is a synthetic
     // sh_* value), so comparing them refuses every real row. That is a check that always
@@ -507,7 +530,7 @@ fn transform_memory_item(row: &D1Row, dedupe_key: &str) -> Result<String, String
         "holder_actor_id": payload.get("holder_actor_id").cloned().unwrap_or(Value::Null),
         "scope": scope,
         "visible_to_holders": [],
-        "scope_key": Value::Null,
+        "scope_key": scope_key,
         "salience": required_float(row, "salience")?,
         "reinforcement_count": 0,
         "last_reinforced_at": Value::Null,
@@ -835,6 +858,11 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             let key = record_key("memory_item", row)?;
             let dedupe_key = format!("d1:{key}");
             let payload = require_decodes(transform_memory_item(row, &dedupe_key)?, "memory_item")?;
+            // Decoded BEFORE the payload moves into the record, so the projection columns are
+            // derived from the same text the store will read (a payload moved first and parsed
+            // after is a borrow error, which is how the first attempt at this failed).
+            let decoded: Value =
+                serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
             object.insert("payload".to_owned(), payload.into());
             object.insert("content".to_owned(), required_text(row, "content")?.into());
             object.insert(
@@ -851,7 +879,14 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
             object.insert("dedupe_key".to_owned(), dedupe_key.into());
             object.insert("visible_to_holders".to_owned(), Value::Array(Vec::new()));
-            warnings.push("scope_binding_absent_fail_closed");
+            if decoded["scope_key"].is_null() {
+                // Unbound: excluded from every scoped read. Reported, never silent.
+                warnings.push("scope_binding_absent_fail_closed");
+            } else {
+                // The store filters scoped reads on this column, so the payload alone is not
+                // enough: the binding has to be projected, exactly as the capture path does.
+                object.insert("scope_key".to_owned(), decoded["scope_key"].clone());
+            }
             warnings.push("dedupe_key_synthesized");
         }
         "correction_idempotency" => {
