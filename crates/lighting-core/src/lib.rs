@@ -19,6 +19,7 @@ pub mod epistemic;
 pub mod identity;
 pub mod ledger;
 pub mod lexical;
+pub mod mcp_contract;
 pub mod memory;
 pub mod memory_path;
 pub mod receipt;

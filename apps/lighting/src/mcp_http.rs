@@ -159,6 +159,63 @@ mod tests {
     use super::*;
 
     #[test]
+    /// The native surfaces must match the shared transport contract.
+    ///
+    /// `lighting-core::mcp_contract` is the single authority for which tool names
+    /// exist on which surface. This is the native side of that agreement: a tool added
+    /// or renamed here either updates the contract deliberately or fails.
+    #[test]
+    fn native_catalogue_matches_the_shared_contract() {
+        use lighting_core::mcp_contract::{
+            NATIVE_HTTP_READ_TOOLS, SHARED_CORE_TOOLS, native_stdio_tools,
+        };
+
+        let mut declared: Vec<String> = crate::mcp::tool_definitions()
+            .iter()
+            .map(|definition| {
+                definition
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .expect("every native tool definition names itself")
+                    .to_owned()
+            })
+            .collect();
+        declared.sort();
+
+        let expected: Vec<String> = native_stdio_tools()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            declared, expected,
+            "the native stdio catalogue drifted from lighting_core::mcp_contract"
+        );
+
+        for shared in SHARED_CORE_TOOLS {
+            assert!(
+                declared.contains(&shared.to_owned()),
+                "{shared} is shared-core and must be on the native surface"
+            );
+        }
+
+        // The HTTP surface is a declared narrowing, not an independent catalogue.
+        // Compared as a set: presentation order is not part of the contract.
+        let mut served: Vec<&str> = REMOTE_READ_TOOLS.to_vec();
+        served.sort_unstable();
+        let mut contract: Vec<&str> = NATIVE_HTTP_READ_TOOLS.to_vec();
+        contract.sort_unstable();
+        assert_eq!(
+            served, contract,
+            "the HTTP surface drifted from lighting_core::mcp_contract"
+        );
+        for name in REMOTE_READ_TOOLS {
+            assert!(
+                declared.contains(&(*name).to_owned()),
+                "the HTTP surface serves {name}, which must exist natively"
+            );
+        }
+    }
+
     fn remote_catalog_contains_only_the_four_read_tools_with_safety_hints() {
         let tools = remote_read_tools();
         let names = tools

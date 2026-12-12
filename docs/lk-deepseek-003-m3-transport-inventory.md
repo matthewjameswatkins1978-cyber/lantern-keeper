@@ -1,0 +1,97 @@
+# LK-DEEPSEEK-003 Mission 3 — transport inventory and the shared contract
+
+Status: **INVENTORY VERIFIED FROM CODE; NAME-AND-SHAPE CONTRACT NOW ENFORCED BY TESTS.
+Behavioural differential testing is NOT done — see "What is not covered".**
+
+Three MCP surfaces exist. They do not expose the same tools, and there is no reason
+they should expose *identical* sets — but the divergence was previously undocumented,
+so a client written against one surface discovered the others by failing.
+
+## The catalogue, as it actually is
+
+Read from `apps/lighting/src/mcp.rs` (native stdio), `apps/lighting/src/mcp_http.rs`
+(native Streamable-HTTP) and `crates/lantern-mcp-core/src/lib.rs` (hosted worker).
+
+| tool | native stdio | native HTTP | hosted |
+| --- | --- | --- | --- |
+| `lantern_status` | yes | yes | yes |
+| `lantern_search` | yes | yes | yes |
+| `lantern_context` | yes | yes | yes |
+| `lantern_why` | yes | yes | yes |
+| `lantern_remember` | yes | — | yes |
+| `lantern_correct` | yes | — | yes |
+| `lantern_foreman_queue` | yes | — | — |
+| `lantern_foreman_review` | yes | — | — |
+| `lantern_get_source` | — | — | yes |
+| `lantern_list_notes` | — | — | yes |
+| `lantern_get_section` | — | — | yes |
+| `lantern_access_set` | — | — | yes |
+| `lantern_access_get` | — | — | yes |
+| `lantern_access_list` | — | — | yes |
+| `lantern_access_bind_credential` | — | — | yes |
+
+Totals: **8 native stdio, 4 native HTTP, 13 hosted.** Six tools are shared core;
+two are native-only; seven are hosted-only.
+
+## The divergences that actually matter
+
+1. **Scope is required on the hosted seam and advisory natively.** Every hosted
+   tool except `lantern_status` takes a required `scope` and partitions on it. On the
+   native surface, scope arrives in the request body and — until the correction route
+   was wired — was unauthenticated. A client that trusts one surface's tenancy
+   guarantees does not get them on the other.
+2. **The HTTP surface is a read-only narrowing, not a catalogue.** It serves four
+   shared-core tools and refuses everything else with `-32601`. That is deliberate:
+   a Streamable-HTTP listener is reachable beyond the local machine.
+3. **The foreman pair has no hosted equivalent.** The hosted lane has no foreman
+   queue, so those two tools cannot be part of any shared contract yet.
+4. **The access plane is hosted-only.** `lantern_access_*` has no native
+   control-plane route; the native identity boundary (Mission 2) is a library and a
+   route guard, not an enrolled admin surface.
+5. **Error shape differs.** Hosted returns tool-domain refusals as HTTP 200 with
+   `result.isError`; native returns typed `ApiError` codes with corresponding status
+   codes. Same failure, two shapes.
+
+## What is now enforced
+
+`lighting_core::mcp_contract` is the single authority for which tool names exist on
+which surface, and it partitions them into `SHARED_CORE_TOOLS` (6),
+`NATIVE_ONLY_TOOLS` (2), `HOSTED_ONLY_TOOLS` (7) and `NATIVE_HTTP_READ_TOOLS` (4).
+
+Drift now fails a test on the side that changed:
+
+- `lighting-core` — the categories are disjoint, prefix-consistent, sorted, and each
+  surface list is exactly its categories combined (4 tests).
+- `crates/lantern-mcp-core/tests/transport_catalog.rs` — the hosted catalogue equals
+  `hosted_tools()`; every shared-core tool is present; **only `lantern_status` may
+  omit a required `scope`** (verified from the catalogue, and the one legitimate
+  exemption, since status reports on the deployment rather than acting on a scope);
+  no hosted tool is on neither list.
+- `apps/lighting/src/mcp_http.rs` — the native stdio catalogue equals
+  `native_stdio_tools()`; every shared-core tool is present; the HTTP surface equals
+  `NATIVE_HTTP_READ_TOOLS` as a set (presentation order is not part of the contract).
+
+Before this, adding a tool to one surface was invisible to the others. It is now a
+compiler-and-test-visible decision.
+
+## What is not covered, stated plainly
+
+- **No behavioural differential test.** The contract pins names and shapes, not
+  semantics. Two surfaces can agree on `lantern_search` and still differ in ranking,
+  scope enforcement or error codes — and they do, per points 1 and 5 above. Proving
+  behaviour parity needs a harness that drives all three surfaces with the same
+  request and compares results; that is a real piece of work, not a test tweak.
+- **No single implementation shared across surfaces.** Native stdio and HTTP already
+  share `tool_definitions()`, which is why the HTTP list is generated rather than
+  hand-written. The hosted catalogue is a separate implementation in
+  `lantern-mcp-core` because it is a different deployment with a different storage
+  seam. Replacing it with a shared implementation is an architectural change that
+  should follow the hosted lane's own convergence work, not be forced now.
+- **Tool descriptions are not compared.** They can and do differ in wording.
+
+## Next action
+
+Build the behavioural harness: one request set, driven against native stdio and the
+hosted worker, comparing outcome *classes* (accepted / refused-for-scope /
+refused-for-credential / not-found) rather than payloads, since payload differences
+are expected where the storage seams differ.
