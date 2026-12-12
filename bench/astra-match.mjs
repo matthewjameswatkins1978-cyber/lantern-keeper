@@ -153,3 +153,89 @@ for(const k of [2,8,32,64]){
   assert.equal(checkFlow(edges,q,{...f,loads:f.loads.with(0,0)}),null);
   assert.equal(checkFlow(edges,q,{...f,cut:[n-1]}),null);
 }
+// Bounded incomplete provenance. All completions lie between known and
+// possible arcs. The two extremes must themselves be valid DAGs.
+function envelope(edges,q,required,possible){
+  const solveAt=mask=>{
+    const graph=edges.filter((_,i)=>mask&(1<<i));
+    const proof=aggregate(graph,solve(prepare(q.length,graph),q));
+    let j=0;
+    return {cost:checkFlow(graph,q,proof),cut:proof.cut,
+      loads:edges.map((_,i)=>mask&(1<<i)?proof.loads[j++]:0)};
+  };
+  const low=solveAt(required),high=solveAt(possible);
+  if(low.cost===high.cost){
+    // Same proof works across ALL completions. Its positive flow is
+    // present even at the lower extreme. Its cut respects the upper.
+    return {proof:{cut:high.cut,loads:low.loads},cost:low.cost};
+  }
+  // Upper flow has more units than the lower cut's disagreements can
+  // explain. At least one used arc crosses that cut in the wrong direction.
+  const cut=new Set(low.cut);
+  const ask=edges.findIndex(([a,b],i)=>high.loads[i]>0&&!cut.has(a)&&cut.has(b));
+  assert.ok(ask>=0&&!(required&(1<<ask))&&(possible&(1<<ask)));
+  return {ask};
+}
+const universe=arcs.filter(([i,j])=>i<j);
+const graphs=range(64).map(mask=>universe.filter((_,i)=>mask&(1<<i)));
+let settled=0,uncertain=0,verified=0;
+for(let i=0;i<81;i++){
+  const q=range(4).map(j=>Math.floor(i/3**j)%3);
+  const truth=graphs.map(e=>brute(e,q));
+  for(let lo=0;lo<64;lo++) for(let hi=lo;hi<64;hi++){
+    if((lo&hi)!==lo) continue;
+    const r=envelope(universe,q,lo,hi);
+    if(r.proof){
+      if(lo!==hi) settled++;
+      for(let m=lo;m<=hi;m++) if((m&lo)===lo&&(m&hi)===m){
+        const loads=r.proof.loads.filter((_,j)=>m&(1<<j));
+        assert.equal(checkFlow(graphs[m],q,{cut:r.proof.cut,loads}),truth[m]);
+        assert.equal(r.cost,truth[m]);
+        verified++;
+      }
+    } else {
+      assert.notEqual(truth[lo],truth[hi]); uncertain++;
+    }
+  }
+}
+console.log('incomplete: determined, uncertain, proof replays incl complete',settled,uncertain,verified);
+// Full six-arc uncertainty, independent fair existence bits, unit query
+// price, exact answer required. Offline optimum by decision-tree DP.
+function policy(q,mode){
+  const cache=new Map();
+  function visit(lo,hi){
+    const key=lo*64+hi;
+    if(cache.has(key)) return cache.get(key);
+    const r=envelope(universe,q,lo,hi);
+    if(r.proof) return 0;
+    const open=range(6).filter(i=>(hi^lo)&(1<<i));
+    // Stronger local ordering: directly incompatible endpoints first,
+    // then only arcs on a potential path between such endpoints.
+    const relevant=open.filter(i=>{
+      const [a,b]=universe[i];
+      return q.slice(0,a+1).includes(0)&&q.slice(b).includes(1);
+    });
+    const direct=relevant.find(i=>q[universe[i][0]]===0&&q[universe[i][1]]===1);
+    const choices=mode==='optimal'?open:[mode==='fixed'?open[0]:
+      mode==='direct'?(direct??relevant[0]):r.ask];
+    const cost=1+Math.min(...choices.map(i=>
+      (visit(lo|(1<<i),hi)+visit(lo,hi^(1<<i)))/2));
+    cache.set(key,cost);
+    return cost;
+  }
+  return visit(0,63);
+}
+const results=[];
+for(let i=0;i<81;i++){
+  const q=range(4).map(j=>Math.floor(i/3**j)%3);
+  const [fixed,conflict,optimal]=['fixed','conflict','optimal'].map(m=>policy(q,m));
+  assert.ok(optimal<=conflict&&optimal<=fixed);
+  const direct=policy(q,'direct');
+  assert.ok(optimal<=direct);
+  if(optimal) results.push({q,fixed,direct,conflict,optimal});
+}
+console.log('nontrivial policies',results.length);
+for(const k of ['fixed','direct','conflict','optimal'])
+  console.log(k,results.reduce((n,x)=>n+x[k],0)/results.length);
+console.log('largest excess',results.sort((a,b)=>
+  (b.conflict-b.optimal)-(a.conflict-a.optimal))[0]);
