@@ -86,6 +86,16 @@ run), total elapsed time, and monetary cost where the lane reports it
    is structural, not tuned. This is preliminary H2 evidence (B2 >= B1 on
    this corpus with zero added dependencies), measured, not claimed: n=12
    cases, selection layer only, no fetch gate and no model involved.
+
+   **Gate 1 - C/D arms: covered by existing suites (cross-references, no
+   duplicate tests written):** C-arm pack assembly and whitelist closure
+   are gated by `ew6_resumption_fixture` and `continuation_envelope_v2`
+   (5 gates incl. availability-term exclusion and retired-value naming);
+   D-arm mechanisms are gated by `contradiction_closure` (7),
+   `evidence_bundle` (3), `door_reopening` (4). The D-superset property
+   (additions never displace C content) holds by construction - selection
+   runs before closure/bundle rendering - and is re-asserted implicitly by
+   those suites passing unchanged after each rung landed.
 2. **Small pilot:** 2 task families × 3 tasks × 5 arms, n=2 paired runs
    where affordable; paired by task and seed order.
 3. **Scale only if gates 1–2 show signal:** add families, raise n, add the
