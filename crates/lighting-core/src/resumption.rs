@@ -214,9 +214,12 @@ pub enum StateGap {
     MissingRuleRevision,
     IncompleteHistory,
     /// Records whose position or stance is ambiguous: a future question on
-    /// these keys could not be answered from this pack.
+    /// these keys could not be answered from this pack. Every entry keeps
+    /// its lane: a lane-stripped gap rebuilt requests by first-match over
+    /// the records, which could name the wrong lane and leave the gap
+    /// permanently unclosable (F-C1, Ember adversarial).
     AmbiguousEvidence {
-        keys: Vec<SemanticKey>,
+        entries: Vec<(Lane, SemanticKey)>,
     },
     /// Carried records whose projection was invalidated: refresh before
     /// relying on them.
@@ -437,7 +440,7 @@ pub fn assess_resumption(
     }
     if !ambiguous_keys.is_empty() {
         gaps.push(StateGap::AmbiguousEvidence {
-            keys: ambiguous_keys.into_iter().map(|(_, key)| key).collect(),
+            entries: ambiguous_keys.into_iter().collect(),
         });
     }
     if !stale_ids.is_empty() {
@@ -479,16 +482,10 @@ pub fn assess_resumption(
                     });
                 }
             }
-            StateGap::AmbiguousEvidence { keys } => {
-                for key in keys {
-                    let lane = request
-                        .records
-                        .iter()
-                        .find(|record| record.counts_as_evidence() && &record.evidence.key == key)
-                        .map(|record| record.lane)
-                        .unwrap_or(Lane::Beliefs);
+            StateGap::AmbiguousEvidence { entries } => {
+                for (lane, key) in entries {
                     evidence_required.push(EvidenceRequest {
-                        lane: Some(lane),
+                        lane: Some(*lane),
                         target: RequestTarget::Key(key.clone()),
                         closes: gap.clone(),
                     });
@@ -659,7 +656,7 @@ mod tests {
             report.resumable_state,
             StateStatus::Insufficient {
                 gaps: vec![StateGap::AmbiguousEvidence {
-                    keys: vec![key("s", "future")]
+                    entries: vec![(Lane::Beliefs, key("s", "future"))]
                 }]
             }
         );
@@ -926,5 +923,81 @@ mod tests {
         // State is still sufficient: the pack is reusable, today's question
         // is simply not answered by it.
         assert!(report.state_sufficient());
+    }
+
+    #[test]
+    fn ambiguous_key_in_two_lanes_requests_both_lanes() {
+        // F-C1 / Ember pin C2: the same key ambiguous in Beliefs and Claims
+        // must produce one request per lane. A lane-stripped gap rebuilt its
+        // requests by first-match, so the Claims ambiguity could never
+        // close and a requester could loop on evidence_required forever.
+        let mut request = clean_request();
+        request.records.push(oriented(
+            Lane::Beliefs,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            EvidenceRecord {
+                position: EvidencePosition::Unknown,
+                ..evidence("r-b", key("s", "both"), "beliefs-side")
+            },
+        ));
+        request.records.push(oriented(
+            Lane::Claims,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            EvidenceRecord {
+                position: EvidencePosition::Unknown,
+                ..evidence("r-c", key("s", "both"), "claims-side")
+            },
+        ));
+        let report = assess_resumption(&request).expect("assess");
+
+        assert!(!report.state_sufficient());
+        let lanes: Vec<Lane> = report
+            .evidence_required
+            .iter()
+            .map(|req| req.lane.expect("key requests are lane-qualified"))
+            .collect();
+        assert_eq!(lanes.len(), 2, "one request per ambiguous lane: {lanes:?}");
+        assert!(lanes.contains(&Lane::Beliefs));
+        assert!(lanes.contains(&Lane::Claims));
+        assert!(report.evidence_required.iter().all(|req| matches!(
+            req.target,
+            RequestTarget::Key(ref k) if *k == key("s", "both")
+        )));
+    }
+
+    #[test]
+    fn ambiguous_claim_key_is_not_hijacked_by_a_known_belief_record() {
+        // F-C1 / Ember pin C3: ambiguity isolated in Claims while a
+        // known-position Beliefs record carries the same key and is listed
+        // FIRST. The first-match rebuild picked the Beliefs lane and the
+        // real gap never closed; the repaired gap keeps the lane beside
+        // the key.
+        let mut request = clean_request();
+        request.records.push(oriented(
+            Lane::Beliefs,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            evidence("r-known", key("s", "shared"), "known-beliefs"),
+        ));
+        request.records.push(oriented(
+            Lane::Claims,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            EvidenceRecord {
+                position: EvidencePosition::Unknown,
+                ..evidence("r-amb", key("s", "shared"), "ambiguous-claims")
+            },
+        ));
+        let report = assess_resumption(&request).expect("assess");
+
+        assert!(!report.state_sufficient());
+        assert_eq!(report.evidence_required.len(), 1);
+        assert_eq!(report.evidence_required[0].lane, Some(Lane::Claims));
+        assert_eq!(
+            report.evidence_required[0].target,
+            RequestTarget::Key(key("s", "shared"))
+        );
     }
 }
