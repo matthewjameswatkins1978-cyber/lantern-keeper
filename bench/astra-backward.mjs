@@ -109,3 +109,41 @@ console.log('negative, positive, unresolved',byWitness);
 // Exact applicability of one-bit witness. Staleness permits false positives.
 assert.equal(anchored('RG',15),true);
 assert.equal(anchored('RG',16),false);
+// Offline bottleneck: one fixed question before future evidence arrives.
+// Enumerate all 15 unordered nontrivial partitions. Uniform starting
+// state and uniform suffixes. Weight a missed positive separately.
+function learnBits(length){
+  let histogram=new Map([[initial,1]]);
+  for(let n=0;n<length;n++){
+    const next=new Map();
+    for(const [m,count] of histogram) for(const e of events){
+      const p=m?compiled(m,e):0;
+      next.set(p,(next.get(p)??0)+count);
+    }
+    histogram=next;
+  }
+  const scores=[];
+  for(let mask=1;mask<=15;mask++){
+    let pos=0,neg=0;
+    for(const [m,count] of histogram) for(let q=0;q<5;q++){
+      const set=mask&bit(q)?mask:all^mask;
+      if(!(set&m)) neg+=count;
+      if((set&m)===set) pos+=count;
+    }
+    scores.push({mask,pos,neg,total:pos+neg});
+  }
+  return scores;
+}
+for(const n of [0,1,2,6,12]){
+  const scores=learnBits(n);
+  const maximize=k=>scores.slice().sort((a,b)=>b[k]-a[k])[0];
+  console.log('horizon, best coverage, best positive',n,maximize('total'),maximize('pos'));
+}
+// Independent raw enumeration for all fixed partitions at depth six.
+for(const {mask,total} of learnBits(6)){
+  let hit=0;
+  for(const w of words) for(const set of [mask,all^mask]){
+    if(anchored(w,set)!==undefined) hit+=set.toString(2).split('1').length-1;
+  }
+  assert.equal(hit,total);
+}
