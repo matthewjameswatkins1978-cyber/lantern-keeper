@@ -139,11 +139,19 @@ pub async fn record_correction(
 
 pub async fn compile_context(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<crate::epistemic_dto::ContextCompileRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // Reads are guarded too. Retrieval is where tenancy leaks, and a scoped context
+    // compile that is not authorized is a cross-scope read dressed as a search.
+    if let Err(failure) =
+        crate::identity::guard_read(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
     match service.compile_context(request).await {
         Ok(pack) => (StatusCode::OK, Json(serde_json::json!({"context": pack}))),
         Err(error) => error_response(error),

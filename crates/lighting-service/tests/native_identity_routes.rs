@@ -339,3 +339,56 @@ async fn a_soft_memory_write_on_a_granted_scope_passes_the_guard()
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }
+
+fn context_body(scope: &Scope) -> String {
+    serde_json::json!({
+        "query": "status of unit-a",
+        "scope": scope
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn the_scoped_context_read_is_guarded_like_a_write_route()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Retrieval is where tenancy leaks. A scoped context compile that is not
+    // authorized is a cross-scope read dressed as a search, so it gets the same guard
+    // as the write routes — with Read access rather than Write.
+    let harness = harness("context-guard", IdentityMode::Require).await?;
+
+    let (status, body) = post(
+        &harness,
+        "/api/v1/epistemic/context",
+        context_body(&lantern()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(code(&body), "credential_required");
+
+    let (status, body) = post(
+        &harness,
+        "/api/v1/epistemic/context",
+        context_body(&other()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(code(&body), "scope_forbidden");
+
+    let (status, body) = post(
+        &harness,
+        "/api/v1/epistemic/context",
+        context_body(&lantern()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+        "a granted scope must pass the read guard, got {} body: {body}",
+        status.as_u16()
+    );
+
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}

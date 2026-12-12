@@ -319,19 +319,41 @@ pub async fn authorize_scope(
 /// An absent or empty scope means the write is deliberately unscoped; there is then no
 /// tenancy to authorize, but a credential is still required in `Require` mode because
 /// the caller is resolved unconditionally first.
+pub async fn guard_access(
+    identity: Option<&IdentityService>,
+    headers: &axum::http::HeaderMap,
+    scope: Option<&Scope>,
+    access: Access,
+) -> Result<CallerContext, AuthFailure> {
+    let caller = caller_from_headers(identity, headers).await?;
+    match scope {
+        Some(scope) if !scope.is_empty() => {
+            authorize_scope(identity, &caller, scope, access).await?;
+        }
+        _ => {}
+    }
+    Ok(caller)
+}
+
+/// Guard a write route: resolve the caller, then authorize the scope for writing.
 pub async fn guard_write(
     identity: Option<&IdentityService>,
     headers: &axum::http::HeaderMap,
     scope: Option<&Scope>,
 ) -> Result<CallerContext, AuthFailure> {
-    let caller = caller_from_headers(identity, headers).await?;
-    match scope {
-        Some(scope) if !scope.is_empty() => {
-            authorize_scope(identity, &caller, scope, Access::Write).await?;
-        }
-        _ => {}
-    }
-    Ok(caller)
+    guard_access(identity, headers, scope, Access::Write).await
+}
+
+/// Guard a read route: resolve the caller, then authorize the scope for reading.
+///
+/// Reads matter as much as writes: retrieval is where tenancy leaks, and a scoped
+/// context compile that is not authorized is a cross-tenant read.
+pub async fn guard_read(
+    identity: Option<&IdentityService>,
+    headers: &axum::http::HeaderMap,
+    scope: Option<&Scope>,
+) -> Result<CallerContext, AuthFailure> {
+    guard_access(identity, headers, scope, Access::Read).await
 }
 
 pub fn authorization_header(headers: &axum::http::HeaderMap) -> Option<String> {
