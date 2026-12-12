@@ -65,6 +65,7 @@ function check(edits){
   counters.reread=(counters.reread??0)+dirty.reduce((n,k)=>n+(index.get(k)?.length??0),0);
   const named=new Set(edits.flat().filter(Boolean).map(r=>r.reference));
   const after=new Set(edits.map(e=>e[1]).filter(Boolean).map(key));
+  for(const n of [1,3,6,9]) rankedCheck(rows,edits,n);
   counters.cases++;
   for(const [i,k] of keys.entries()){
     const answer=reference(rows,k), prior=baseValues[i];
@@ -79,6 +80,25 @@ function check(edits){
     counters.keys+=Number(dirty.includes(k));
     counters.full++; counters.scope+=Number(edits.length>0);
   }
+}
+const totals={tested:0,rebuilds:0,falseReuse:0,missedByIds:0,avoidable:0};
+const order=(a,b)=>b.current_value.length-a.current_value.length ||
+  (a.reference<b.reference?-1:a.reference>b.reference?1:0);
+const top=(rows,n)=>rows.filter(active).sort(order).slice(0,n);
+function rankedCheck(rows,edits,n){
+  const before=top(live,n);
+  const watch=new Set(before.map(r=>r.reference));
+  const touched=edits.some(([b])=>b&&watch.has(b.reference));
+  const crosses=edits.some(([,a])=>a&&active(a)&&
+    (before.length<n||order(a,before.at(-1))<0));
+  // This is the sole decision that sees the cache and the delta only.
+  const invalid=touched||crosses;
+  const changed=!equal(before,top(rows,n));
+  totals.tested++;
+  totals.rebuilds+=Number(invalid);
+  totals.falseReuse+=Number(changed&&!invalid);
+  totals.avoidable+=Number(!changed&&invalid);
+  totals.missedByIds+=Number(changed&&!touched);
 }
 check([]);
 for(const r of live){
@@ -95,6 +115,9 @@ for(const r of live){
 for(const a of live) for(const b of live) if(a!==b)
   check([[a,null],[b,{...b,state:'Active'}]]);
 console.log(counters);
+console.log(totals);
+assert.equal(totals.falseReuse,0);
+assert.ok(totals.missedByIds>0);
 assert.ok(counters.idsMiss>0 && counters.afterMiss>0);
 const empty={from:9,complete:true,edits:[]};
 for(const delta of [{actor:'other'},{rights:4},{scope:'other'},{rule:2},{from:8}])
@@ -111,3 +134,12 @@ const winner=rs=>rs.filter(active).sort((a,b)=>score(b)-score(a))[0];
 const challenger={...live[0],predicate_key:'new',reference:'new',current_value:'x'.repeat(256)};
 assert.deepEqual(refresh(live,{...empty,edits:[[null,challenger]]},[key(winner(live))],contract),[]);
 assert.notEqual(winner(live).reference,winner([...live,challenger]).reference);
+// Corpus-dependent tie-breaking invalidates the old threshold even if
+// a new record cannot win. Prefer rarer categories at equal base score.
+const toy=[{id:'a',cat:'red',score:2},{id:'b',cat:'blue',score:2}];
+function rare(rows){
+  const count=x=>rows.filter(y=>y.cat===x.cat).length;
+  return rows.slice().sort((a,b)=>b.score-a.score||count(a)-count(b))[0].id;
+}
+assert.equal(rare(toy),'a');
+assert.equal(rare([...toy,{id:'z',cat:'red',score:0}]),'b');
