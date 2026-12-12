@@ -63,3 +63,28 @@ fn every_shared_core_tool_is_present_and_declares_its_scope_requirement() {
          must take one because the hosted seam partitions on it"
     );
 }
+
+#[test]
+fn hosted_only_tools_are_not_claimed_as_shared() {
+    let names = catalog_names();
+    for hosted_only in HOSTED_ONLY_TOOLS {
+        assert!(
+            names.contains(&hosted_only.to_owned()),
+            "{hosted_only} is declared hosted-only, so the hosted catalogue must expose it"
+        );
+        assert!(
+            !SHARED_CORE_TOOLS.contains(&hosted_only),
+            "{hosted_only} cannot be both hosted-only and shared-core"
+        );
+    }
+    // Nothing may sit in the catalogue without being declared on one of the lists.
+    let declared: BTreeSet<&str> = SHARED_CORE_TOOLS.into_iter().collect();
+    for name in &names {
+        if !declared.contains(name.as_str()) {
+            assert!(
+                HOSTED_ONLY_TOOLS.contains(&name.as_str()),
+                "{name} is in the hosted catalogue but declared on neither list"
+            );
+        }
+    }
+}

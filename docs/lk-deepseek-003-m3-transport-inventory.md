@@ -89,6 +89,52 @@ compiler-and-test-visible decision.
   should follow the hosted lane's own convergence work, not be forced now.
 - **Tool descriptions are not compared.** They can and do differ in wording.
 
+## Authorisation differential harness
+
+`crates/lantern-mcp-core/tests/authorization_differential.rs` drives **both** decision
+functions over the same matrix — hosted `lantern_mcp_core::authorize` and native
+`lighting_core::identity::authorize` — and compares **outcome class** (allow / deny),
+not payloads or error wording, because the surfaces legitimately word refusals
+differently.
+
+Agreement is asserted, and therefore enforced, on the four cases that matter:
+
+| case | hosted | native |
+| --- | --- | --- |
+| granted scope, read+write grant, read request | allow | allow |
+| granted scope, read+write grant, write request | allow | allow |
+| granted scope, read-only grant, write request | deny | deny |
+| scope never granted | deny | deny |
+| wider scope requested than granted | deny | deny |
+
+### One divergence, pinned rather than hidden
+
+When a credential has **no per-scope grants**, the models genuinely differ: hosted
+falls back to the credential's own scope list plus its read/write ceiling (allow),
+while native has only per-scope grants (deny). Both are internally consistent and
+fail closed within their own model. The test asserts `hosted = allow`, `native = deny`,
+and that they are **not equal** — so if the models ever converge, the pin fails and has
+to be removed deliberately instead of going stale.
+
+An ordering detail the same test exposed: when grants *are* present, hosted checks
+them and returns without consulting the credential ceiling, which is why the divergence
+only appears in the no-grants case. That was not obvious from reading either function
+in isolation.
+
+### One asymmetry with nothing to compare
+
+`lantern_access_*` requires the workshop-steward flag on the principal itself, never
+implied by scopes or grants. The native surface has no control-plane routes, so there is
+nothing to differentially test; the test records the hosted refusal so the asymmetry is
+deliberate rather than forgotten.
+
+### Still not covered
+
+Tool-level behaviour — ranking, persistence, error codes, payload shape — is not
+compared. That needs a harness that runs the hosted **worker**, which lives in its own
+workspace outside the buildable set here. The decision layer is now differentially
+tested; the request/response layer is not.
+
 ## Next action
 
 Build the behavioural harness: one request set, driven against native stdio and the
