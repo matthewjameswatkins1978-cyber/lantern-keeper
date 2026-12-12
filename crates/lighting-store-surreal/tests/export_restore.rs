@@ -3,10 +3,13 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
-use lighting_core::{Memory, MemoryKind, MemoryRepository, NewMemory};
+use lighting_core::{
+    CorrectionIdempotencyRecord, EpistemicRepository, Memory, MemoryKind, MemoryRepository,
+    NewMemory,
+};
 use lighting_store_surreal::{
-    StoreConfig, SurrealLedgerRepository, SurrealMemoryPathRepository, SurrealMemoryRepository,
-    SurrealSourceRepository, SurrealStore,
+    StoreConfig, SurrealEpistemicRepository, SurrealLedgerRepository, SurrealMemoryPathRepository,
+    SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
 };
 use uuid::Uuid;
 
@@ -96,5 +99,185 @@ async fn export_restore_replay_preserves_logical_count() -> Result<(), Box<dyn s
     let _ = std::fs::remove_dir_all(export_path);
     let _ = std::fs::remove_dir_all(restore_path);
     let _ = std::fs::remove_dir_all(restored.directory);
+    Ok(())
+}
+
+fn proof_memory(content: &str) -> Memory {
+    let now = Utc::now();
+    Memory::new(NewMemory {
+        content: content.to_owned(),
+        kind: MemoryKind::Fact,
+        project_id: None,
+        confidence: 0.9,
+        importance: 0.8,
+        recorded_at: now,
+        known_at: now,
+        observed_at: None,
+        valid_from: now,
+        valid_until: None,
+        derived_from: vec!["source:restore-proof".to_owned()],
+        updates: Vec::new(),
+        extends: Vec::new(),
+        supersedes: Vec::new(),
+        contradicts: Vec::new(),
+        supports: Vec::new(),
+        agent: "restore-test".to_owned(),
+    })
+    .expect("proof memory is valid")
+}
+
+/// Durability state is part of the migration surface, not an implementation
+/// detail. A restored store that loses `correction_idempotency` re-accepts a
+/// replayed correction key and can double-apply it, so the surviving record is
+/// asserted directly instead of inferred from a total record count.
+#[tokio::test]
+async fn restore_carries_correction_idempotency_state() -> Result<(), Box<dyn std::error::Error>> {
+    let source_path = test_path("export-idem-source");
+    let export_path = test_path("export-idem");
+    let restore_path = test_path("export-idem-restore");
+
+    let source_store =
+        SurrealStore::connect(&embedded_config(source_path.clone(), "source")).await?;
+    initialise_store(&source_store).await?;
+    SurrealEpistemicRepository::new(source_store.clone())
+        .store_correction_idempotency(CorrectionIdempotencyRecord {
+            key: "correction-key-1".to_owned(),
+            payload_hash: "a".repeat(64),
+            result_json: "{\"accepted\":true}".to_owned(),
+            created_at: Utc::now(),
+        })
+        .await?;
+
+    let original = source_store.export_to(&export_path).await?;
+    assert_eq!(
+        original.record_counts.get("correction_idempotency"),
+        Some(&1),
+        "the export must carry correction idempotency state"
+    );
+
+    let restore_store =
+        SurrealStore::connect(&embedded_config(restore_path.clone(), "restored")).await?;
+    initialise_store(&restore_store).await?;
+    let summary = restore_store.restore_from(&export_path).await?;
+    assert!(
+        summary.verified,
+        "restore must verify every exported record id"
+    );
+    assert_eq!(summary.created, original.record_count);
+    assert_eq!(summary.skipped, 0);
+
+    let record = SurrealEpistemicRepository::new(restore_store.clone())
+        .get_correction_idempotency("correction-key-1")
+        .await?
+        .expect("correction idempotency must survive a restore");
+    assert_eq!(record.payload_hash, "a".repeat(64));
+    assert_eq!(record.result_json, "{\"accepted\":true}");
+
+    let _ = std::fs::remove_dir_all(source_path);
+    let _ = std::fs::remove_dir_all(export_path);
+    let _ = std::fs::remove_dir_all(restore_path);
+    Ok(())
+}
+
+/// Restore is additive and resumable: replaying it, or catching a target up from
+/// a later export, creates only the records the target does not already hold.
+/// This is the mechanism an interrupted restore relies on to finish.
+#[tokio::test]
+async fn restore_creates_only_records_the_target_lacks() -> Result<(), Box<dyn std::error::Error>> {
+    let source_path = test_path("export-resume-source");
+    let first_export = test_path("export-resume-1");
+    let second_export = test_path("export-resume-2");
+    let restore_path = test_path("export-resume-restore");
+
+    let source_store =
+        SurrealStore::connect(&embedded_config(source_path.clone(), "source")).await?;
+    initialise_store(&source_store).await?;
+    let source_memories = SurrealMemoryRepository::new(source_store.clone());
+    source_memories.store(proof_memory("first memory")).await?;
+    let first = source_store.export_to(&first_export).await?;
+    assert_eq!(first.record_count, 1);
+
+    let restore_store =
+        SurrealStore::connect(&embedded_config(restore_path.clone(), "restored")).await?;
+    initialise_store(&restore_store).await?;
+    let initial = restore_store.restore_from(&first_export).await?;
+    assert_eq!(initial.created, first.record_count);
+    assert_eq!(initial.skipped, 0);
+    assert!(initial.verified);
+
+    // A later export from the same source models a target that is only part-way
+    // through: replay must not duplicate, and must fill the gap.
+    source_memories.store(proof_memory("second memory")).await?;
+    let second = source_store.export_to(&second_export).await?;
+    assert_eq!(second.record_count, first.record_count + 1);
+
+    let resume = restore_store.restore_from(&second_export).await?;
+    assert_eq!(resume.created, 1, "only the new record may be created");
+    assert_eq!(resume.skipped, first.record_count);
+    assert!(resume.verified);
+
+    let replay = restore_store.restore_from(&second_export).await?;
+    assert_eq!(replay.created, 0);
+    assert_eq!(replay.skipped, second.record_count);
+
+    let verification = restore_store.verify_restored_from(&second_export).await?;
+    assert_eq!(verification.expected, second.record_count);
+    assert_eq!(verification.present, second.record_count);
+    assert!(verification.verified);
+    assert!(verification.missing.is_empty());
+
+    let _ = std::fs::remove_dir_all(source_path);
+    let _ = std::fs::remove_dir_all(first_export);
+    let _ = std::fs::remove_dir_all(second_export);
+    let _ = std::fs::remove_dir_all(restore_path);
+    Ok(())
+}
+
+/// "A backup file exists" is not evidence that a backup restores. Verification
+/// must name what a target is missing, not merely report a plausible total.
+#[tokio::test]
+async fn verification_names_records_absent_from_an_unrestored_target(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source_path = test_path("export-detect-source");
+    let export_path = test_path("export-detect");
+    let empty_path = test_path("export-detect-empty");
+
+    let source_store =
+        SurrealStore::connect(&embedded_config(source_path.clone(), "source")).await?;
+    initialise_store(&source_store).await?;
+    SurrealMemoryRepository::new(source_store.clone())
+        .store(proof_memory("detectable memory"))
+        .await?;
+    let exported = source_store.export_to(&export_path).await?;
+    assert_eq!(exported.record_count, 1);
+
+    let empty_store =
+        SurrealStore::connect(&embedded_config(empty_path.clone(), "empty")).await?;
+    initialise_store(&empty_store).await?;
+    let before = empty_store.verify_restored_from(&export_path).await?;
+    assert!(!before.verified);
+    assert_eq!(before.expected, 1);
+    assert_eq!(before.present, 0);
+    let absent = before
+        .missing
+        .get("memory")
+        .expect("memory records must be reported absent");
+    assert_eq!(absent.len(), 1);
+    assert!(
+        absent[0].starts_with("memory:"),
+        "an absent record must be named by table and id, got {:?}",
+        absent[0]
+    );
+
+    // The same store verifies only once the export is actually restored.
+    let summary = empty_store.restore_from(&export_path).await?;
+    assert!(summary.verified);
+    let after = empty_store.verify_restored_from(&export_path).await?;
+    assert!(after.verified);
+    assert_eq!(after.present, after.expected);
+
+    let _ = std::fs::remove_dir_all(source_path);
+    let _ = std::fs::remove_dir_all(export_path);
+    let _ = std::fs::remove_dir_all(empty_path);
     Ok(())
 }

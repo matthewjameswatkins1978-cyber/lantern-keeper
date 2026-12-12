@@ -24,7 +24,7 @@ pub use config::{RedactedStoreConfig, StoreConfig};
 pub use connection::{StoreError, SurrealStore};
 pub use envelope_native::{NATIVE_PARTIAL_COMMIT_RISK, NativeStagedEnvelopeWriter};
 pub use epistemic_store::{SurrealEpistemicError, SurrealEpistemicRepository};
-pub use export::{ExportError, ExportSummary, RestoreSummary};
+pub use export::{ExportError, ExportSummary, RestoreSummary, RestoreVerification};
 pub use ledger_store::SurrealLedgerRepository;
 pub use memory_path_store::SurrealMemoryPathRepository;
 pub use memory_store::{

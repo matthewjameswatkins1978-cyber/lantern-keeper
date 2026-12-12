@@ -1,7 +1,7 @@
 //! Engine-independent export for Lantern Keeper data.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -49,11 +49,59 @@ pub struct RestoreSummary {
     pub format: String,
     pub directory: PathBuf,
     pub tables: Vec<String>,
+    /// Records read from the export files (created now plus already present).
     pub record_count: usize,
+    /// Records created in the target store during this restore.
+    pub created: usize,
+    /// Records the target store already held and this restore left untouched.
+    pub skipped: usize,
+    /// True when the target holds every exported record id. Content equality
+    /// is proven separately by re-exporting and comparing `export_hash`.
+    pub verified: bool,
     /// True when the export manifest records an operator-held write fence.
     pub fenced: bool,
     /// Caller-supplied fence id from the manifest, if the export was fenced.
     pub fence_id: Option<String>,
+}
+
+/// Outcome of checking a target store against an export directory without
+/// writing anything. This is the evidence primitive for "the backup restores",
+/// as distinct from "a backup file exists".
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RestoreVerification {
+    pub format: String,
+    pub directory: PathBuf,
+    pub tables: Vec<String>,
+    /// Exported record ids the export describes.
+    pub expected: usize,
+    /// How many of those ids the target store actually holds.
+    pub present: usize,
+    /// Table -> exported record ids absent from the target, bounded per table
+    /// by [`MISSING_SAMPLE_LIMIT`].
+    pub missing: BTreeMap<String, Vec<String>>,
+    /// True when a `missing` list was truncated by the bound, so `missing` is a
+    /// sample rather than the full set of absent ids.
+    pub missing_truncated: bool,
+    pub verified: bool,
+}
+
+/// Maximum absent record ids reported per table, so verification stays bounded
+/// even when a restore is badly incomplete.
+pub const MISSING_SAMPLE_LIMIT: usize = 20;
+
+/// One record read back from an export directory.
+struct ExportRecord {
+    table: String,
+    key: String,
+    record: Value,
+}
+
+/// An export directory that passed manifest and content-hash verification.
+struct ExportContents {
+    format: String,
+    fenced: bool,
+    fence_id: Option<String>,
+    records: Vec<ExportRecord>,
 }
 
 impl SurrealStore {
@@ -104,6 +152,14 @@ impl SurrealStore {
                     "authority_grant",
                     "authority_revocation",
                     "receipt",
+                    // Durability and idempotency state. Omitting these let a
+                    // restored store silently re-accept replayed idempotency
+                    // keys, so a migration or recovery drill could double-apply
+                    // a correction or a bounded transition.
+                    "correction_idempotency",
+                    "bounded_receipt",
+                    "bounded_cas",
+                    "bridge_intent",
                 ],
             ),
             ("projects.ndjson", &["project"]),
@@ -241,20 +297,111 @@ impl SurrealStore {
 
     /// Restore a logical export into a schema-initialised store.
     ///
-    /// The manifest content hash is recomputed in export order and the
-    /// restore is refused before any write on mismatch, so truncated or
-    /// corrupt exports fail closed instead of restoring partial state.
-    /// A recorded fence is reported in the summary; it is not enforced
-    /// here (enforcement belongs to the hosted write path).
+    /// The manifest content hash is recomputed in export order and the restore
+    /// is refused before any write on mismatch, so truncated or corrupt exports
+    /// fail closed instead of restoring partial state. A recorded fence is
+    /// reported in the summary; it is not enforced here (enforcement belongs to
+    /// the hosted write path).
     ///
-    /// Records are UPSERTed by their exported Surreal record ID, so replaying
-    /// the same directory is idempotent. The caller owns the choice of target
-    /// store; normal restore drills must use a fresh isolated database.
+    /// A record is created only when the target does not already hold that
+    /// exported record id. Replaying or resuming the same directory is
+    /// therefore idempotent and an interrupted restore can be re-run to
+    /// completion. Existing records are never overwritten: this restore is
+    /// additive, and repairing a divergent target is a separate, explicit
+    /// decision rather than a side effect of recovery.
+    ///
+    /// After writing, every exported record id is re-checked against the target
+    /// and reported as [`RestoreSummary::verified`]. The caller owns the choice
+    /// of target store; normal restore drills must use a fresh isolated
+    /// database.
     pub async fn restore_from(
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<RestoreSummary, ExportError> {
-        let directory = directory.as_ref().to_path_buf();
+        let directory = directory.as_ref();
+        let contents = self.read_export(directory).await?;
+
+        // One key query per table, not one point lookup per record: restore
+        // cost must scale with table count, not with record count.
+        let mut held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut tables: Vec<String> = Vec::new();
+        let mut created = 0usize;
+        let mut skipped = 0usize;
+
+        for record in &contents.records {
+            if !tables.contains(&record.table) {
+                tables.push(record.table.clone());
+            }
+            if !held.contains_key(&record.table) {
+                let keys = self.existing_keys(&record.table).await?;
+                held.insert(record.table.clone(), keys);
+            }
+            let already_present = held
+                .get(&record.table)
+                .is_some_and(|keys| keys.contains(&record.key));
+            if already_present {
+                skipped += 1;
+                continue;
+            }
+
+            let mut restorable_record = record.record.clone();
+            restorable_record
+                .get_mut("id")
+                .expect("record id was checked while reading the export")
+                .clone_from(&Value::String(record.key.clone()));
+            let mut response = self
+                .query(format!("CREATE {} CONTENT $record;", record.table))
+                .bind(("record", json_to_surreal(&restorable_record, None)))
+                .await
+                .map_err(|source| ExportError::RestoreQuery {
+                    table: record.table.clone(),
+                    source: Box::new(source),
+                })?;
+            let _: Vec<surrealdb::types::Object> =
+                response
+                    .take(0)
+                    .map_err(|source| ExportError::RestoreQuery {
+                        table: record.table.clone(),
+                        source: Box::new(source),
+                    })?;
+
+            if let Some(keys) = held.get_mut(&record.table) {
+                keys.insert(record.key.clone());
+            }
+            created += 1;
+        }
+
+        let verification = self.verify_records(directory, &contents).await?;
+
+        Ok(RestoreSummary {
+            format: contents.format,
+            directory: directory.to_path_buf(),
+            tables,
+            record_count: contents.records.len(),
+            created,
+            skipped,
+            verified: verification.verified,
+            fenced: contents.fenced,
+            fence_id: contents.fence_id,
+        })
+    }
+
+    /// Check a target store against an export directory without writing.
+    ///
+    /// Verifies the manifest content hash, then checks that the target holds
+    /// every exported record id. Use it to prove a restore, to measure how far
+    /// an interrupted restore got, or to audit a store before cutover.
+    pub async fn verify_restored_from(
+        &self,
+        directory: impl AsRef<Path>,
+    ) -> Result<RestoreVerification, ExportError> {
+        let directory = directory.as_ref();
+        let contents = self.read_export(directory).await?;
+        self.verify_records(directory, &contents).await
+    }
+
+    /// Read and content-verify an export directory without touching the store.
+    async fn read_export(&self, directory: &Path) -> Result<ExportContents, ExportError> {
         let manifest_path = directory.join("manifest.json");
         let manifest_text = tokio::fs::read_to_string(&manifest_path)
             .await
@@ -284,7 +431,7 @@ impl SurrealStore {
                 "epistemic.ndjson",
                 "memories.ndjson",
             ] {
-                let bytes = tokio::fs::read(&directory.join(file_name))
+                let bytes = tokio::fs::read(directory.join(file_name))
                     .await
                     .map_err(ExportError::Filesystem)?;
                 verifier.update(&bytes);
@@ -307,8 +454,8 @@ impl SurrealStore {
             .get("files")
             .and_then(Value::as_array)
             .ok_or_else(|| ExportError::InvalidManifest("files must be an array".to_owned()))?;
-        let mut tables = Vec::new();
-        let mut record_count = 0;
+
+        let mut records = Vec::new();
         for file in files {
             let file_name = file
                 .as_str()
@@ -334,9 +481,7 @@ impl SurrealStore {
                 let table = envelope
                     .get("table")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ExportError::InvalidManifest("record has no table".to_owned())
-                    })?;
+                    .ok_or_else(|| ExportError::InvalidManifest("record has no table".to_owned()))?;
                 if !is_export_table(table) {
                     return Err(ExportError::InvalidManifest(format!(
                         "table {table:?} is not restorable"
@@ -345,58 +490,117 @@ impl SurrealStore {
                 let record = envelope.get("record").ok_or_else(|| {
                     ExportError::InvalidManifest("record envelope has no record".to_owned())
                 })?;
-                let record_id = record.get("id").and_then(Value::as_str).ok_or_else(|| {
-                    ExportError::InvalidManifest(format!("{table} record has no text id"))
-                })?;
-                let record_key = restore_key(table, record_id)?;
-                let target = format!("{table}:`{record_key}`");
-                let existing: Vec<surrealdb::types::Object> = self
-                    .query(format!("SELECT * FROM {target};"))
-                    .await
-                    .map_err(|source| ExportError::RestoreQuery {
-                        table: table.to_owned(),
-                        source: Box::new(source),
-                    })?
-                    .take(0)
-                    .map_err(|source| ExportError::RestoreQuery {
-                        table: table.to_owned(),
-                        source: Box::new(source),
+                let record_id = record
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ExportError::InvalidManifest(format!("{table} record has no text id"))
                     })?;
-                if existing.is_empty() {
-                    let mut restorable_record = record.clone();
-                    restorable_record
-                        .get_mut("id")
-                        .expect("record id was checked above")
-                        .clone_from(&Value::String(record_key));
-                    let mut response = self
-                        .query(format!("CREATE {table} CONTENT $record;"))
-                        .bind(("record", json_to_surreal(&restorable_record, None)))
-                        .await
-                        .map_err(|source| ExportError::RestoreQuery {
-                            table: table.to_owned(),
-                            source: Box::new(source),
-                        })?;
-                    let _: Vec<surrealdb::types::Object> =
-                        response
-                            .take(0)
-                            .map_err(|source| ExportError::RestoreQuery {
-                                table: table.to_owned(),
-                                source: Box::new(source),
-                            })?;
-                }
-                if !tables.iter().any(|existing| existing == table) {
-                    tables.push(table.to_owned());
-                }
-                record_count += 1;
+                records.push(ExportRecord {
+                    table: table.to_owned(),
+                    key: restore_key(table, record_id)?,
+                    record: record.clone(),
+                });
             }
         }
-        Ok(RestoreSummary {
+
+        Ok(ExportContents {
             format: EXPORT_FORMAT.to_owned(),
-            directory,
-            tables,
-            record_count,
             fenced,
             fence_id,
+            records,
+        })
+    }
+
+    /// Record keys the target table currently holds, in one query.
+    async fn existing_keys(&self, table: &str) -> Result<BTreeSet<String>, ExportError> {
+        let records: Vec<surrealdb::types::Object> = match self
+            .query(format!("SELECT * FROM {table};"))
+            .await
+        {
+            Ok(mut response) => match response.take(0) {
+                Ok(records) => records,
+                Err(error) if error.to_string().contains("does not exist") => {
+                    return Ok(BTreeSet::new())
+                }
+                Err(source) => {
+                    return Err(ExportError::RestoreQuery {
+                        table: table.to_owned(),
+                        source: Box::new(source),
+                    })
+                }
+            },
+            Err(error) if error.to_string().contains("does not exist") => {
+                return Ok(BTreeSet::new())
+            }
+            Err(source) => {
+                return Err(ExportError::RestoreQuery {
+                    table: table.to_owned(),
+                    source: Box::new(source),
+                })
+            }
+        };
+
+        let mut keys = BTreeSet::new();
+        for record in records {
+            let value = object_to_json(record);
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                if let Ok(key) = restore_key(table, id) {
+                    keys.insert(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Presence check of every exported record id against this store.
+    async fn verify_records(
+        &self,
+        directory: &Path,
+        contents: &ExportContents,
+    ) -> Result<RestoreVerification, ExportError> {
+        let mut by_table: BTreeMap<&str, Vec<&ExportRecord>> = BTreeMap::new();
+        for record in &contents.records {
+            by_table
+                .entry(record.table.as_str())
+                .or_default()
+                .push(record);
+        }
+
+        let mut tables = Vec::new();
+        let mut expected = 0usize;
+        let mut present = 0usize;
+        let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut missing_truncated = false;
+
+        for (table, records) in by_table {
+            tables.push(table.to_owned());
+            let held = self.existing_keys(table).await?;
+            let mut absent = Vec::new();
+            for record in records {
+                expected += 1;
+                if held.contains(&record.key) {
+                    present += 1;
+                } else if absent.len() < MISSING_SAMPLE_LIMIT {
+                    absent.push(format!("{table}:{}", record.key));
+                } else {
+                    missing_truncated = true;
+                }
+            }
+            if !absent.is_empty() {
+                missing.insert(table.to_owned(), absent);
+            }
+        }
+
+        Ok(RestoreVerification {
+            format: contents.format.clone(),
+            directory: directory.to_path_buf(),
+            tables,
+            expected,
+            present,
+            verified: missing.is_empty(),
+            missing,
+            missing_truncated,
         })
     }
 }
@@ -448,6 +652,7 @@ fn is_datetime_field(field: &str) -> bool {
             | "superseded_at"
             | "stale_since"
             | "decided_at"
+            | "processed_at"
     )
 }
 
@@ -473,6 +678,11 @@ fn is_export_table(table: &str) -> bool {
             | "proposal"
             | "predicate_definition"
             | "dimension_definition"
+            | "context_pack"
+            | "correction_idempotency"
+            | "bounded_receipt"
+            | "bounded_cas"
+            | "bridge_intent"
             | "memory"
     )
 }
