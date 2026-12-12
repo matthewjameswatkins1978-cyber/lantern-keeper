@@ -37,6 +37,11 @@ pub const EXPORT_GROUPS: [(&str, &[&str]); 5] = [
             "bounded_receipt",
             "bounded_cas",
             "bridge_intent",
+            // The access plane. Without these a native backup loses every
+            // credential and grant, and a migrated enrolment arrives inert.
+            "access_principal",
+            "access_credential",
+            "access_grant",
         ],
     ),
     ("projects.ndjson", &["project"]),

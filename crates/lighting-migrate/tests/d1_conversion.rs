@@ -8,13 +8,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lighting_core::identity::{Access, Caller, IdentityError, authorize};
 use lighting_migrate::{
     D1ImportError, Disposition, convert_d1_export, convert_d1_file_to_logical_export,
     parse_d1_export, write_logical_export,
 };
 use lighting_store_surreal::{
-    StoreConfig, SurrealEpistemicRepository, SurrealLedgerRepository, SurrealMemoryPathRepository,
-    SurrealMemoryRepository, SurrealSourceRepository, SurrealStore, diff_snapshots,
+    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealLedgerRepository,
+    SurrealMemoryPathRepository, SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
+    diff_snapshots,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -57,6 +59,9 @@ async fn open_store(path: PathBuf) -> Result<SurrealStore, Box<dyn std::error::E
         .migrate()
         .await?;
     SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealIdentityRepository::new(store.clone())
         .migrate()
         .await?;
     SurrealEpistemicRepository::new(store.clone())
@@ -103,7 +108,7 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
     let outcome = convert_d1_export(&parsed);
     flushes(&outcome.report);
 
-    // Eight families convert, with every row accounted for.
+    // Eleven families convert, with every row accounted for.
     for (d1_table, native_table, rows) in [
         ("source", "source", 2),
         ("episode", "episode", 2),
@@ -113,6 +118,9 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         ("trace", "trace", 1),
         ("memory_item", "memory_item", 2),
         ("correction_idempotency", "correction_idempotency", 2),
+        ("access_principal", "access_principal", 1),
+        ("access_credential", "access_credential", 1),
+        ("access_grant", "access_grant", 1),
     ] {
         let entry = family(&outcome, d1_table);
         assert_eq!(
@@ -131,13 +139,10 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         );
     }
 
-    // Seven families have no native home and are named, with counts.
+    // Four families have no native home and are named, with counts.
     for (d1_table, rows) in [
         ("remember_idempotency", 1),
         ("mutation_receipt", 1),
-        ("access_principal", 1),
-        ("access_credential", 1),
-        ("access_grant", 1),
         ("access_idempotency", 1),
         ("source_alias", 1),
     ] {
@@ -390,6 +395,70 @@ async fn file_conversion_end_to_end_reports_and_writes() -> Result<(), Box<dyn s
         "the converter must write a restorable manifest"
     );
     let _ = std::fs::remove_dir_all(export_dir);
+    Ok(())
+}
+
+// A migrated enrolment must be usable, not merely present: the credential, its
+// principal and its grant all have to land in the tables the live authorization
+// path reads, with the record ids the identity store derives.
+#[tokio::test]
+async fn migrated_enrolment_is_usable_after_restore() -> Result<(), Box<dyn std::error::Error>> {
+    let sql = tokio::fs::read_to_string(fixture()).await?;
+    let export_dir = scratch("enrolment-export");
+    let store_path = scratch("enrolment-store");
+
+    write_logical_export(&sql, &export_dir, Some("mission-2")).await?;
+    let store = open_store(store_path.clone()).await?;
+    let restored = store.restore_from(&export_dir).await?;
+    assert!(
+        restored.verified,
+        "the converted enrolment must restore cleanly"
+    );
+
+    let identity = SurrealIdentityRepository::new(store.clone());
+    let fingerprint = "e".repeat(64);
+    let credential = identity
+        .credential(&fingerprint)
+        .await?
+        .expect("the migrated credential must be present");
+    assert!(credential.active(), "a migrated credential stays active");
+    assert_eq!(credential.principal.to_string(), "matthew");
+
+    let migrated_scope: lighting_core::Scope = [("workshop".to_owned(), "lantern".to_owned())]
+        .into_iter()
+        .collect();
+    let grants = identity.grants_for(&credential.principal).await?;
+    assert_eq!(grants.len(), 1, "one migrated grant");
+    assert_eq!(grants[0].scope, migrated_scope);
+    assert!(grants[0].can_read && grants[0].can_write);
+
+    // The migrated grant authorizes through the same path a live caller uses, and
+    // refuses a scope it never granted.
+    let caller = Caller {
+        principal: credential.principal.clone(),
+        credential: fingerprint.clone(),
+    };
+    authorize(&caller, &grants, &migrated_scope, Access::Write)?;
+    let wrong: lighting_core::Scope = [("workshop".to_owned(), "other".to_owned())]
+        .into_iter()
+        .collect();
+    let error = authorize(&caller, &grants, &wrong, Access::Read)
+        .expect_err("a migrated grant must not widen to another scope");
+    assert!(
+        matches!(error, IdentityError::Forbidden { .. }),
+        "expected Forbidden, got {error}"
+    );
+
+    // And the principal record itself came across, so authentication would resolve
+    // rather than failing on a missing principal.
+    let principal = identity
+        .principal(&credential.principal)
+        .await?
+        .expect("the migrated principal must be present");
+    assert!(principal.active());
+
+    let _ = std::fs::remove_dir_all(export_dir);
+    let _ = std::fs::remove_dir_all(store_path);
     Ok(())
 }
 

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+lighting-core = { path = "../lighting-core" }
 lighting-store-surreal = { path = "../lighting-store-surreal" }
 serde.workspace = true
 serde_json.workspace = true

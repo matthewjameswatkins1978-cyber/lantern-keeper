@@ -85,14 +85,14 @@ fn refuse_statements(
     Ok(())
 }
 
-fn record_key(parts: &[&str]) -> String {
+pub fn identity_record_key(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part.as_bytes());
         hasher.update([0x1f]);
     }
     let digest = format!("{:x}", hasher.finalize());
-    format!("id-{}", &digest[..40])
+    format!("id{}", &digest[..40])
 }
 
 fn text_field(object: &Object, key: &str) -> Option<String> {
@@ -155,7 +155,7 @@ impl SurrealIdentityRepository {
         &self,
         principal: &AccessPrincipal,
     ) -> Result<(), SurrealIdentityError> {
-        let id = record_key(&["principal", &principal.id.to_string()]);
+        let id = identity_record_key(&["principal", &principal.id.to_string()]);
         let mut response = self
             .store
             .query(
@@ -211,7 +211,7 @@ impl SurrealIdentityRepository {
         &self,
         credential: &Credential,
     ) -> Result<(), SurrealIdentityError> {
-        let id = record_key(&["credential", &credential.token_sha256]);
+        let id = identity_record_key(&["credential", &credential.token_sha256]);
         let mut response = self
             .store
             .query(
@@ -302,7 +302,7 @@ impl SurrealIdentityRepository {
         grant: &ScopeGrant,
     ) -> Result<(), SurrealIdentityError> {
         let fingerprint = lighting_core::identity::scope_fingerprint(&grant.scope);
-        let id = record_key(&["grant", &principal.to_string(), &fingerprint]);
+        let id = identity_record_key(&["grant", &principal.to_string(), &fingerprint]);
         let mut response = self
             .store
             .query(

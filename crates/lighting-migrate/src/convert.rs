@@ -24,6 +24,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::d1_sql::{D1Export, D1Row, D1Value};
+use lighting_core::Scope;
+use lighting_core::identity::{ScopeGrant, scope_fingerprint};
+use lighting_store_surreal::identity_record_key;
 
 /// Native schema version a converted export declares.
 pub const NATIVE_SCHEMA_VERSION: i64 = 1;
@@ -259,12 +262,12 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
              previous_receipt_hash); the hosted row carries no hashes, and \
              synthesising them would fabricate tamper evidence",
         ),
-        "access_principal" | "access_credential" | "access_grant" | "access_idempotency" => {
-            incompatible(
-                "the managed access plane has no native representation; native \
-                 identity is a separate decision, not a storage conversion",
-            )
-        }
+        "access_principal" | "access_credential" | "access_grant" => converted(d1_table),
+        "access_idempotency" => incompatible(
+            "control-plane replay receipts have no native family; the operation they \
+             guard is a grant mutation, and inventing a receipt chain for it would \
+             claim tamper evidence the hosted row never carried",
+        ),
         "source_alias" => incompatible("native has no source alias family"),
         "schema_meta" => Some(Disposition::Informational {
             reason: "a schema marker, not a record family".to_owned(),
@@ -414,17 +417,88 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             object.insert("payload".to_owned(), payload.to_string().into());
             object.insert("created_at".to_owned(), created_at.into());
         }
+        // The three access-plane families share their shape with the native
+        // identity tables, so a migrated enrolment is usable rather than merely
+        // present. Their record ids are derived exactly as
+        // `SurrealIdentityRepository` derives them: a different id would collide
+        // with the unique index and make the restore fail.
+        "access_principal" => {
+            object.insert(
+                "principal".to_owned(),
+                required_text(row, "principal")?.into(),
+            );
+            object.insert("state".to_owned(), required_text(row, "state")?.into());
+            object.insert("revision".to_owned(), required_int(row, "revision")?.into());
+            object.insert(
+                "updated_at".to_owned(),
+                required_timestamp(row, "updated_at")?.into(),
+            );
+            if row.values.contains_key("workshop_steward") {
+                warnings.push("workshop_steward_dropped");
+            }
+            if row.values.contains_key("cas_nonce") {
+                warnings.push("cas_nonce_dropped");
+            }
+        }
+        "access_credential" => {
+            object.insert(
+                "token_sha256".to_owned(),
+                required_text(row, "token_sha256")?.into(),
+            );
+            object.insert(
+                "principal".to_owned(),
+                required_text(row, "principal")?.into(),
+            );
+            object.insert("state".to_owned(), required_text(row, "state")?.into());
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+            if !matches!(row.values.get("revoked_at"), None | Some(D1Value::Null)) {
+                object.insert(
+                    "revoked_at".to_owned(),
+                    required_timestamp(row, "revoked_at")?.into(),
+                );
+            }
+        }
+        "access_grant" => {
+            let scope = grant_scope(row)?;
+            object.insert(
+                "principal".to_owned(),
+                required_text(row, "principal")?.into(),
+            );
+            object.insert(
+                "can_read".to_owned(),
+                required_bool(row, "can_read")?.into(),
+            );
+            object.insert(
+                "can_write".to_owned(),
+                required_bool(row, "can_write")?.into(),
+            );
+            object.insert(
+                "scope".to_owned(),
+                Value::Object(
+                    scope
+                        .into_iter()
+                        .map(|(key, value)| (key, Value::String(value)))
+                        .collect(),
+                ),
+            );
+        }
         other => return Err(format!("no_mapping_for_{other}")),
     }
 
-    let (key, derived) = record_key_with_flag(native_table, row)?;
-    if derived {
-        warnings.push("record_id_derived");
-    }
-    object.insert(
-        "id".to_owned(),
-        Value::String(record_id_string(native_table, &key)),
-    );
+    let id = match access_identity_key(native_table, row)? {
+        Some(key) => record_id_string(native_table, &key),
+        None => {
+            let (key, derived) = record_key_with_flag(native_table, row)?;
+            if derived {
+                warnings.push("record_id_derived");
+            }
+            record_id_string(native_table, &key)
+        }
+    };
+    object.insert("id".to_owned(), Value::String(id));
 
     Ok(RowOutcome {
         record: LogicalRecord {
@@ -611,4 +685,43 @@ fn payload_scope(payload: &str) -> Option<Value> {
         .ok()
         .and_then(|parsed| parsed.get("scope").cloned())
         .filter(Value::is_object)
+}
+
+/// Record id for the access-plane families, derived exactly as the identity store
+/// derives it. Returning `None` means the family uses the ordinary `d1-` scheme.
+fn access_identity_key(native_table: &str, row: &D1Row) -> Result<Option<String>, String> {
+    match native_table {
+        "access_principal" => Ok(Some(identity_record_key(&[
+            "principal",
+            &required_text(row, "principal")?,
+        ]))),
+        "access_credential" => Ok(Some(identity_record_key(&[
+            "credential",
+            &required_text(row, "token_sha256")?,
+        ]))),
+        "access_grant" => {
+            let principal = required_text(row, "principal")?;
+            let scope = normalize_grant_scope(&grant_scope(row)?)?;
+            Ok(Some(identity_record_key(&[
+                "grant",
+                &principal,
+                &scope_fingerprint(&scope),
+            ])))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Parse the hosted `scope_json` column into a scope map.
+fn grant_scope(row: &D1Row) -> Result<Scope, String> {
+    let raw = required_text(row, "scope_json")?;
+    serde_json::from_str::<Scope>(&raw).map_err(|_| "scope_json_not_a_scope_map".to_owned())
+}
+
+/// Normalise a scope through the same constructor the identity store uses, so the
+/// derived grant id matches the row a live enrolment would have produced.
+fn normalize_grant_scope(scope: &Scope) -> Result<Scope, String> {
+    ScopeGrant::new(scope.clone(), false, false)
+        .map(|grant| grant.scope)
+        .map_err(|error| format!("scope_invalid: {error}"))
 }

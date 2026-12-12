@@ -2496,6 +2496,7 @@ name = "lighting-migrate"
 version = "0.2.0"
 dependencies = [
  "chrono",
+ "lighting-core",
  "lighting-store-surreal",
  "serde",
  "serde_json",
