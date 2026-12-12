@@ -1129,13 +1129,11 @@ pub fn normalize_timestamp(raw: &str) -> Option<String> {
             );
         }
     }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let naive = date.and_hms_opt(0, 0, 0)?;
-        return Some(
-            Utc.from_utc_datetime(&naive)
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-        );
-    }
+    // A date with no time is REFUSED rather than widened to midnight. Ember H7: inventing
+    // 00:00:00Z silently fabricates a precision the host never recorded, and a timestamp is
+    // exactly the kind of field a consumer will compare against another record. Refusing is
+    // counted and visible; midnight is a quiet lie.
+    let _ = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d");
     None
 }
 
