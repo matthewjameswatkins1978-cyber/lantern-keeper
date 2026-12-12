@@ -6,15 +6,14 @@ use std::{
 };
 
 use chrono::Utc;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use surrealdb::types::SurrealValue as _;
 use surrealdb::types::{Array, Datetime, Object, Value as SurrealValue};
 use thiserror::Error;
 
 use crate::connection::SurrealStore;
-
-const EXPORT_FORMAT: &str = "lantern-keeper-export-v1";
+use crate::logical::{EXPORT_FORMAT, EXPORT_GROUPS, LogicalRecord, write_logical_export};
 
 #[derive(Debug, Error)]
 pub enum ExportError {
@@ -159,158 +158,33 @@ impl SurrealStore {
             .await
             .map_err(ExportError::Filesystem)?;
 
-        let groups: [(&str, &[&str]); 4] = [
-            (
-                "ledger.ndjson",
-                &[
-                    "source",
-                    "episode",
-                    "marker",
-                    "ledger_event",
-                    "authority_grant",
-                    "authority_revocation",
-                    "receipt",
-                    // Durability and idempotency state. Omitting these let a
-                    // restored store silently re-accept replayed idempotency
-                    // keys, so a migration or recovery drill could double-apply
-                    // a correction or a bounded transition.
-                    "correction_idempotency",
-                    "bounded_receipt",
-                    "bounded_cas",
-                    "bridge_intent",
-                ],
-            ),
-            ("projects.ndjson", &["project"]),
-            (
-                "relations.ndjson",
-                &["episode_project_relation", "episode_marker_relation"],
-            ),
-            (
-                "epistemic.ndjson",
-                &[
-                    "epistemic_claim",
-                    "belief",
-                    "memory_item",
-                    "memory_relation",
-                    "trace",
-                    "proposal",
-                    "predicate_definition",
-                    "dimension_definition",
-                    "belief_revision",
-                    "context_pack",
-                ],
-            ),
-        ];
-
-        let mut tables = Vec::new();
-        let mut record_count = 0;
-        let mut record_counts = BTreeMap::new();
-        let mut export_hasher = Sha256::new();
-
-        for (file_name, table_names) in groups {
-            let mut lines = Vec::new();
+        let mut records = Vec::new();
+        for (_, table_names) in EXPORT_GROUPS {
             for table in table_names {
-                let records = select_table(self, table).await?;
-
-                tables.push((*table).to_owned());
-                record_count += records.len();
-                record_counts.insert((*table).to_owned(), records.len());
-                for record in records {
-                    let mut line = Map::new();
-                    line.insert("table".to_owned(), Value::String((*table).to_owned()));
-                    line.insert("record".to_owned(), object_to_json(record));
-                    lines.push(
-                        serde_json::to_string(&Value::Object(line)).map_err(ExportError::Json)?,
-                    );
+                for record in select_table(self, table).await? {
+                    records.push(LogicalRecord {
+                        table: (*table).to_owned(),
+                        record: object_to_json(record),
+                    });
                 }
             }
-
-            let contents = if lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", lines.join("\n"))
-            };
-            export_hasher.update(contents.as_bytes());
-            tokio::fs::write(directory.join(file_name), contents)
-                .await
-                .map_err(ExportError::Filesystem)?;
         }
-
-        let memory_records = select_table(self, "memory").await?;
-        tables.push("memory".to_owned());
-        record_count += memory_records.len();
-        record_counts.insert("memory".to_owned(), memory_records.len());
-        let memory_lines = memory_records
-            .into_iter()
-            .map(|record| {
-                let mut line = Map::new();
-                line.insert("table".to_owned(), Value::String("memory".to_owned()));
-                line.insert("record".to_owned(), object_to_json(record));
-                serde_json::to_string(&Value::Object(line)).map_err(ExportError::Json)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let memory_contents = if memory_lines.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", memory_lines.join("\n"))
-        };
-        export_hasher.update(memory_contents.as_bytes());
-        tokio::fs::write(directory.join("memories.ndjson"), memory_contents)
-            .await
-            .map_err(ExportError::Filesystem)?;
-        let export_hash = format!("{:x}", export_hasher.finalize());
         let schema_version = self
             .schema_version()
             .await
             .map_err(|error| ExportError::InvalidManifest(error.to_string()))?;
 
-        let mut manifest = serde_json::json!({
-            "format": EXPORT_FORMAT,
-            "generated_at": Utc::now(),
-            "source_of_truth": "Lantern Keeper SurrealDB logical records",
-            "tables": tables,
-            "record_count": record_count,
-            "record_counts": record_counts,
-            "schema_version": schema_version,
-            "export_hash": export_hash,
-            "files": [
-                "manifest.json",
-                "ledger.ndjson",
-                "memories.ndjson",
-                "relations.ndjson",
-                "projects.ndjson",
-                "epistemic.ndjson"
-            ]
-        });
-        if let Some(fence_id) = fence {
-            manifest["fenced"] = serde_json::json!(true);
-            manifest["fence_id"] = serde_json::json!(fence_id);
-        }
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(ExportError::Json)?;
-        tokio::fs::write(directory.join("manifest.json"), manifest_bytes)
-            .await
-            .map_err(ExportError::Filesystem)?;
-
-        // Transport metadata, NOT part of the logical manifest: pin exact bytes
-        // so Git checkouts reproduce the export byte-for-byte under any
-        // core.autocrlf setting. restore_from only reads files named in
-        // manifest["files"], so this file cannot affect restore semantics or
-        // export_hash. Policy matches scripts/lantern_git_export.py.
-        tokio::fs::write(
-            directory.join(".gitattributes"),
-            "# Generated Lantern evidence: disable text/EOL conversion in this tree.\n* -text\n",
+        // One writer for the format, shared with conversion from a foreign
+        // representation, so there is a single definition of the grouping and the
+        // hash order that restore verifies.
+        write_logical_export(
+            &directory,
+            &records,
+            schema_version,
+            "Lantern Keeper SurrealDB logical records",
+            fence,
         )
         .await
-        .map_err(ExportError::Filesystem)?;
-
-        Ok(ExportSummary {
-            format: EXPORT_FORMAT,
-            directory,
-            tables,
-            record_count,
-            record_counts,
-            export_hash,
-        })
     }
 
     /// Restore a logical export into a schema-initialised store.

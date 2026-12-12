@@ -1,0 +1,591 @@
+//! Deterministic conversion from a D1 export to a native logical export.
+//!
+//! The rule this module enforces: **a record is either converted with every field
+//! accounted for, or refused with a named reason.** Nothing is dropped quietly, and
+//! a field the native schema cannot carry is reported as a warning on a converted
+//! record rather than pretended away.
+//!
+//! Two normalisations are load-bearing and are stated here rather than hidden:
+//!
+//! * **Timestamps** are normalised to RFC 3339 UTC. SQLite stores `2026-12-10
+//!   12:00:00`; the native schema declares `datetime` and fails closed on a bare
+//!   string, so an unparseable timestamp refuses the record instead of silently
+//!   becoming text.
+//! * **Record identity** is preserved where the exported id is safe for a restore,
+//!   and derived deterministically from it otherwise. A derived id is always
+//!   reported, never silent.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use lighting_store_surreal::LogicalRecord;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::d1_sql::{D1Export, D1Row, D1Value};
+
+/// Native schema version a converted export declares.
+pub const NATIVE_SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Disposition {
+    /// Every row of this family is carried into the named native table.
+    Converted { native_table: String },
+    /// No native home exists. Rows are counted and preserved in the source export.
+    Incompatible { reason: String },
+    /// Recognised, but not a record family.
+    Informational { reason: String },
+    /// Not a family this converter knows. Treated as a refusal to convert.
+    Unrecognised,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FamilyReport {
+    pub d1_table: String,
+    pub disposition: Disposition,
+    pub rows_read: usize,
+    pub rows_converted: usize,
+    /// Reason -> count. Non-zero means records were NOT converted.
+    pub refused: BTreeMap<String, usize>,
+    /// Reason -> count. Non-zero means records WERE converted with a stated limit.
+    pub warnings: BTreeMap<String, usize>,
+}
+
+impl FamilyReport {
+    fn rows_refused(&self) -> usize {
+        self.refused.values().sum()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ConversionReport {
+    pub families: Vec<FamilyReport>,
+    pub rows_read: usize,
+    pub rows_converted: usize,
+    pub rows_refused: usize,
+    pub rows_incompatible: usize,
+    pub ignored_statements: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversionOutcome {
+    pub records: Vec<LogicalRecord>,
+    pub report: ConversionReport,
+}
+
+impl ConversionOutcome {
+    /// True only when every row was either converted or belongs to a family the
+    /// converter knowingly does not carry. A refusal always makes this false.
+    pub fn is_complete(&self) -> bool {
+        self.report.rows_refused == 0
+            && !self
+                .report
+                .families
+                .iter()
+                .any(|family| matches!(family.disposition, Disposition::Unrecognised))
+    }
+
+    /// True when converted records carry a stated fidelity limit.
+    pub fn has_warnings(&self) -> bool {
+        self.report
+            .families
+            .iter()
+            .any(|family| family.warnings.values().any(|count| *count > 0))
+    }
+}
+
+/// Convert a parsed D1 export into native logical records plus a full report.
+pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
+    let mut records = Vec::new();
+    let mut families = Vec::new();
+
+    let mut d1_tables: Vec<&String> = export.tables.keys().collect();
+    d1_tables.sort();
+
+    for d1_table in d1_tables {
+        let rows = export.rows(d1_table);
+        let mut family = match disposition_for(d1_table) {
+            Some(disposition) => FamilyReport {
+                d1_table: d1_table.clone(),
+                disposition,
+                rows_read: rows.len(),
+                rows_converted: 0,
+                refused: BTreeMap::new(),
+                warnings: BTreeMap::new(),
+            },
+            None => FamilyReport {
+                d1_table: d1_table.clone(),
+                disposition: Disposition::Unrecognised,
+                rows_read: rows.len(),
+                rows_converted: 0,
+                refused: BTreeMap::new(),
+                warnings: BTreeMap::new(),
+            },
+        };
+
+        if let Disposition::Converted { native_table } = family.disposition.clone() {
+            for row in rows {
+                match convert_row(&native_table, row) {
+                    Ok(outcome) => {
+                        for warning in outcome.warnings {
+                            *family.warnings.entry(warning.to_owned()).or_default() += 1;
+                        }
+                        records.push(outcome.record);
+                        family.rows_converted += 1;
+                    }
+                    Err(reason) => {
+                        *family.refused.entry(reason).or_default() += 1;
+                    }
+                }
+            }
+        } else if matches!(family.disposition, Disposition::Unrecognised) && !rows.is_empty() {
+            family
+                .refused
+                .insert("unrecognised_family".to_owned(), rows.len());
+        }
+
+        families.push(family);
+    }
+
+    // Reference checks. A revision whose belief is absent, or an episode whose
+    // source is absent, is a dangling record. The native schema has no foreign key,
+    // so it restores happily and looks fine; the point of this check is to make the
+    // breakage visible instead of discovering it during a retrieval review. It is a
+    // warning, not a refusal: dropping the row would lose history the operator may
+    // still want while deciding whether the gap matters.
+    let identity_set = |table: &str| -> std::collections::BTreeSet<String> {
+        export
+            .rows(table)
+            .iter()
+            .filter_map(|row| match row.values.get("id") {
+                Some(D1Value::Text(value)) => Some(value.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let belief_identities = identity_set("belief");
+    let source_identities = identity_set("source");
+    let dangling =
+        |table: &str, column: &str, known: &std::collections::BTreeSet<String>| -> usize {
+            export
+                .rows(table)
+                .iter()
+                .filter(|row| match row.values.get(column) {
+                    Some(D1Value::Text(value)) => !value.is_empty() && !known.contains(value),
+                    _ => false,
+                })
+                .count()
+        };
+    for family in &mut families {
+        match family.d1_table.as_str() {
+            "belief_revision" => {
+                let count = dangling("belief_revision", "belief_id", &belief_identities);
+                if count > 0 {
+                    family
+                        .warnings
+                        .insert("dangling_belief_reference".to_owned(), count);
+                }
+            }
+            "episode" => {
+                let count = dangling("episode", "source_id", &source_identities);
+                if count > 0 {
+                    family
+                        .warnings
+                        .insert("dangling_source_reference".to_owned(), count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Only the families whose native `scope` is derived from payload can lose
+    // tenancy through the payload; a revision snapshot has no native scope field,
+    // so warning about it there would be noise that hides the real cases.
+    for family in &mut families {
+        if !matches!(
+            family.d1_table.as_str(),
+            "epistemic_claim" | "belief" | "memory_item"
+        ) {
+            family.warnings.remove("scope_absent_in_payload");
+        }
+    }
+
+    let report = ConversionReport {
+        rows_read: families.iter().map(|family| family.rows_read).sum(),
+        rows_converted: families.iter().map(|family| family.rows_converted).sum(),
+        rows_refused: families.iter().map(FamilyReport::rows_refused).sum(),
+        rows_incompatible: families
+            .iter()
+            .filter(|family| matches!(family.disposition, Disposition::Incompatible { .. }))
+            .map(|family| family.rows_read)
+            .sum(),
+        ignored_statements: export.ignored_statements,
+        families,
+    };
+
+    ConversionOutcome { records, report }
+}
+
+fn disposition_for(d1_table: &str) -> Option<Disposition> {
+    let converted = |native: &str| {
+        Some(Disposition::Converted {
+            native_table: native.to_owned(),
+        })
+    };
+    let incompatible = |reason: &str| {
+        Some(Disposition::Incompatible {
+            reason: reason.to_owned(),
+        })
+    };
+
+    match d1_table {
+        "source" => converted("source"),
+        "episode" => converted("episode"),
+        "epistemic_claim" => converted("epistemic_claim"),
+        "belief" => converted("belief"),
+        "belief_revision" => converted("belief_revision"),
+        "trace" => converted("trace"),
+        "memory_item" => converted("memory_item"),
+        "correction_idempotency" => converted("correction_idempotency"),
+        "remember_idempotency" => incompatible(
+            "native has no remember-kind idempotency family; it separates correction \
+             idempotency from bounded transitions, so mapping this row into either \
+             one would change what a replay is compared against",
+        ),
+        "mutation_receipt" => incompatible(
+            "native receipt is a hash-chained record (receipt_hash plus \
+             previous_receipt_hash); the hosted row carries no hashes, and \
+             synthesising them would fabricate tamper evidence",
+        ),
+        "access_principal" | "access_credential" | "access_grant" | "access_idempotency" => {
+            incompatible(
+                "the managed access plane has no native representation; native \
+                 identity is a separate decision, not a storage conversion",
+            )
+        }
+        "source_alias" => incompatible("native has no source alias family"),
+        "schema_meta" => Some(Disposition::Informational {
+            reason: "a schema marker, not a record family".to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+struct RowOutcome {
+    record: LogicalRecord,
+    warnings: Vec<&'static str>,
+}
+
+fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
+    let mut warnings = Vec::new();
+    let mut object = Map::new();
+
+    match native_table {
+        "source" => {
+            object.insert("kind".to_owned(), required_text(row, "kind")?.into());
+            object.insert("title".to_owned(), required_text(row, "title")?.into());
+            object.insert("content".to_owned(), required_text(row, "content")?.into());
+            object.insert(
+                "fingerprint".to_owned(),
+                required_text(row, "fingerprint")?.into(),
+            );
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+        }
+        "episode" => {
+            object.insert("title".to_owned(), required_text(row, "title")?.into());
+            object.insert(
+                "source_id".to_owned(),
+                required_text(row, "source_id")?.into(),
+            );
+            object.insert(
+                "start_byte".to_owned(),
+                required_int(row, "start_byte")?.into(),
+            );
+            object.insert("end_byte".to_owned(), required_int(row, "end_byte")?.into());
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+            if text(row, "project_id").is_some_and(|value| !value.is_empty()) {
+                // The hosted export has no project family at all, so this reference
+                // has no target to point at. Reported, not fabricated.
+                warnings.push("project_reference_unresolved");
+            }
+        }
+        "epistemic_claim" => {
+            let payload = checked_payload(row, &mut warnings)?;
+            object.insert("payload".to_owned(), payload.into());
+            object.insert(
+                "dedupe_key".to_owned(),
+                required_text(row, "dedupe_key")?.into(),
+            );
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+        }
+        "belief" => {
+            let payload = checked_payload(row, &mut warnings)?;
+            object.insert("payload".to_owned(), payload.into());
+            object.insert("state".to_owned(), required_text(row, "state")?.into());
+            object.insert("stale".to_owned(), required_bool(row, "stale")?.into());
+            object.insert(
+                "updated_at".to_owned(),
+                required_timestamp(row, "updated_at")?.into(),
+            );
+        }
+        "belief_revision" => {
+            let payload = checked_payload(row, &mut warnings)?;
+            object.insert("payload".to_owned(), payload.into());
+            object.insert(
+                "belief_id".to_owned(),
+                required_text(row, "belief_id")?.into(),
+            );
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+            if row.values.contains_key("from_updated_at") {
+                // Native orders revisions by (belief_id, seq); the hosted
+                // from_updated_at precondition has no column to live in.
+                warnings.push("from_updated_at_dropped");
+            }
+        }
+        "trace" => {
+            object.insert("payload".to_owned(), required_text(row, "payload")?.into());
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+        }
+        "memory_item" => {
+            let payload = checked_payload(row, &mut warnings)?;
+            object.insert("payload".to_owned(), payload.into());
+            object.insert("content".to_owned(), required_text(row, "content")?.into());
+            object.insert(
+                "archived".to_owned(),
+                optional_bool(row, "archived", false)?.into(),
+            );
+            object.insert(
+                "salience".to_owned(),
+                required_float(row, "salience")?.into(),
+            );
+            object.insert(
+                "created_at".to_owned(),
+                required_timestamp(row, "created_at")?.into(),
+            );
+            // Native memory_item has a UNIQUE dedupe_key that the hosted row does
+            // not carry. Derived from the record identity, which is stable across
+            // re-runs, and reported.
+            let key = record_key("memory_item", row)?;
+            object.insert("dedupe_key".to_owned(), format!("d1:{key}").into());
+            warnings.push("dedupe_key_synthesized");
+        }
+        "correction_idempotency" => {
+            // The hosted row carries exactly the fields of the native domain
+            // record, so the payload is that record's own serialisation - not an
+            // invented envelope.
+            let created_at = required_timestamp(row, "created_at")?;
+            let key = required_text(row, "key")?;
+            let payload = serde_json::json!({
+                "key": key,
+                "payload_hash": required_text(row, "payload_hash")?,
+                "result_json": required_text(row, "result_json")?,
+                "created_at": created_at,
+            });
+            object.insert("key".to_owned(), key.into());
+            object.insert("payload".to_owned(), payload.to_string().into());
+            object.insert("created_at".to_owned(), created_at.into());
+        }
+        other => return Err(format!("no_mapping_for_{other}")),
+    }
+
+    let (key, derived) = record_key_with_flag(native_table, row)?;
+    if derived {
+        warnings.push("record_id_derived");
+    }
+    object.insert(
+        "id".to_owned(),
+        Value::String(record_id_string(native_table, &key)),
+    );
+
+    Ok(RowOutcome {
+        record: LogicalRecord {
+            table: native_table.to_owned(),
+            record: Value::Object(object),
+        },
+        warnings,
+    })
+}
+
+/// The identity column differs by family: idempotency rows are keyed by `key`.
+fn identity_column(d1_table: &str) -> &'static str {
+    if d1_table == "correction_idempotency" {
+        "key"
+    } else {
+        "id"
+    }
+}
+
+fn record_key(native_table: &str, row: &D1Row) -> Result<String, String> {
+    record_key_with_flag(native_table, row).map(|(key, _)| key)
+}
+
+fn record_key_with_flag(native_table: &str, row: &D1Row) -> Result<(String, bool), String> {
+    let column = identity_column(native_table);
+    let raw = required_text(row, column)?;
+    if raw.is_empty() {
+        return Err("identity_missing".to_owned());
+    }
+    if restore_safe(&raw) {
+        return Ok((raw, false));
+    }
+    // Deterministic derivation: the same input always yields the same id, so a
+    // re-run produces a byte-identical export rather than duplicate records.
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    Ok((format!("d1-{:x}", hasher.finalize())[..35].to_owned(), true))
+}
+
+/// Mirrors the restore key rule: characters a restore path accepts unquoted.
+fn restore_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | ':')
+        })
+}
+
+fn text<'a>(row: &'a D1Row, column: &str) -> Option<&'a str> {
+    match row.values.get(column) {
+        Some(D1Value::Text(value)) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn required_text(row: &D1Row, column: &str) -> Result<String, String> {
+    match row.values.get(column) {
+        Some(D1Value::Text(value)) if !value.is_empty() => Ok(value.clone()),
+        Some(D1Value::Text(_)) => Err(format!("empty_{column}")),
+        Some(D1Value::Null) => Err(format!("null_{column}")),
+        Some(_) => Err(format!("not_text_{column}")),
+        None => Err(format!("missing_{column}")),
+    }
+}
+
+fn required_int(row: &D1Row, column: &str) -> Result<i64, String> {
+    match row.values.get(column) {
+        Some(D1Value::Integer(value)) => Ok(*value),
+        Some(D1Value::Real(value)) if value.fract() == 0.0 => Ok(*value as i64),
+        Some(D1Value::Null) => Err(format!("null_{column}")),
+        Some(_) => Err(format!("not_numeric_{column}")),
+        None => Err(format!("missing_{column}")),
+    }
+}
+
+fn required_float(row: &D1Row, column: &str) -> Result<f64, String> {
+    match row.values.get(column) {
+        Some(D1Value::Integer(value)) => Ok(*value as f64),
+        Some(D1Value::Real(value)) => Ok(*value),
+        Some(D1Value::Null) => Err(format!("null_{column}")),
+        Some(_) => Err(format!("not_numeric_{column}")),
+        None => Err(format!("missing_{column}")),
+    }
+}
+
+fn required_bool(row: &D1Row, column: &str) -> Result<bool, String> {
+    match row.values.get(column) {
+        Some(D1Value::Integer(value)) => Ok(*value != 0),
+        Some(D1Value::Text(value)) => match value.to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(format!("not_boolean_{column}")),
+        },
+        Some(D1Value::Null) => Err(format!("null_{column}")),
+        Some(_) => Err(format!("not_boolean_{column}")),
+        None => Err(format!("missing_{column}")),
+    }
+}
+
+fn optional_bool(row: &D1Row, column: &str, fallback: bool) -> Result<bool, String> {
+    match row.values.get(column) {
+        None | Some(D1Value::Null) => Ok(fallback),
+        Some(_) => required_bool(row, column),
+    }
+}
+
+fn required_timestamp(row: &D1Row, column: &str) -> Result<String, String> {
+    let raw = required_text(row, column)?;
+    normalize_timestamp(&raw).ok_or_else(|| format!("timestamp_unparseable_{column}"))
+}
+
+/// Normalise a SQLite/ISO timestamp to RFC 3339 UTC.
+pub fn normalize_timestamp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(
+            parsed
+                .with_timezone(&Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        );
+    }
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, format) {
+            return Some(
+                Utc.from_utc_datetime(&naive)
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            );
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = date.and_hms_opt(0, 0, 0)?;
+        return Some(
+            Utc.from_utc_datetime(&naive)
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        );
+    }
+    None
+}
+
+/// Payload must be JSON and must carry a scope, because the native schema derives
+/// tenancy from `payload.scope`. A payload without one converts into a record no
+/// scoped read can see, so it is converted and flagged rather than dropped.
+fn checked_payload(row: &D1Row, warnings: &mut Vec<&'static str>) -> Result<String, String> {
+    let payload = required_text(row, "payload")?;
+    let parsed: Value = serde_json::from_str(&payload).map_err(|_| "payload_not_json")?;
+    let has_scope = parsed
+        .get("scope")
+        .map(|scope| scope.is_object())
+        .unwrap_or(false);
+    if !has_scope {
+        warnings.push("scope_absent_in_payload");
+    }
+    Ok(payload)
+}
+
+/// Serialise a record id the way the store does.
+///
+/// SurrealDB quotes a record key that is not a bare identifier (`abc-def`, a
+/// uuid), and the export stores exactly what the store produced. A converter that
+/// wrote `table:key` unquoted would restore correctly and then diff as *changed*
+/// against a native re-export of the same data, quietly poisoning every later
+/// change-set comparison.
+fn record_id_string(table: &str, key: &str) -> String {
+    if key
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        format!("{table}:{key}")
+    } else {
+        format!("{table}:`{key}`")
+    }
+}

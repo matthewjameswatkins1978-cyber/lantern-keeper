@@ -11,6 +11,7 @@ pub mod envelope_native;
 pub mod epistemic_store;
 pub mod export;
 pub mod ledger_store;
+pub mod logical;
 pub mod memory_path_store;
 pub mod memory_store;
 pub mod receipt_store;
@@ -29,6 +30,7 @@ pub use export::{
     RestoreVerification, SnapshotDescriptor, describe_snapshot, diff_snapshots, record_in_snapshot,
 };
 pub use ledger_store::SurrealLedgerRepository;
+pub use logical::{EXPORT_FORMAT, EXPORT_GROUPS, LogicalRecord, write_logical_export};
 pub use memory_path_store::SurrealMemoryPathRepository;
 pub use memory_store::{
     MAX_RANKED_ROWS, RankedLane, RankedMemories, RankedMemory, SurrealMemoryRepository,
