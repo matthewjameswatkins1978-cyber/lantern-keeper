@@ -236,8 +236,8 @@ async fn restore_creates_only_records_the_target_lacks() -> Result<(), Box<dyn s
 /// "A backup file exists" is not evidence that a backup restores. Verification
 /// must name what a target is missing, not merely report a plausible total.
 #[tokio::test]
-async fn verification_names_records_absent_from_an_unrestored_target(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn verification_names_records_absent_from_an_unrestored_target()
+-> Result<(), Box<dyn std::error::Error>> {
     let source_path = test_path("export-detect-source");
     let export_path = test_path("export-detect");
     let empty_path = test_path("export-detect-empty");
@@ -251,8 +251,7 @@ async fn verification_names_records_absent_from_an_unrestored_target(
     let exported = source_store.export_to(&export_path).await?;
     assert_eq!(exported.record_count, 1);
 
-    let empty_store =
-        SurrealStore::connect(&embedded_config(empty_path.clone(), "empty")).await?;
+    let empty_store = SurrealStore::connect(&embedded_config(empty_path.clone(), "empty")).await?;
     initialise_store(&empty_store).await?;
     let before = empty_store.verify_restored_from(&export_path).await?;
     assert!(!before.verified);

@@ -481,7 +481,9 @@ impl SurrealStore {
                 let table = envelope
                     .get("table")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ExportError::InvalidManifest("record has no table".to_owned()))?;
+                    .ok_or_else(|| {
+                        ExportError::InvalidManifest("record has no table".to_owned())
+                    })?;
                 if !is_export_table(table) {
                     return Err(ExportError::InvalidManifest(format!(
                         "table {table:?} is not restorable"
@@ -490,12 +492,9 @@ impl SurrealStore {
                 let record = envelope.get("record").ok_or_else(|| {
                     ExportError::InvalidManifest("record envelope has no record".to_owned())
                 })?;
-                let record_id = record
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        ExportError::InvalidManifest(format!("{table} record has no text id"))
-                    })?;
+                let record_id = record.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    ExportError::InvalidManifest(format!("{table} record has no text id"))
+                })?;
                 records.push(ExportRecord {
                     table: table.to_owned(),
                     key: restore_key(table, record_id)?,
@@ -514,40 +513,38 @@ impl SurrealStore {
 
     /// Record keys the target table currently holds, in one query.
     async fn existing_keys(&self, table: &str) -> Result<BTreeSet<String>, ExportError> {
-        let records: Vec<surrealdb::types::Object> = match self
-            .query(format!("SELECT * FROM {table};"))
-            .await
-        {
-            Ok(mut response) => match response.take(0) {
-                Ok(records) => records,
+        let records: Vec<surrealdb::types::Object> =
+            match self.query(format!("SELECT * FROM {table};")).await {
+                Ok(mut response) => match response.take(0) {
+                    Ok(records) => records,
+                    Err(error) if error.to_string().contains("does not exist") => {
+                        return Ok(BTreeSet::new());
+                    }
+                    Err(source) => {
+                        return Err(ExportError::RestoreQuery {
+                            table: table.to_owned(),
+                            source: Box::new(source),
+                        });
+                    }
+                },
                 Err(error) if error.to_string().contains("does not exist") => {
-                    return Ok(BTreeSet::new())
+                    return Ok(BTreeSet::new());
                 }
                 Err(source) => {
                     return Err(ExportError::RestoreQuery {
                         table: table.to_owned(),
                         source: Box::new(source),
-                    })
+                    });
                 }
-            },
-            Err(error) if error.to_string().contains("does not exist") => {
-                return Ok(BTreeSet::new())
-            }
-            Err(source) => {
-                return Err(ExportError::RestoreQuery {
-                    table: table.to_owned(),
-                    source: Box::new(source),
-                })
-            }
-        };
+            };
 
         let mut keys = BTreeSet::new();
         for record in records {
             let value = object_to_json(record);
-            if let Some(id) = value.get("id").and_then(Value::as_str) {
-                if let Ok(key) = restore_key(table, id) {
-                    keys.insert(key);
-                }
+            if let Some(id) = value.get("id").and_then(Value::as_str)
+                && let Ok(key) = restore_key(table, id)
+            {
+                keys.insert(key);
             }
         }
         Ok(keys)
