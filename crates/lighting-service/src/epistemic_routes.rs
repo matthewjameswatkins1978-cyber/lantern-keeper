@@ -152,7 +152,17 @@ pub async fn compile_context(
     {
         return failure.response();
     }
-    match service.compile_context(request).await {
+    // A scope-carrying request MUST go through the scoped compile. The unscoped path treats
+    // scope as a relevance bonus and fetches every belief, memory item and claim, which is a
+    // cross-scope content leak rather than a ranking nuance (Ember F-B6: a foreign belief
+    // rendered in full inside another scope's pack). Empty scope keeps the legacy unscoped
+    // behaviour, because there is no tenancy being asserted.
+    let compiled = if request.scope.is_empty() {
+        service.compile_context(request).await
+    } else {
+        service.compile_context_scoped(request).await
+    };
+    match compiled {
         Ok(pack) => (StatusCode::OK, Json(serde_json::json!({"context": pack}))),
         Err(error) => error_response(error),
     }
