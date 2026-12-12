@@ -43,7 +43,9 @@
 //!   it yields [`UnknownReason::IncompleteHistory`], not a convenient guess.
 //! - Revision-space evidence and epoch-window evidence are never compared
 //!   across spaces; a shared revision label or a complete history is the only
-//!   bridge.
+//!   bridge. Impossibility is claimed only when every witness choice shares
+//!   one space — a mixed-space corpus that fails both single-space witnesses
+//!   reports unknown instead.
 //! - Only the conclusion's keys are examined. Evidence for other keys is
 //!   irrelevant to this question and is not inspected.
 //! - When several dependency agreements are possible, the first (evidence
@@ -317,6 +319,11 @@ pub enum JointLevel {
 pub enum Conflict {
     /// Two records assert different values for one key at positions that
     /// cannot be shown disjoint (same revision or overlapping windows).
+    /// Deliberately key-scoped: a concurrent disagreement blocks claims
+    /// about that key even where another position might witness the value,
+    /// because without a complete history the records cannot be ranked;
+    /// with a complete history the same case is adjudicated as
+    /// `HistoryDisagreement`. Reconcile the store before claiming the key.
     ConcurrentValue {
         key: SemanticKey,
         values: Vec<String>,
@@ -661,7 +668,12 @@ pub fn assess_combination(
             reasons: vec![UnknownReason::UnplacedConflictingEvidence],
         },
         JointOutcome::Impossible(reason) => OverallClaim::Impossible { reason },
-        JointOutcome::Unknown(reasons) => OverallClaim::Unknown { reasons },
+        JointOutcome::Unknown(mut reasons) => {
+            if !threats.is_empty() {
+                push_reason(&mut reasons, UnknownReason::UnplacedConflictingEvidence);
+            }
+            OverallClaim::Unknown { reasons }
+        }
     };
 
     let current = current_facet(
@@ -805,7 +817,7 @@ fn validate_request(request: &CompatibilityRequest) -> Result<(), CompatibilityE
 
 /// The scoped memory-item rule applied to evidence: exact scope hash match,
 /// plus holder match when the record is holder-bound.
-fn record_authorized(record: &EvidenceRecord, access: &ScopedMemoryAccess) -> bool {
+pub(crate) fn record_authorized(record: &EvidenceRecord, access: &ScopedMemoryAccess) -> bool {
     if scope_hash(&record.scope) != scope_hash(&access.scope) {
         return false;
     }
@@ -1350,9 +1362,35 @@ fn establish_joint(
         .as_ref()
         .is_some_and(|history| history.complete);
 
+    // Which single-space witness sets exist per fact (post dependency
+    // filter). Impossibility may be claimed only when every witness choice
+    // shares one space: a cross-space choice can be neither established nor
+    // refuted, so an empty intersection in one space never overrides a
+    // witness in the other.
+    let mut all_epoch_only = true;
+    let mut all_rev_only = true;
+    for (fact_index, bucket) in buckets.iter().enumerate() {
+        let mut has_epoch = false;
+        let mut has_revision = false;
+        for record_index in bucket.participating() {
+            if !filter.allows(fact_index, record_index) {
+                continue;
+            }
+            match &authorized[record_index].position {
+                EvidencePosition::Revision(_) => has_revision = true,
+                EvidencePosition::Window(_) => has_epoch = true,
+                EvidencePosition::Unknown => {}
+            }
+        }
+        all_epoch_only &= has_epoch && !has_revision;
+        all_rev_only &= has_revision && !has_epoch;
+    }
+
     // Path C — a complete history derives each fact's value windows over
     // revision indices. Every fact needs at least one placeable label;
     // inability to place is inapplicability, not impossibility.
+    let mut c_established: Option<JointLevel> = None;
+    let mut c_impossible = false;
     if history_complete {
         let history = request.history.as_ref().expect("checked above");
         let revision_index: BTreeMap<&str, usize> = history
@@ -1440,21 +1478,50 @@ fn establish_joint(
                         }
                     }
                 }
-                return JointOutcome::Established(JointLevel::CrossRevision {
+                c_established = Some(JointLevel::CrossRevision {
                     revisions: used_revisions.into_iter().collect(),
                 });
+            } else {
+                c_impossible = true;
             }
+        }
+    }
+
+    // Single-space revision corpus: its path decides alone — every witness
+    // choice lives in revision space, so emptiness is a complete proof.
+    if all_rev_only && history_complete {
+        if let Some(level) = c_established.take() {
+            return JointOutcome::Established(level);
+        }
+        if c_impossible {
+            return JointOutcome::Impossible(ImpossibleReason::NoCommonWindow);
+        }
+        // Unplaceable labels: inapplicability falls through to unknown.
+    }
+
+    // Path B — declared epoch windows intersect.
+    let b_witness = epoch_lists
+        .iter()
+        .all(|list| !list.is_empty())
+        .then(|| intersect_lists(&epoch_lists));
+
+    // Single-space epoch corpus: same rule, other space.
+    if all_epoch_only {
+        if let Some(component) = b_witness.as_ref().and_then(|witness| witness.first()) {
+            return JointOutcome::Established(JointLevel::Coexisting { window: *component });
+        }
+        if b_witness.is_some() {
             return JointOutcome::Impossible(ImpossibleReason::NoCommonWindow);
         }
     }
 
-    // Path B — declared epoch windows intersect.
-    if epoch_lists.iter().all(|list| !list.is_empty()) {
-        let witness = intersect_lists(&epoch_lists);
-        if let Some(component) = witness.first() {
-            return JointOutcome::Established(JointLevel::Coexisting { window: *component });
-        }
-        return JointOutcome::Impossible(ImpossibleReason::NoCommonWindow);
+    // Mixed-space corpus: one complete single-space witness establishes;
+    // emptiness in both spaces stays unknown, never impossible.
+    if let Some(level) = c_established {
+        return JointOutcome::Established(level);
+    }
+    if let Some(component) = b_witness.as_ref().and_then(|witness| witness.first()) {
+        return JointOutcome::Established(JointLevel::Coexisting { window: *component });
     }
 
     JointOutcome::Unknown(collect_unknown_reasons(
@@ -2740,6 +2807,180 @@ mod tests {
             }
             other => panic!("expected unknown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn epoch_witness_survives_revision_space_impossibility() {
+        // Mixed-space corpus: the revision-derived windows are disjoint,
+        // but the same facts carry epoch windows that intersect. Emptiness
+        // in one space must not override a witness in the other.
+        let history = ChangeHistory {
+            revisions: vec!["R0".to_owned(), "R1".to_owned()],
+            changes: vec![
+                Change {
+                    revision: "R1".to_owned(),
+                    key: key("s", "p1"),
+                    from: "v".to_owned(),
+                    to: "x".to_owned(),
+                },
+                Change {
+                    revision: "R1".to_owned(),
+                    key: key("s", "p2"),
+                    from: "w".to_owned(),
+                    to: "v".to_owned(),
+                },
+            ],
+            complete: true,
+        };
+        let conclusion = vec![fact("s", "p1", "v"), fact("s", "p2", "v")];
+        let evidence = vec![
+            record(
+                "r1rev",
+                key("s", "p1"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Revision("R0".to_owned()),
+            ),
+            record(
+                "r1epoch",
+                key("s", "p1"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Window(Window::new(0, Some(5))),
+            ),
+            record(
+                "r2rev",
+                key("s", "p2"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Revision("R1".to_owned()),
+            ),
+            record(
+                "r2epoch",
+                key("s", "p2"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Window(Window::new(0, Some(5))),
+            ),
+        ];
+        let mut request = request(conclusion, evidence);
+        request.history = Some(history);
+        let report = assess_combination(&request).expect("assess");
+
+        // NOT Impossible: the epoch records witness [0, 5).
+        assert_eq!(
+            report.overall,
+            OverallClaim::Supported {
+                level: JointLevel::Coexisting {
+                    window: Window::new(0, Some(5))
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn mixed_space_empty_intersection_reports_unknown_not_impossible() {
+        let history = ChangeHistory {
+            revisions: vec!["R0".to_owned(), "R1".to_owned()],
+            changes: vec![
+                Change {
+                    revision: "R1".to_owned(),
+                    key: key("s", "p1"),
+                    from: "v".to_owned(),
+                    to: "x".to_owned(),
+                },
+                Change {
+                    revision: "R1".to_owned(),
+                    key: key("s", "p2"),
+                    from: "w".to_owned(),
+                    to: "v".to_owned(),
+                },
+            ],
+            complete: true,
+        };
+        let conclusion = vec![fact("s", "p1", "v"), fact("s", "p2", "v")];
+        let evidence = vec![
+            record(
+                "r1rev",
+                key("s", "p1"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Revision("R0".to_owned()),
+            ),
+            record(
+                "r1epoch",
+                key("s", "p1"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Window(Window::new(10, Some(20))),
+            ),
+            record(
+                "r2rev",
+                key("s", "p2"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Revision("R1".to_owned()),
+            ),
+            record(
+                "r2epoch",
+                key("s", "p2"),
+                "v",
+                BeliefState::Active,
+                EvidencePosition::Window(Window::new(30, Some(40))),
+            ),
+        ];
+        let mut request = request(conclusion, evidence);
+        request.history = Some(history);
+        let report = assess_combination(&request).expect("assess");
+
+        // Both single-space witnesses are empty and a cross-space choice
+        // cannot be compared: unknown, never impossible.
+        assert_eq!(
+            report.overall,
+            OverallClaim::Unknown {
+                reasons: vec![UnknownReason::MixedPositions]
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_joint_still_reports_the_unplaced_threat() {
+        // No shared revision and no history: the joint claim is unknown
+        // already, and the unplaced challenger must still be disclosed.
+        let conclusion = vec![fact("s", "p1", "v1"), fact("s", "p2", "v2")];
+        let evidence = vec![
+            record(
+                "r1",
+                key("s", "p1"),
+                "v1",
+                BeliefState::Active,
+                EvidencePosition::Revision("R1".to_owned()),
+            ),
+            record(
+                "r2",
+                key("s", "p2"),
+                "v2",
+                BeliefState::Active,
+                EvidencePosition::Revision("R2".to_owned()),
+            ),
+            record(
+                "r3",
+                key("s", "p1"),
+                "other",
+                BeliefState::Active,
+                EvidencePosition::Unknown,
+            ),
+        ];
+        let report = assess_combination(&request(conclusion, evidence)).expect("assess");
+        assert_eq!(
+            report.overall,
+            OverallClaim::Unknown {
+                reasons: vec![
+                    UnknownReason::NoCompatibilityEvidence,
+                    UnknownReason::UnplacedConflictingEvidence,
+                ]
+            }
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod lexical;
 pub mod memory;
 pub mod memory_path;
 pub mod receipt;
+pub mod resumption;
 pub mod source;
 pub mod source_outline;
 pub mod write_envelope;
@@ -76,6 +77,11 @@ pub use memory_path::{
     ProjectLinkKind, ProjectName, ProjectStatus, SourceRange, SourceRangeError, StoreMarkerResult,
 };
 pub use receipt::{ExecutionReceipt, ReceiptChain, ReceiptDecision, ReceiptError, ReceiptOutcome};
+pub use resumption::{
+    AnswerStatus, ContinuationRequest, Disposition, EvidenceRequest, Lane, LaneQualifiedId,
+    OrientedRecord, PreservedRecord, RecordKind, RequestTarget, ResumptionCondition,
+    ResumptionReport, StateGap, StateStatus, assess_resumption,
+};
 pub use source::{
     NewSource, Source, SourceContent, SourceError, SourceFingerprint, SourceId, SourceKind,
     SourceRepository, SourceRepositoryError, SourceTitle, StoreSourceResult, find_all_matches,
