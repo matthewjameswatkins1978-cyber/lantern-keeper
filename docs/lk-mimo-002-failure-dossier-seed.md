@@ -1,0 +1,213 @@
+# LK-MIMO Phase C — Failure Dossier (seed) for LK-ASTRA
+
+**Mission:** LK-ACCELERATION-001 · **Agent:** LK-MIMO (Agent 2)
+**Revision:** `6ec2ccea12aaa9f74d73e7b7cb8dc69bbcaa437d` (`lk/mimo-retrieval-001`)
+**Date:** 12 December 2026
+
+Concrete problems, not speculative descriptions. Each entry preserves input,
+environment, relevant memory, retrieval trace (as recorded), the failure,
+expected behaviour, verified outcome, and a minimal reproduction. Entries are
+labelled **FIXED** (regression oracle committed) or **OPEN** (still live at
+this revision). FD-08 was promoted from hypothesis to mechanism-verified by
+committed tests on both surfaces.
+
+Harness convention used throughout: `RUST_MIN_STACK=33554432` (ci.yml:26-27).
+
+---
+
+## FD-01 — The budget prevented a pack instead of cutting one · FIXED
+
+- **Input:** recall/context request whose cue names a one-sentence source.
+  Corpus: the source (1 sentence), a 5682-char report *about* that source, a
+  `longer` doc, a second report. Limits: `item_budget 1, token_budget 512`
+  and `item_budget 8, token_budget 4000`.
+- **Environment:** hosted worker recall/context path, LK-DOGFOOD-020-A,
+  baseline `ef6d817`; observed by Matthew in production Chat at 16:15 UTC.
+- **Relevant memory:** the one-sentence source the user asked for.
+- **Retrieval trace:** `pack_ranked` stopped at the first candidate that did
+  not fit (`truncated=true; break`) → with 1/512 the result was
+  `[] , truncated=true, no_match=false`: the budget had not cut a pack, it
+  had prevented one. With 8/4000 the oversized report fit, the next candidate
+  exceeded the remainder, the loop stopped, and the source stayed out.
+  Secondary defect: `context_score` counts distinct query tokens, so source
+  and report-about-it tied, and the tie-break was newest-first → the
+  commentary outranked the statement.
+- **Agent action:** user asked for the source's context; the pack was empty
+  or led by the report.
+- **Expected:** the source is cheap and must be present; the report ranks
+  after it.
+- **Verified outcome:** baseline run: 3/9 tests failed; after fix (`c69afc0`):
+  9/9. `1/512 → [original] tokens=32`; `8/4000 → [original, longer, report,
+  report]`; quoted/cue queries rank `original` first.
+- **Minimal reproduction:**
+  `cargo test -p lantern-mcp-core --test context_packing_regression`
+  — `small_budget_returns_the_short_source_instead_of_nothing`,
+  `eight_item_budget_includes_the_source_and_stays_within_budget`,
+  `a_quoted_sentence_ranks_its_source_first`.
+- **Pattern for Astra:** a hard budget implemented as loop termination
+  converts a *bound* into an *outage*; disclosure flags (`truncated`) can
+  then be true while nothing was actually cut.
+
+## FD-02 — A shipped fix ranked a straddling substring above real score · FIXED
+
+- **Input / oracle pair:** query `red otter`. Candidate A: "A bored otter."
+  (contains the literal characters across a word boundary, overlap score 1).
+  Candidate B: "The otter is red." (score 2, no phrase).
+- **Environment:** `lantern-mcp-core` recall comparator, LK-DOGFOOD-020-A
+  *review round*, commit `0dc526e` (the review disproved the ordering shipped
+  in `c69afc0` — the builder's own fix was wrong).
+- **Retrieval trace:** comparator put "contains the query as a substring"
+  ahead of overlap score → A outranked B; the doc's claim "a phrase implies
+  maximal coverage" was false.
+- **Expected:** score leads; phrase is a tie-break among equal scores and
+  must sit on token boundaries at both edges.
+- **Verified outcome:** after `0dc526e`: score unconditional primary key,
+  boundary-checked UTF-8-safe phrase key, length only on genuine phrase ties;
+  16 regression tests added; `mcp-core 36 unit + 16 regression green`,
+  `fmt --check 0`, `clippy -D warnings 0`.
+- **Minimal reproduction:**
+  `cargo test -p lantern-mcp-core --test context_packing_regression`
+  — `review_oracle_score_beats_a_straddling_substring`,
+  `phrase_matches_require_token_boundaries_on_both_edges`,
+  `sorted_output_is_monotonic_and_phrase_key_never_outranks_score`.
+- **Pattern for Astra:** independent review caught a confident, tested,
+  wrong ordering. Lexical "phrase" heuristics can be *anti*-correlated with
+  coverage; any derived ranking key needs an adversarial oracle pair, not
+  just happy-path tests.
+
+## FD-03 — Exact identifier missed when the note was recorded under an alias · FIXED
+
+- **Input:** exact identifier lookup on a hosted note whose source alias was
+  registered but not joined first.
+- **Environment:** hosted D1 recall, LK-12A hold, branch merged via #39
+  (`d5660ca` fixes review findings on top).
+- **Failure:** alias rows were not the outer loop of the join, so
+  identifier recall missed alias-recorded notes; registration accepted
+  nonexistent targets; pre-0005 schema errors surfaced as opaque failures.
+- **Expected:** alias-first join, registration only for an existing active
+  note in the same scope, fail-closed explicit missing-schema message,
+  migration-before-worker ordering.
+- **Verified outcome:** `d5660ca`: CROSS JOIN pins `source_alias` outer loop
+  + `memory_item_source_scope` index; VM-step scaling test proves hit/miss
+  steps constant 69/43 across 250→2000 corpus; `MAX_ALIAS_CHARS=120` shared
+  with lookup. Details in `docs/lk-import-recall-001.md`, statement tests in
+  `crates/lighting-store-d1/tests/`.
+- **Pattern for Astra:** an exact-lookup lane is only as exact as its join
+  order; "exact" claims must be proven against alias/registration paths.
+
+## FD-04 — Marker–Episode cap not enforced honestly · FIXED (pointer)
+
+- **Failure:** the Marker–Episode result cap (CONTENT-1) was declared but
+  not enforced on the read path; a bounded claim silently returned more.
+- **Environment:** marker retrieval, fix `665069c` (commit body is minimal —
+  treat this entry as a pointer; recover detail from `git show 665069c` and
+  `crates/lighting-service/tests/marker_retrieval_bounds.rs` before citing
+  numbers).
+- **Pattern for Astra:** declared bounds need an enforcement test at the
+  exact surface that claims them.
+
+## FD-05 — Section retrieval: 8 MiB instead of 256 KiB, wasm32 u64 wrap, non-resumable continuation · FIXED
+
+- **Failure:** `plan_sections` enforced no aggregate bound (up to ~8 MiB
+  across matched sections vs the intended `MAX_SECTION_TOTAL_BYTES=256KiB`);
+  `parse_get_section` narrowed `max_bytes` into u32 on wasm32 (wrap
+  accepted); continuation offsets were relative, so a client could not
+  resume reliably.
+- **Environment:** EW5 hosted section retrieval, hold fix `6462232`.
+- **Verified outcome:** aggregate bound + `budget_truncated` /
+  `omitted_sections` / `total_bytes_returned` disclosure; absolute
+  `next_offset` resumable via `lantern_get_source`; u64 wrap refused;
+  regressions for aggregate+omission, multibyte boundary continuation, u64
+  wrap, GetSection authorization, wrong-scope confinement.
+- **Pattern for Astra:** budgets must be aggregate, not per-item; integer
+  narrowing at the wasm boundary is a trust boundary; resumability needs
+  absolute offsets.
+
+## FD-06 — Structured lesson applicability captured then silently dropped · OPEN (PR #51 pending)
+
+- **Input:** any capture carrying `MemoryItemRequest.lesson_applicability`.
+- **Environment:** native capture/compile boundary; LK-14 (#46) added the
+  field; EW6 PR-A (#47) added scoped capture.
+- **Failure:** `remember_soft` never read the field — accepted and
+  discarded, so *no structured lesson could be created through the API at
+  all* and the entire applicability path was dead code. Caught on the first
+  run of PR-B's test (`the applicable lesson must be disclosed in
+  lesson_decisions`, zero decisions).
+- **Expected:** malformed applicability refused at capture; applicability
+  evaluated only after authorization; outcome-evidence handles verified
+  against evidence already in the pack; self-attestation refused.
+- **Verified status:** PR #51 (OPEN, CI 4/4 green, MERGEABLE) implements the
+  gate; until it merges the predicate is unwired. **OPEN.**
+- **Minimal reproduction:** PR #51 branch,
+  `cargo test -p lighting-service --test ew6_applicability_wiring`.
+- **Pattern for Astra:** a DTO field with no reader is indistinguishable
+  from a working feature — "accepted by the API" is not "applied by the
+  semantics".
+
+## FD-07 — Hosted recall cannot recall ordinary notes at all · OPEN
+
+- **Input:** any recall for an ordinary note on the hosted surface.
+- **Environment:** hosted D1 worker vs native SurrealKV service; DeepSeek
+  Phase A audit (`docs/lk-deepseek-001-phase-a-audit.md`,
+  branch `lk/deepseek-infra-001`).
+- **Failure:** hosted recall is belief-lane only
+  (`crates/lighting-store-d1/tests/recall_matrix.rs`); the fetch gate is
+  `LIKE %token%` recorded as parity with the *old* native scorer; the worker
+  itself reports ranking as "not native compile_select parity"
+  (`apps/lighting-worker/src/lib.rs`). `apps/lighting-worker` is outside the
+  root cargo workspace, so `cargo test --workspace` never builds it.
+- **Expected:** one canonical memory semantics across surfaces (mission
+  invariant); at minimum, honest per-surface capability disclosure.
+- **Verified status:** divergence documented with file:line; **OPEN** —
+  native and hosted must be measured as separate baselines until DeepSeek's
+  consolidation work lands.
+- **Pattern for Astra:** the same question gets different answers depending
+  on surface; any cognitive evaluation must record *which lane served*.
+
+## FD-08 — Native store abstains on transpositions where the MCP layer fuzzy-retrieves · VERIFIED by mechanism tests on both surfaces
+
+- **Input class:** transposition typo cue (`ottar` for `otter`; `pochaed`
+  for `pochade`).
+- **Environment / two surfaces:**
+  1. **MCP layer** (`lantern-mcp-core`): `assemble_context` exact pass finds
+     nothing, then `assemble_context_fallback` runs `rank_recall_fuzzy`
+     (edit-distance tolerance; exact token hits score 2, tolerated typos 1,
+     so fuzzy can never outrank an exact hit) and discloses
+     `fuzzy_fallback=true, item_fuzzy=true`.
+  2. **Native store recall** (`lighting-store-surreal`): lanes are exact /
+     case-insensitive literal substring / BM25 over whole tokens. A
+     transposition matches none → honest abstain.
+- **Verified outcome (committed oracles, both sides):**
+  - MCP: `crates/lantern-mcp-core/tests/context_packing_regression.rs`
+    `fallback_disclosure_separates_which_pass_answered_from_how_an_item_matched`
+    — exact pass empty for `ottar`, fallback returns the source, `fuzzy=true`.
+  - Native: `crates/lighting-store-surreal/tests/deep_recall_runtime.rs`
+    case dc-05 `pochaed` → abstain (4/4 negative cues correct), by design.
+- **Status:** the *mechanism* difference is proven by tests on each surface
+  with the same cue class; a single side-by-side run of one cue against one
+  corpus on both lanes at `6ec2cce` is optional polish, not a gap.
+- **Pattern for Astra:** two shipped surfaces answer the same typo
+  differently — one retrieves with disclosure, one abstains with disclosure.
+  Both are honest; an agent that switches surfaces silently changes
+  behaviour. Any evaluation must record which surface served the query.
+
+---
+
+## Negative controls (NOT failures — recorded so they are never mined as such)
+
+`bench/deep-recall/cases.json` dc-05 (`pochaed` transposition), dc-07
+(English cue vs Welsh-only body), dc-09 (`around the 23rd`, no lexical
+signal), dc-10 (`zebra giraffe`) are **expected abstentions**. The native
+ranked lane abstains on all 4/4 and recalls 8/8 gold cases at rank 1
+(`deep_recall_runtime`, verified at `9ec43a0`). They are correct behaviour,
+not dossier material. (Mimo checkpoint initially mislabelled dc-05/dc-09 as
+misses — corrected here.)
+
+## Open follow-ups
+
+1. Verify FD-08 with a two-lane trace comparison.
+2. Mine `docs/ADAPTIVE_LESSON_PILOT.md` and `ew6_heldout_resumption` for
+   measured lesson-application failures (next dossier increment).
+3. Every dossier entry above should gain a one-line "attention cost of the
+   failure" (what the agent wasted) once Phase B pilot instrumentation
+   exists.
