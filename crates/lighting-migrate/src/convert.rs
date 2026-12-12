@@ -395,6 +395,27 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
     };
 
     let predicate_key = text(row, "predicate_key").map(str::to_owned);
+    // Mimo decision: proposed -> Candidate, accepted -> Resolved only when the row
+    // actually carries a confirmed registry key (native semantics are Resolved iff a
+    // registry predicate_key is present). A row whose columns contradict its own status
+    // is refused by name rather than mapped to whichever field happens to be populated.
+    let predicate_status = match text(row, "predicate_status") {
+        Some("accepted") => {
+            if predicate_key.as_deref().map(str::is_empty).unwrap_or(true) {
+                return Err("status_key_disagreement".to_owned());
+            }
+            "resolved"
+        }
+        Some("proposed") => {
+            if predicate_key.is_none() && text(row, "predicate_candidate").is_none() {
+                return Err("status_candidate_missing".to_owned());
+            }
+            "candidate"
+        }
+        // Unknown or absent hosted vocabulary is a refusal, never a silent default:
+        // guessing here would write a status the host never asserted.
+        _ => return Err("predicate_status_unmapped".to_owned()),
+    };
     let dedupe_key = format!(
         "{}|{}|{}|{}",
         subject_key,
@@ -420,7 +441,7 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         "subject_key": subject_key,
         "predicate_key": predicate_key,
         "predicate_candidate": text(row, "predicate_candidate"),
-        "predicate_status": text(row, "predicate_status").unwrap_or("unmapped"),
+        "predicate_status": predicate_status,
         "value": value_text,
         "scope": scope,
         "scope_hash": scope_hash,
@@ -470,7 +491,26 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
             "created_at",
             "project_id",
         ],
-        "epistemic_claim" => &["id", "payload", "dedupe_key", "created_at"],
+        // Kept in step with transform_claim: a column it reads is modelled, and a
+        // list that lags the transform reports noise instead of loss.
+        "epistemic_claim" => &[
+            "id",
+            "payload",
+            "dedupe_key",
+            "created_at",
+            "value",
+            "subject_key",
+            "predicate_key",
+            "predicate_candidate",
+            "predicate_status",
+            "episode_id",
+            "source_id",
+            "speaker_actor_id",
+            "transmitter_actor_id",
+            "holder_actor_id",
+            "polarity",
+            "known_at",
+        ],
         "belief" => &["id", "payload", "state", "stale", "updated_at"],
         "belief_revision" => &[
             "id",

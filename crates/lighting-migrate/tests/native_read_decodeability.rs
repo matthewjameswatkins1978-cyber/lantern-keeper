@@ -129,20 +129,19 @@ async fn native_reads_survive_a_conversion() -> Result<(), Box<dyn std::error::E
         items.len()
     );
 
-    // Whatever the transform status, a read must never be polluted by a row the store
-    // cannot decode. Right now nothing is written, so every list is empty.
-    for (label, count) in [
-        ("claims", claims.len()),
-        ("beliefs", beliefs.len()),
-        ("memory items", items.len()),
-    ] {
-        if outcome.report.rows_refused > 0 {
-            assert_eq!(
-                count, 0,
-                "{label} must be empty while the payload families are refused, otherwise rows \
-                 were written that the refusal claimed to prevent"
-            );
-        }
+    // Claims convert now, so a native read must RETURN them — this is the flip from
+    // "reads succeed and return nothing" to "reads succeed and return the migrated set"
+    // that the whole transform was for.
+    assert!(
+        !claims.is_empty(),
+        "converted claims must be readable through list_claims, not merely present on disk"
+    );
+    // The families still refused must leave nothing behind, or a refusal would be a lie.
+    for (label, count) in [("beliefs", beliefs.len()), ("memory items", items.len())] {
+        assert_eq!(
+            count, 0,
+            "{label} must be empty while those payload families are refused"
+        );
     }
 
     // A converted family must still decode through its own read path, so this test also

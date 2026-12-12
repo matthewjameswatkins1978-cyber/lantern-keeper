@@ -138,8 +138,17 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
     // Payload-bearing families whose hosted payload is not native-shaped are refused by
     // name rather than written and then poisoning native reads (Ember F1, found
     // independently against the converter: a converted row hard-errors its whole family).
+    // Claims now convert: transform_claim rebuilds the payload under Mimo's decisions and
+    // require_decodes validates it against lighting_core::Claim, so a row that survives to
+    // here is a row the store can actually decode.
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(
+        claims.rows_converted, claims.rows_read,
+        "every well-formed claim row must convert, got refusals {:?}",
+        claims.refused
+    );
+
     for (d1_table, reason) in [
-        ("epistemic_claim", "payload_not_native_epistemic_claim"),
         ("belief", "payload_not_native_belief"),
         ("belief_revision", "payload_not_native_belief_revision"),
         ("memory_item", "payload_not_native_memory_item"),
