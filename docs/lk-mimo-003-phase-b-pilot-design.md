@@ -70,6 +70,22 @@ run), total elapsed time, and monetary cost where the lane reports it
    closure, abstention behaviour, and that B1/B2/C/D return the expected
    record ids for gold cues. Gate: all structural assertions green — a
    model run on a broken harness is wasted spend.
+
+   **Gate 1 - B1/B2 arms over `bench/deep-recall`, RECORDED**
+   (`crates/lantern-mcp-core/tests/pilot_harness_gate.rs`, 1 test, all
+   mechanics green: determinism, item budget, honest abstention exactly on
+   the four signal-free negatives):
+
+   | arm | recall@1 (of 8) | recall@5 | abstains (of 4) |
+   | --- | --- | --- | --- |
+   | B1 TF-IDF cosine | 7 | 7 | 4 |
+   | B2 exact + lexical (`assemble_context`) | 8 | 8 | 4 |
+
+   B1's single miss is dc-04 (`pochad`, a truncated prefix): a whole-token
+   vector cannot see the shared-prefix rule that B2 owns - the miss class
+   is structural, not tuned. This is preliminary H2 evidence (B2 >= B1 on
+   this corpus with zero added dependencies), measured, not claimed: n=12
+   cases, selection layer only, no fetch gate and no model involved.
 2. **Small pilot:** 2 task families × 3 tasks × 5 arms, n=2 paired runs
    where affordable; paired by task and seed order.
 3. **Scale only if gates 1–2 show signal:** add families, raise n, add the
