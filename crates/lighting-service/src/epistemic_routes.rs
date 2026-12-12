@@ -68,11 +68,17 @@ pub async fn capture_claim(
 
 pub async fn capture_live_claim(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<LiveClaimRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
     match service.capture_live_claim(request).await {
         Ok(result) => (StatusCode::CREATED, Json(serde_json::json!(result))),
         Err(error) => error_response(error),
@@ -338,11 +344,20 @@ pub async fn mark_belief_stale(
 
 pub async fn remember_soft(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<MemoryItemRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // An absent scope means the write is deliberately unbound; the caller is still
+    // resolved, so `Require` mode cannot be bypassed by omitting the scope, but there
+    // is no tenancy to authorize when there is no scope.
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, request.scope.as_ref()).await
+    {
+        return failure.response();
+    }
     match service.remember_soft(request).await {
         Ok(memory_item) => (
             StatusCode::CREATED,

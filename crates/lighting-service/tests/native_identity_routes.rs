@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::http::{HeaderValue, Request, StatusCode, header};
 use chrono::Utc;
 use lighting_core::identity::{
     AccessPrincipal, Credential, CredentialState, PrincipalState, ScopeGrant,
@@ -222,6 +222,120 @@ async fn off_mode_still_refuses_a_bad_credential_on_a_write_route()
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_eq!(code(&body), "credential_unknown");
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+fn live_claim_body(scope: &Scope) -> String {
+    serde_json::json!({
+        "evidence_text": "unit-a status is green",
+        "content": "green",
+        "subject_key": "unit-a",
+        "predicate_key": "status",
+        "scope": scope
+    })
+    .to_string()
+}
+
+fn memory_item_body(scope: &Scope) -> String {
+    serde_json::json!({
+        "kind": "lesson",
+        "content": "verify the restore, not the backup",
+        "scope": scope
+    })
+    .to_string()
+}
+
+async fn post(
+    harness: &Harness,
+    uri: &str,
+    body: String,
+    authorization: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(value) = authorization {
+        builder = builder.header(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(value).expect("header value"),
+        );
+    }
+    let response = harness
+        .app
+        .clone()
+        .oneshot(builder.body(Body::from(body)).expect("request"))
+        .await
+        .expect("router response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn every_scope_bearing_write_route_requires_a_credential()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The guard must be on every scope-bearing write route, not just the two that were
+    // convenient. A route that looks protected and is not is the failure this catches.
+    let harness = harness("all-writes", IdentityMode::Require).await?;
+
+    for (uri, body) in [
+        ("/api/v1/claims", claim_body(&lantern())),
+        ("/api/v1/claims/live", live_claim_body(&lantern())),
+        ("/api/v1/memory-items", memory_item_body(&lantern())),
+    ] {
+        let (status, response) = post(&harness, uri, body, None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{uri} must require a credential in Require mode; body: {response}"
+        );
+        assert_eq!(code(&response), "credential_required", "{uri}");
+    }
+
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_soft_memory_write_for_an_ungranted_scope_is_forbidden()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = harness("soft-wrong-scope", IdentityMode::Require).await?;
+    let (status, body) = post(
+        &harness,
+        "/api/v1/memory-items",
+        memory_item_body(&other()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(code(&body), "scope_forbidden");
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_soft_memory_write_on_a_granted_scope_passes_the_guard()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness = harness("soft-allowed", IdentityMode::Require).await?;
+    let (status, body) = post(
+        &harness,
+        "/api/v1/memory-items",
+        memory_item_body(&lantern()),
+        Some("Bearer synthetic-alice-secret"),
+    )
+    .await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+        "a granted scope must pass, got {} body: {body}",
+        status.as_u16()
+    );
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }

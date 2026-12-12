@@ -310,7 +310,30 @@ pub async fn authorize_scope(
     }
 }
 
-/// Read the `Authorization` header from a request, if present.
+/// The whole write guard for a scope-bearing route: resolve the caller, then
+/// authorize the requested scope for writing.
+///
+/// One helper so the routes cannot drift apart — the correction route was guarded and
+/// its neighbour was not, which is worse than neither because it looks protected.
+///
+/// An absent or empty scope means the write is deliberately unscoped; there is then no
+/// tenancy to authorize, but a credential is still required in `Require` mode because
+/// the caller is resolved unconditionally first.
+pub async fn guard_write(
+    identity: Option<&IdentityService>,
+    headers: &axum::http::HeaderMap,
+    scope: Option<&Scope>,
+) -> Result<CallerContext, AuthFailure> {
+    let caller = caller_from_headers(identity, headers).await?;
+    match scope {
+        Some(scope) if !scope.is_empty() => {
+            authorize_scope(identity, &caller, scope, Access::Write).await?;
+        }
+        _ => {}
+    }
+    Ok(caller)
+}
+
 pub fn authorization_header(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
