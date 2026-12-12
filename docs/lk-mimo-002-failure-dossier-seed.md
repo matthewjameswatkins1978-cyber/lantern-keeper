@@ -193,6 +193,95 @@ Harness convention used throughout: `RUST_MIN_STACK=33554432` (ci.yml:26-27).
 
 ---
 
+## FD-09 — Lexical look-alike: a build-failure lesson offered for a slow-test task · OPEN
+
+- **Input / environment:** LK-13 adaptive lesson pilot
+  (`fixtures/adaptive-lesson/lesson-corpus-v1.json`,
+  `crates/lighting-service/tests/adaptive_lesson_transfer.rs`, recorded run on
+  branch `lk/lk13-adaptive-memory-pilot`). Task cue: "cargo test rebuilds the
+  target directory" (slow-test problem).
+- **Retrieval trace:** activation is lexical token overlap —
+  `memory_relevance_details` counts shared tokens, `score > 0` — so the pack
+  offered `lesson-cargo-target` (a build-failure lesson). Measured family
+  `wrong_activation`: labels=3, met=2, **wrong_activation=1**; family
+  `stale_applicability`: labels=1, met=0, wrong=1.
+- **Expected:** a lesson fires on its failure condition, not on shared nouns.
+- **Verified status:** root cause identified and structurally addressed by the
+  LK-14 predicate (merged `663d198`: cues are hints; `required_failure` gates
+  applicability; partial overlap is NeedsReview, never Applicable) — but the
+  predicate gates nothing until PR-B (#51) wires the compile boundary. The
+  lexical path still misactivates today. **OPEN.**
+- **Minimal reproduction:** `cargo test -p lighting-service --test
+  adaptive_lesson_transfer -- --nocapture` (per-family counts print).
+- **Pattern for Astra:** token overlap measures vocabulary, not problem
+  identity; any cue-overlap activation needs an independent failure-condition
+  gate.
+
+## FD-10 — Version-scoped lesson survives only as prose the compiler cannot read · OPEN
+
+- **Input / environment:** same LK-13 corpus: a lesson declaring
+  `tool_version 3.3.0` offered for a `4.0.1` task (family
+  `stale_applicability`, offered `lesson-doctor-330`).
+- **Failure:** `MemoryItem` had no version/scope field, so version scope
+  lived inside `content` prose; the compiler never parses prose (by design).
+- **Verified status:** LK-14 added structured `ToolRequirement` (exact string
+  equality, no range semantics) to `LessonApplicability`; unknown/mismatched
+  version is NotApplicable. Gated in production only after PR-B (#51).
+  **OPEN** until then.
+- **Pattern for Astra:** a condition that the decision layer cannot read is
+  not a condition — it is decoration.
+
+## FD-11 — Frozen handover presents retired values as current · FIXED (by the bounded resumption envelope)
+
+- **Input / environment:** EW6 held-out trial
+  (`docs/lk-ew6-scoped-soft-memory-implementation.md` §4): two fresh child
+  agents, same model, one artifact each — arm A frozen handover vs arm B
+  scoped resumption envelope.
+- **Failure:** arm A asserted `tool_version 3.3.0` and
+  `health_endpoint /health/live` as CURRENT when held-out state was
+  `4.0.1` / `/health/ready` — **0/2 on the changed values it claimed** — and
+  could not state the live prerequisite at all. Arm B was correct on all
+  four changed fields at 4.96x fewer tokens (1896 vs 382).
+- **Verified status:** FIXED by construction for the envelope path: stale
+  records are reported under `stale`/`retired_values`, never as current
+  (v1 fixture gates + my `retired_values` extension at `614c062` now names
+  the retired value itself). Limitation: single trial, one handover.
+- **Pattern for Astra:** a snapshot does not know it is stale; only a
+  live join against current state can tell a retired value from a live one.
+
+## FD-12 — Structured lesson misapplied at the model layer when the cue list lacks the failure token · FIXED (authoring rule) with rendering caveat
+
+- **Input / environment:** LK-14 fresh-context transfer trial, arm C
+  (structured lesson as rendered fields), n=1/cell, same model.
+- **Failure:** APPLY on the look-alike task — the rendered lesson's cue
+  list contained no failure token, so a docs page mentioning the same nouns
+  satisfied every listed cue (score table: arm C look-alike x).
+- **Expected:** look-alike without a declared observed failure stays
+  DO_NOT_APPLY.
+- **Verified status:** rule discovered and encoded — *the failure token
+  itself must be a required trigger cue* — now in the fixture and predicate
+  tests; reruns scored gated structured 4/4 and ordinary note 4/4. One
+  initial gated attempt scored DO_NOT_APPLY because rendering left the
+  evidence-link gate ambiguous (recorded as a rendering caveat). Sample
+  limits: n=1/cell, single synthetic lesson, decision transfer only.
+- **Pattern for Astra:** structure only helps if the structured fields
+  carry the discriminating condition; a structured record with prose-only
+  conditions behaves like prose.
+
+## FD-13 — Descriptive failure codes contaminate the no-memory baseline · METHODOLOGICAL (not a product defect)
+
+- **Observation:** LK-REL-030-A held-out rerun — the no-memory arm scored
+  2/4, wrongly APPLYing on obsolete-version and exception tasks, because
+  "the descriptive failure code name itself leaks the remedy when no lesson
+  bounds it" (doc's own reading).
+- **Why it belongs here:** any Phase B pilot arm A (stateless) baseline is
+  vulnerable to the same contamination: task wording that names the failure
+  can leak the answer without memory. Task families must be phrased so the
+  remedy is not derivable from the failure name, or arm A measures reading
+  comprehension instead of memory value.
+- **Status:** methodological constraint for pilot design, carried into the
+  Phase B design document.
+
 ## Negative controls (NOT failures — recorded so they are never mined as such)
 
 `bench/deep-recall/cases.json` dc-05 (`pochaed` transposition), dc-07
