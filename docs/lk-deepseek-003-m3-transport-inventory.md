@@ -198,3 +198,30 @@ Build the behavioural harness: one request set, driven against native stdio and 
 hosted worker, comparing outcome *classes* (accepted / refused-for-scope /
 refused-for-credential / not-found) rather than payloads, since payload differences
 are expected where the storage seams differ.
+
+## Response envelope shapes, for client authors
+
+Found while Ember built the integration journey, which cost her a debug cycle on the third
+shape below. A client author reads the success path and the failure path of a route and assumes
+they share a shape; across this API they do not.
+
+| Surface | Success shape | Failure shape |
+|---|---|---|
+| Correction routes | `{correction:{...}}` — the record is nested under the operation name, not returned bare | domain failure `{code,message}` |
+| Domain routes (`/api/v1/memories`, beliefs, claims) | the record itself | `{code,message}` — flat, no envelope |
+| Identity / authorisation | the record itself | `{error:{code,message}}` — wrapped |
+
+Two consequences worth naming rather than leaving to be discovered:
+
+1. **A parser written against a successful correction must unwrap `correction`**, and a parser
+   written against a successful belief must not. There is no single "record" accessor that is
+   correct across the surface.
+2. **A failure parser written against the identity shape misses every domain failure**, and
+   vice versa: one looks for `error.code`, the other for `code`. A client that checks only one
+   will treat the other family's refusals as malformed successes.
+
+This is the F-B7 divergence, recorded here where a client author will meet it rather than only
+in a commit message. It is **not** unified: collapsing the shapes is a breaking change for any
+existing parser, so it needs Lucy's sign-off and a client-migration story, not a quiet
+refactor. The safe interim rule for clients is to branch on HTTP status first and then probe
+both `error.code` and `code`.
