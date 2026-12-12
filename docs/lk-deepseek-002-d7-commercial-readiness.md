@@ -138,11 +138,23 @@ backup age and restore outcome actually protect the product; the rest is comfort
 
 ## 9. Remaining commercial release blockers (ranked)
 
-1. **Identity.** The native lane cannot distinguish callers. Until the identity model
-   lands (Phase E, coordinated with Lucy), the complete memory model is single-operator.
-2. **Tool-surface divergence.** 8 native stdio tools, 4 native HTTP tools, 13 hosted
-   tools. A client written against one surface breaks on another; a commercial
-   product cannot ship three catalogs.
+1. **Identity — partly closed in LK-DEEPSEEK-003.** The native lane now has a real
+   boundary: principals, SHA-256 credential fingerprints (secrets never stored), and
+   per-scope read/write grants, with the correction route resolving a caller and
+   authorizing its scope before writing. What remains before this stops being a
+   blocker: enforcement is behind `LIGHTING_AUTH_MODE` and **defaults to off** (the
+   native MCP surface has no credential check at all, so flipping it would break every
+   existing caller in one release); the other mutating routes still accept scope from
+   the body; and there are no native control-plane routes for enrol/revoke. The default
+   flip is a release decision with a client migration story attached, not a code change
+   to slip in.
+2. **Tool-surface divergence — documented and drift-tested, not eliminated.** 8 native
+   stdio tools, 4 native HTTP tools, 13 hosted. `lighting_core::mcp_contract` is now the
+   single authority for which names exist on which surface and three test suites fail on
+   drift, so the divergence is a decision rather than an accident. It is still three
+   catalogues: a client written against one surface does not get the others, and scope
+   enforcement plus refusal granularity differ between them (both differentially tested
+   and pinned). A commercial product still cannot ship three catalogs.
 3. **Hosted lane capability.** The D1 seam stores notes and beliefs but no claims,
    episodes or traces. Selling "Lantern's memory model" on the D1 lane would be
    selling something the lane cannot store.

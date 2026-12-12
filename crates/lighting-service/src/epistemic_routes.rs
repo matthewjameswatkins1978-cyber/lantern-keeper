@@ -32,11 +32,31 @@ fn error_response(error: EpistemicOperationError) -> (StatusCode, Json<serde_jso
 
 pub async fn capture_claim(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ClaimRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // Caller identity, then scope, then the write — the same guard order as the
+    // correction route, so a claim cannot be captured under a scope the caller was
+    // never granted. In the legacy mode an unauthenticated caller is unaffected; a
+    // presented credential is always checked.
+    let identity = service.identity();
+    let caller = match crate::identity::caller_from_headers(identity, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure.response(),
+    };
+    if let Err(failure) = crate::identity::authorize_scope(
+        identity,
+        &caller,
+        &request.scope,
+        lighting_core::identity::Access::Write,
+    )
+    .await
+    {
+        return failure.response();
+    }
     match service.capture_claim(request).await {
         Ok(claim) => (
             StatusCode::CREATED,
