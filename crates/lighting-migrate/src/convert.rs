@@ -140,6 +140,17 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         for warning in outcome.warnings {
                             *family.warnings.entry(warning.to_owned()).or_default() += 1;
                         }
+                        // Silent-loss channel (Ember H2a): a real export carries every
+                        // hosted column, and the converter reads a subset. Naming the
+                        // unread ones turns "we mapped what we know" into a visible list
+                        // instead of an assumption.
+                        let consumed = consumed_columns(&native_table);
+                        for column in row.values.keys() {
+                            if !consumed.contains(&column.as_str()) {
+                                let reason = format!("unmodelled_column:{column}");
+                                *family.warnings.entry(reason).or_default() += 1;
+                            }
+                        }
                         records.push(outcome.record);
                         family.rows_converted += 1;
                     }
@@ -314,6 +325,70 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
 struct RowOutcome {
     record: LogicalRecord,
     warnings: Vec<&'static str>,
+}
+
+/// Hosted columns this converter actually reads, per family.
+///
+/// Anything else in a real export is reported as `unmodelled_column:<name>` rather than
+/// ignored. Several hosted columns are genuinely recoverable from the payload (subject,
+/// predicate, holder) and several are not (scope_hash, predicate_status); the report now
+/// says which rather than leaving an operator to diff two schemas by hand.
+fn consumed_columns(native_table: &str) -> &'static [&'static str] {
+    match native_table {
+        "source" => &[
+            "id",
+            "kind",
+            "title",
+            "content",
+            "fingerprint",
+            "created_at",
+        ],
+        "episode" => &[
+            "id",
+            "title",
+            "source_id",
+            "start_byte",
+            "end_byte",
+            "created_at",
+            "project_id",
+        ],
+        "epistemic_claim" => &["id", "payload", "dedupe_key", "created_at"],
+        "belief" => &["id", "payload", "state", "stale", "updated_at"],
+        "belief_revision" => &[
+            "id",
+            "payload",
+            "belief_id",
+            "created_at",
+            "from_updated_at",
+        ],
+        "trace" => &["id", "payload", "created_at"],
+        "memory_item" => &[
+            "id",
+            "payload",
+            "content",
+            "archived",
+            "salience",
+            "created_at",
+        ],
+        "correction_idempotency" => &["key", "payload_hash", "result_json", "created_at"],
+        "access_principal" => &[
+            "principal",
+            "state",
+            "revision",
+            "updated_at",
+            "workshop_steward",
+            "cas_nonce",
+        ],
+        "access_credential" => &[
+            "token_sha256",
+            "principal",
+            "state",
+            "created_at",
+            "revoked_at",
+        ],
+        "access_grant" => &["principal", "scope_json", "can_read", "can_write"],
+        _ => &[],
+    }
 }
 
 fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
