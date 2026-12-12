@@ -205,9 +205,23 @@ misses — corrected here.)
 
 ## Open follow-ups
 
-1. Verify FD-08 with a two-lane trace comparison.
-2. Mine `docs/ADAPTIVE_LESSON_PILOT.md` and `ew6_heldout_resumption` for
+1. ~~Verify FD-08~~ — DONE during this mission: both surfaces now carry
+   committed oracles (see the upgraded FD-08 entry).
+2. **Cross-lane decisions gap (found during Phase E, `614c062`):** a
+   continuation pack cannot carry "relevant decisions" because the
+   epistemic soft-memory lane has no `Decision` record kind —
+   `MemoryItemKind` (Quote/Idea/Fragment/Lesson/OpenLoop/Tension/
+   RejectedPath/NegativeConstraint/...) and `MemoryKind`
+   (Decision/Instruction/Lesson/Gotcha/...) are different enums over
+   different stores, and `compile_context` only reads the former.
+   Evidence: `crates/lighting-service/tests/continuation_envelope_v2.rs`
+   (design note in the header; an always-empty field was rejected as
+   dishonest). For Astra: orientation incompleteness here is a structural
+   lane boundary, not a retrieval miss — the question is whether the
+   continuation operation should join both lanes or whether decisions
+   belong in beliefs.
+3. Mine `docs/ADAPTIVE_LESSON_PILOT.md` and `ew6_heldout_resumption` for
    measured lesson-application failures (next dossier increment).
-3. Every dossier entry above should gain a one-line "attention cost of the
+4. Every dossier entry above should gain a one-line "attention cost of the
    failure" (what the agent wasted) once Phase B pilot instrumentation
    exists.
