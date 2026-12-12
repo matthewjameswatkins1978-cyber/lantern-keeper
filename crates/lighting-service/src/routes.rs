@@ -29,6 +29,11 @@ pub struct VersionResponse {
     /// a configuration that looks enforced and does nothing, so the two facts are reported
     /// separately instead of one implying the other.
     pub identity_wired: bool,
+    /// Highest native schema version this build writes and restores. Reported so an operator
+    /// can compare it against an export's declared `schema_version` BEFORE attempting a
+    /// restore: a restore refuses a newer export, and discovering that from a failed recovery
+    /// rather than from `/api/v1/version` is a worse time to learn it.
+    pub native_schema_version: i64,
 }
 
 /// Response returned by `GET /health/ready`.
@@ -95,6 +100,7 @@ pub async fn version(State(state): State<AppState>) -> Json<VersionResponse> {
         surrealdb_observed_version: state.surrealdb_observed_version.clone(),
         auth_mode: identity.map_or("off", |service| service.mode().as_str()),
         identity_wired: identity.is_some(),
+        native_schema_version: lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION,
     })
 }
 

@@ -558,6 +558,11 @@ async fn the_version_endpoint_reports_whether_enforcement_is_actually_on()
             Some(true),
             "the harness wires identity, so the endpoint must say so: {body}"
         );
+        assert_eq!(
+            body["native_schema_version"].as_i64(),
+            Some(lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION),
+            "the endpoint must report the schema version a restore would enforce: {body}"
+        );
         let _ = std::fs::remove_dir_all(harness._path);
     }
     Ok(())
