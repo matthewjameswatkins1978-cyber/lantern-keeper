@@ -27,6 +27,12 @@ pub enum D1ImportError {
         line: usize,
         construct: &'static str,
     },
+    #[error("line {line}: {table} repeats column {column} in one INSERT")]
+    DuplicateColumn {
+        line: usize,
+        table: String,
+        column: String,
+    },
     #[error("line {line}: row in {table} has {found} values but {columns} columns")]
     RowWidthMismatch {
         line: usize,
@@ -366,6 +372,16 @@ fn parse_insert(cursor: &mut Cursor, export: &mut D1Export) -> Result<(), D1Impo
             expected: "column name",
             found: "end of input".to_owned(),
         })?;
+        if columns.iter().any(|existing| existing == &column) {
+            // A repeated column in one INSERT is ambiguous: SQLite rejects it, and a
+            // last-wins reading would silently drop whichever value we happened to
+            // overwrite. Refuse rather than choose.
+            return Err(D1ImportError::DuplicateColumn {
+                line: cursor.line,
+                table: table.clone(),
+                column,
+            });
+        }
         columns.push(column);
         cursor.skip_trivia();
         match cursor.peek() {
@@ -481,7 +497,12 @@ fn parse_insert(cursor: &mut Cursor, export: &mut D1Export) -> Result<(), D1Impo
                     found: character.to_string(),
                 });
             }
-            None => break,
+            None => {
+                return Err(D1ImportError::Unterminated {
+                    line: cursor.line,
+                    construct: "INSERT statement (missing ';')",
+                });
+            }
         }
     }
 
