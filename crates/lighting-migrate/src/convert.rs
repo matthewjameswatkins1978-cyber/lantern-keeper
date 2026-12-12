@@ -420,13 +420,17 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| updated_at.clone());
-    // Hosted has no trust-class column and the payload may not carry one. `TrustClass::Unknown`
-    // is the enum's own encoding of "no class was recorded", so it is the honest value here —
-    // unlike Direct or Derived, which would assert something the host never said.
+    // Hosted has no trust-class column. The honest value for a record that arrived BY
+    // MIGRATION is native `TrustClass::MigratedCanonical` — the enum's own encoding for
+    // exactly that, and a marker a consumer can CHECK instead of inferring provenance from
+    // absence. Mimo's hazard, recorded here because it is the reason for the choice: an empty
+    // native revision graph must never be read as "this key never changed", so a migrated
+    // belief has to be identifiable as migrated rather than indistinguishable from an
+    // ordinary belief that simply has no history.
     let trust_class = payload
         .get("trust_class")
         .cloned()
-        .unwrap_or_else(|| Value::String("unknown".to_owned()));
+        .unwrap_or_else(|| Value::String("migrated_canonical".to_owned()));
     let confidence = payload
         .get("confidence")
         .cloned()
