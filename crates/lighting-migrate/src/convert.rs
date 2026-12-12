@@ -827,7 +827,11 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
         }
         "memory_item" => {
             // Native memory_item has a UNIQUE dedupe_key that the hosted row does not carry.
-            // Derived from the record identity, stable across re-runs, and reported.
+            // Derived from the record identity here, and the `d1:` prefix is ALSO the
+            // provenance marker for this family: MemoryItem has no trust_class and no
+            // extractor field, so a converter-derived dedupe_key is the only native field
+            // that can honestly say "this record arrived by migration". It is checkable
+            // (starts_with("d1:")) rather than inferred from absence.
             let key = record_key("memory_item", row)?;
             let dedupe_key = format!("d1:{key}");
             let payload = require_decodes(transform_memory_item(row, &dedupe_key)?, "memory_item")?;

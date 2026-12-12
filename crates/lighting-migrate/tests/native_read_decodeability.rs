@@ -149,6 +149,16 @@ async fn native_reads_survive_a_conversion() -> Result<(), Box<dyn std::error::E
         !items.is_empty(),
         "converted memory items must be readable through search_memory_items"
     );
+    // MemoryItem has no trust_class and no extractor, so the converter-derived dedupe_key is
+    // the only honest provenance marker for this family. Assert it exists rather than leaving
+    // the marker to be inferred from a code comment.
+    for item in &items {
+        assert!(
+            item.dedupe_key.starts_with("d1:"),
+            "a migrated memory item must be identifiable as migrated via its dedupe_key, got {:?}",
+            item.dedupe_key
+        );
+    }
 
     // A converted family must still decode through its own read path, so this test also
     // proves the conversion is not vacuously empty everywhere.
