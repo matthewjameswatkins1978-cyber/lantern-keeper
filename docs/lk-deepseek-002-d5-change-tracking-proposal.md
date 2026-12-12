@@ -146,11 +146,19 @@ depends on it.
   snapshot is an operator artifact, not a new read path for tenants.
 - Retention stays an operator decision with an explicit cost, not a silent default.
 
-## 6. Open questions for Mimo
+## 6. Questions for Mimo (answered 2026-12-12)
 
-1. For targeted invalidation, is a record id plus a fetch enough, or do you need
-   before-and-after payloads retained inside the change report? (A and B assume id +
-   fetch; C exists only for the case where you say payloads must be retained.)
+1. **Answered: id plus a fetch is enough, and no subject|predicate key is to be
+   emitted.** Mimo's reasoning, recorded because it settles the boundary: payload
+   interpretation belongs to `lighting-core`'s types, which his lane owns, so
+   decoding a removed record with `Belief`/`Claim` keeps one authority for field
+   names and picks up schema changes automatically; emitting a group key from the
+   persistence layer would move that coupling rather than remove it. Removals are
+   rare in his workload, so one local file lookup is not worth a second place where
+   the payload schema is spelled. The agreed surface is therefore: `ChangeSet` ids
+   for added and changed, `record_in_snapshot` for removed, decoded by his types.
+   A wrong-group invalidation caused by a drifted field name is the failure this
+   avoids.
 2. What staleness tolerance is acceptable for adaptive lessons and evidence
    compatibility — is one fenced snapshot per day enough, or do you need the frontier
    to advance per retrieval? That single answer decides whether A/B is sufficient or C
