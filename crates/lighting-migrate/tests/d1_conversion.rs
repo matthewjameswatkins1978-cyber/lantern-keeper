@@ -148,16 +148,16 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         claims.refused
     );
 
-    for (d1_table, reason) in [("belief_revision", "payload_not_native_belief_revision")] {
-        let entry = family(&outcome, d1_table);
-        assert_eq!(entry.rows_converted, 0, "{d1_table} must not convert");
-        assert_eq!(
-            entry.refused.get(reason),
-            Some(&entry.rows_read),
-            "{d1_table} must refuse every row by name, got {:?}",
-            entry.refused
-        );
-    }
+    // belief_revision is declared INCOMPATIBLE rather than refused: native BeliefRevision
+    // requires trace_id and transition_type that the hosted row does not carry, and
+    // synthesising either would fabricate provenance.
+    let revisions = family(&outcome, "belief_revision");
+    assert_eq!(revisions.rows_converted, 0);
+    assert!(
+        matches!(revisions.disposition, Disposition::Incompatible { .. }),
+        "belief_revision must be declared incompatible, got {:?}",
+        revisions.disposition
+    );
 
     // Four families have no native home and are named, with counts.
     for (d1_table, rows) in [

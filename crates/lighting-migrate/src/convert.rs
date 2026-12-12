@@ -294,7 +294,14 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         "episode" => converted("episode"),
         "epistemic_claim" => converted("epistemic_claim"),
         "belief" => converted("belief"),
-        "belief_revision" => converted("belief_revision"),
+        // Native BeliefRevision requires a trace_id and a transition_type that the hosted
+        // row simply does not carry. Inventing them would fabricate provenance - the exact
+        // thing identity-verbatim exists to prevent - so this family is declared
+        // incompatible rather than converted from guesswork.
+        "belief_revision" => incompatible(
+            "native BeliefRevision requires trace_id and transition_type; the hosted row
+             carries neither, and synthesising them would fabricate provenance",
+        ),
         "trace" => converted("trace"),
         "memory_item" => converted("memory_item"),
         "correction_idempotency" => converted("correction_idempotency"),
@@ -365,6 +372,18 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     let payload: Value =
         serde_json::from_str(&hosted).map_err(|_| "payload_not_json".to_owned())?;
 
+    // Scope disagreement (Ember H2b, the part I had left open): the payload's scope and the
+    // hosted scope column can disagree, and taking the payload silently would let the
+    // tenancy a record lands in differ from the tenancy the host recorded. A scope is not a
+    // tidiness detail - it decides who can read the record - so a disagreement refuses.
+    if let (Some(payload_scope), Some(column_scope)) = (
+        payload.get("scope").filter(|scope| scope.is_object()),
+        text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+    ) {
+        if payload_scope != &column_scope {
+            return Err("scope_disagreement".to_owned());
+        }
+    }
     let id = required_text(row, "id")?;
     let hosted_state = required_text(row, "state")?;
     let column_stale = required_bool(row, "stale").unwrap_or(false);
@@ -465,6 +484,13 @@ fn transform_memory_item(row: &D1Row, dedupe_key: &str) -> Result<String, String
         .get("scope")
         .filter(|scope| scope.is_object())
         .cloned();
+    // The hosted `scope_hash` column is NOT comparable with lighting_core::scope_hash: they
+    // are different hash functions over the same scope (the hosted column is a synthetic
+    // sh_* value), so comparing them refuses every real row. That is a check that always
+    // fires, which is not a check. The native hash is derived from the payload scope - the
+    // authority - and the hosted column is ignored deliberately. If a future hosted export
+    // ever carries a lighting_core-style hash, a comparison can be reintroduced with evidence
+    // that the two are the same function.
 
     let native = serde_json::json!({
         "id": id,
