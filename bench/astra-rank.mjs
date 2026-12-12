@@ -82,3 +82,42 @@ const e=experiment(middle,8,1);
 assert.equal(e.frontier,69);
 for(let i=0;i<256;i++) e.test(Array.from({length:8},(_,j)=>i&(1<<j)?3:-3));
 console.log('antichain',e.tail,e.frontier,e.stats);
+// Warm a shared candidate pool across declared objectives. Exclude
+// nonmatches, as in lexical retrieval. Compare to caching today's result.
+function prepare(queries,k,r){
+  const pool=new Set(),now=new Set();
+  for(const {masks,words} of queries){
+    const ids=masks.flatMap((m,i)=>m?[i]:[]);
+    const order=w=>ids.slice().sort((a,b)=>score(masks[b],w)-score(masks[a],w)
+      ||corpus[b].salience-corpus[a].salience||a-b);
+    order(words.map(()=>1)).slice(0,k).forEach(i=>now.add(i));
+    for(const id of ids){
+      const best=order(words.map((_,j)=>masks[id]&(1<<j)?8:1));
+      if(best.indexOf(id)<k+r) pool.add(id);
+    }
+  }
+  return {pool,now};
+}
+for(const [k,r] of [[1,0],[1,1],[2,1]]){
+  const {pool,now}=prepare(tasks,k,r);
+  console.log('k, removals, current IDs, future IDs',k,r,[...now],[...pool]);
+  for(const id of now) assert.ok(pool.has(id));
+  // Independent enumeration of every box vertex and allowed deletion.
+  const seen=new Set();
+  for(const {masks,words} of tasks){
+    for(let v=0;v<2**words.length;v++){
+      const values=masks.map(m=>sum(words.map((_,j)=>
+        m&(1<<j)?(v&(1<<j)?8:1):0)));
+      for(let gone=-1;gone<(r?masks.length:0);gone++){
+        const ranked=corpus.map((row,i)=>({i,value:values[i],s:row.salience}))
+          .filter(x=>x.value&&x.i!==gone)
+          .sort((a,b)=>b.value-a.value||b.s-a.s||a.i-b.i);
+        ranked.slice(0,k).forEach(x=>seen.add(x.i));
+      }
+    }
+  }
+  assert.deepEqual(pool,seen);
+}
+const prior=prepare(tasks.slice(0,1),1,0).pool;
+const novel=prepare(tasks.slice(1),1,0).now;
+assert.ok([...novel].some(i=>!prior.has(i)));
