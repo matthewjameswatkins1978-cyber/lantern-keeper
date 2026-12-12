@@ -109,3 +109,17 @@ const split=staged(looks,true);
 // The relaxed cutoff is valid only for this exact cohort and look schedule.
 const calibrated=staged(looks,true,80n);
 assert.ok(calibrated[40].reads<split[40].reads);
+
+// Four rows suffice at decision time. Refuse out-of-design counts.
+const thresholds=new Map([[4,4],[8,5],[16,8],[32,11]]);
+function lookup(n,x) {
+  if (!thresholds.has(n) || !Number.isInteger(x) || x<0 || x>n) return 'unknown';
+  if (x>=thresholds.get(n)) return 'use';
+  return n===32 && x<=2?'avoid':'unknown';
+}
+for (const n of looks) {
+  const {intervals}=audit(n,80n);
+  for (const x of range(n)) assert.equal(lookup(n,x),label(...intervals[x]));
+}
+assert.equal(lookup(7,7),'unknown');
+assert.equal(lookup(8,9),'unknown');
