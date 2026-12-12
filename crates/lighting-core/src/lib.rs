@@ -16,6 +16,7 @@ pub mod bounded;
 pub mod bridge_intent;
 pub mod dreamer;
 pub mod epistemic;
+pub mod evidence_compatibility;
 pub mod ledger;
 pub mod lexical;
 pub mod memory;
@@ -53,6 +54,13 @@ pub use epistemic::{
     ScopedMemoryAccess, ScopedMemoryItems, ScopedMemoryQuery, Stance, Trace, TrustClass,
     memory_item_authorized, normalize_registry_key, normalize_scope, propagate_stale_beliefs,
     reconcile_claim, scope_hash, scopes_overlap,
+};
+pub use evidence_compatibility::{
+    Change, ChangeHistory, CompatibilityCondition, CompatibilityError, CompatibilityReport,
+    CompatibilityRequest, Conflict, CurrentConflict, CurrentFacet, Dependency, EvidencePosition,
+    EvidenceRecord, FactSupport, ImpossibleReason, JointLevel, MAX_COMBINED_FACTS,
+    MAX_EVIDENCE_RECORDS, MAX_HISTORY_EVENTS, MAX_HISTORY_REVISIONS, OverallClaim, RequiredFact,
+    SemanticKey, UnknownReason, Window, assess_combination,
 };
 pub use ledger::{
     LedgerEvent, LedgerEventError, LedgerEventRepository, LedgerIngestResult,
