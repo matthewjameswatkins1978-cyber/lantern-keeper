@@ -135,6 +135,38 @@ compared. That needs a harness that runs the hosted **worker**, which lives in i
 workspace outside the buildable set here. The decision layer is now differentially
 tested; the request/response layer is not.
 
+## Refusal-semantics differential harness
+
+`crates/lantern-mcp-core/tests/refusal_semantics_differential.rs` asks the question a
+client asks next: *when* a request is refused, does it learn why with the same
+granularity on both surfaces?
+
+**No.** The two layers refuse in the same *family* — `Forbidden`, `InvalidInput` — but
+at different granularity:
+
+| refusal | hosted | native |
+| --- | --- | --- |
+| scope never granted | `Forbidden("scope not granted to this credential")` | `Forbidden { .. }`, unclassified |
+| granted scope, wrong access kind | `Forbidden("lacks write permission for this scope")` | `Forbidden { .. }`, unclassified |
+| access admin without steward flag | `Forbidden("requires workshop steward authority")` | no equivalent — no control-plane routes |
+| invalid scope | `Invalid(..)` | `InvalidScope(..)` |
+
+Five tests enforce the part that matters and pin the part that differs:
+
+- the **family is asserted equal** on both surfaces for an ungranted scope and for an
+  insufficient access kind, so a refusal can never become an *allow* on one side while
+  the other refuses;
+- the hosted **sub-classes are asserted distinct** (`ScopeUngranted` vs
+  `AccessKindMissing`) and the native **collapse is asserted** — both native cases are
+  the same `Forbidden` kind, deliberately: it names the principal, scope and access
+  kind, which is what an operator needs, and it does not try to classify the cause;
+- a sweep asserts no hosted refusal is ever **unclassified**, so a new failure mode
+  cannot appear without somebody deciding how it is reported.
+
+Practical consequence for a client: branching on hosted refusal *text* to distinguish
+"scope not granted" from "wrong access kind" works hosted and silently degrades natively.
+Branch on the family, or ask the surface for its reason field — do not parse prose.
+
 ## Next action
 
 Build the behavioural harness: one request set, driven against native stdio and the
