@@ -16,6 +16,7 @@ pub mod bounded;
 pub mod bridge_intent;
 pub mod dreamer;
 pub mod epistemic;
+pub mod identity;
 pub mod ledger;
 pub mod lexical;
 pub mod memory;

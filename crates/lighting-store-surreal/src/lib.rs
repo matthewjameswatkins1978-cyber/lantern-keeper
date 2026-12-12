@@ -10,6 +10,7 @@ pub mod connection;
 pub mod envelope_native;
 pub mod epistemic_store;
 pub mod export;
+pub mod identity_store;
 pub mod ledger_store;
 pub mod logical;
 pub mod memory_path_store;
@@ -29,6 +30,7 @@ pub use export::{
     CHANGE_REPORT_LIMIT, ChangeSet, ExportError, ExportSummary, RestoreSummary,
     RestoreVerification, SnapshotDescriptor, describe_snapshot, diff_snapshots, record_in_snapshot,
 };
+pub use identity_store::{SurrealIdentityError, SurrealIdentityRepository};
 pub use ledger_store::SurrealLedgerRepository;
 pub use logical::{EXPORT_FORMAT, EXPORT_GROUPS, LogicalRecord, write_logical_export};
 pub use memory_path_store::SurrealMemoryPathRepository;
