@@ -22,6 +22,12 @@ use std::collections::BTreeMap;
 
 const DOCS: &str = include_str!("../../../bench/deep-recall/docs.json");
 const CASES: &str = include_str!("../../../bench/deep-recall/cases.json");
+const FROZEN: &str = include_str!("../../../fixtures/pilot/frozen-evaluation-v1.json");
+const LESSON_CORPUS: &str = include_str!("../../../fixtures/adaptive-lesson/lesson-corpus-v1.json");
+const APPLICABILITY: &str =
+    include_str!("../../../fixtures/adaptive-lesson/lesson-applicability-v1.json");
+const EW6_HELDOUT: &str = include_str!("../../../fixtures/ew6-resume/heldout-changed-state.json");
+const EW6_CORPUS: &str = include_str!("../../../fixtures/ew6-resume/corpus.json");
 
 const ITEM_BUDGET: usize = 5;
 const TOKEN_BUDGET: usize = 4_000;
@@ -251,4 +257,132 @@ fn pilot_harness_gate_deterministic_bounded_and_honest() {
         b2.abstains_correct, 4,
         "B2 abstains on all four negatives (shipped behaviour)"
     );
+}
+
+/// The frozen evaluation manifest must match the sources it freezes: every
+/// id exists, every rubric claim about a source holds, and the freeze
+/// itself is pinned to a full revision. Once this passes at a commit, the
+/// manifest may not drift underneath the pilot it governs.
+#[test]
+fn frozen_evaluation_manifest_matches_its_sources() {
+    let manifest: Value = serde_json::from_str(FROZEN).expect("manifest json");
+    assert_eq!(manifest["schema"], "lantern-pilot-frozen-evaluation-v1");
+    let revision = manifest["frozen_against_revision"]
+        .as_str()
+        .expect("revision");
+    assert_eq!(revision.len(), 40, "freeze names a full sha");
+    assert!(
+        revision
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    );
+
+    let arms: Vec<&str> = manifest["arms"]
+        .as_array()
+        .expect("arms")
+        .iter()
+        .map(|arm| arm["id"].as_str().expect("arm id"))
+        .collect();
+    assert_eq!(arms, vec!["A", "B1", "B2", "C", "D"]);
+
+    let families = manifest["families"].as_array().expect("families");
+    let family = |name: &str| -> Value {
+        families
+            .iter()
+            .find(|entry| entry["family"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("frozen family {name} is missing"))
+    };
+    let strings = |array: &Value| -> Vec<String> {
+        array
+            .as_array()
+            .expect("string array")
+            .iter()
+            .map(|entry| entry.as_str().expect("string").to_owned())
+            .collect()
+    };
+
+    // repeated_task: frozen ids exist and gold/abstentions partition the
+    // twelve source cases with no overlap.
+    let cases: Value = serde_json::from_str(CASES).expect("cases json");
+    let source_ids: Vec<String> = cases["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .map(|case| case["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(source_ids.len(), 12, "deep-recall has twelve cases");
+    let repeated = family("repeated_task");
+    let gold = strings(&repeated["gold"]);
+    let abstentions = strings(&repeated["expected_abstentions"]);
+    assert_eq!(gold.len(), 8);
+    assert_eq!(abstentions.len(), 4);
+    for id in gold.iter().chain(&abstentions) {
+        assert!(
+            source_ids.contains(id),
+            "frozen id {id} exists in the source"
+        );
+    }
+    for id in &gold {
+        assert!(!abstentions.contains(id), "{id} cannot be gold and abstain");
+    }
+    // The frozen labels must match the source's own outcome markers, not
+    // merely partition its ids.
+    for case in cases["cases"].as_array().expect("cases") {
+        let id = case["id"].as_str().expect("id");
+        let outcome = case["expected"]["outcome"].as_str().expect("outcome");
+        let frozen_gold = gold.iter().any(|frozen| frozen == id);
+        assert_eq!(
+            frozen_gold,
+            outcome == "recall",
+            "{id}: frozen label must match source outcome {outcome}"
+        );
+    }
+
+    // near_transfer: every frozen task exists in the lesson corpus.
+    let corpus: Value = serde_json::from_str(LESSON_CORPUS).expect("corpus json");
+    let task_ids: Vec<String> = corpus["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .map(|task| task["id"].as_str().expect("task id").to_owned())
+        .collect();
+    for task in strings(&family("near_transfer")["tasks"]) {
+        assert!(task_ids.contains(&task), "frozen task {task} exists");
+    }
+
+    // misleading_obsolete: the rubric pins the eleven trial verdicts.
+    let applicability: Value = serde_json::from_str(APPLICABILITY).expect("applicability json");
+    assert_eq!(
+        applicability["trial_cases"]
+            .as_array()
+            .expect("trials")
+            .len(),
+        11
+    );
+
+    // changed_requirements: the values the rubric names are real
+    // expectations of the held-out fixture.
+    let heldout: Value = serde_json::from_str(EW6_HELDOUT).expect("heldout json");
+    let corrected = strings(&heldout["expect"]["corrected_values_in_live_state"]);
+    let stale = strings(&heldout["expect"]["stale_values_in_frozen_handover"]);
+    assert!(corrected.contains(&"4.0.1".to_owned()));
+    assert!(corrected.contains(&"/health/ready".to_owned()));
+    assert!(stale.contains(&"3.3.0".to_owned()));
+    assert!(stale.contains(&"/health/live".to_owned()));
+    let changed = family("changed_requirements");
+    let rubric = changed["rubric"].as_str().expect("rubric");
+    for term in ["4.0.1", "/health/ready", "3.3.0", "/health/live"] {
+        assert!(rubric.contains(term), "rubric names {term}");
+    }
+
+    // project_resumption: the source exists and parses.
+    let _: Value = serde_json::from_str(EW6_CORPUS).expect("resumption corpus json");
+
+    // Controls carry the contamination rule and the separated metrics.
+    let controls = manifest["controls"].as_object().expect("controls");
+    assert!(controls.contains_key("fd13_contamination"));
+    let metrics = strings(&controls["metrics_reported_separately"]);
+    assert_eq!(metrics.len(), 7, "seven metrics, reported separately");
+    assert!(controls.contains_key("coordination"));
 }

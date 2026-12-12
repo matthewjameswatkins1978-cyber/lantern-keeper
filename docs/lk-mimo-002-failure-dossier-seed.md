@@ -282,6 +282,32 @@ Harness convention used throughout: `RUST_MIN_STACK=33554432` (ci.yml:26-27).
 - **Status:** methodological constraint for pilot design, carried into the
   Phase B design document.
 
+---
+
+## FD-14 — A never-apply baseline scores 3/4 on a withholding-heavy held-out set · METHODOLOGICAL (not a product defect)
+
+- **Observation:** LK-14 fresh-context transfer trials
+  (`docs/ADAPTIVE_LESSON_PILOT.md`, LK-14 slice table), arm A (no memory):
+  `DO_NOT_APPLY` on the match task (wrong — the lesson should apply) and
+  correct on look-alike, obsolete and exception → **3/4**. Three of four
+  tasks expect withholding, so a policy that never applies scores 75% by
+  construction.
+- **Why it belongs here:** FD-13 showed wording can leak the remedy; this is
+  the mirror image — the label distribution leaks the score. Raw arm-A
+  accuracy measures the class mix, not memory value. n=1 per cell cannot
+  support an arm ranking either way (the doc's own reading).
+- **Expected:** pilot rubrics report per-class rates (applicable-expect vs
+  withheld-expect) beside any accuracy figure, and read a baseline against
+  that split. Carried into the M6 frozen manifest as the `class_balance`
+  control.
+- **Status:** standing scoring rule; no arm comparison was claimed from the
+  skewed figure. **OPEN as a rule, closed as a hypothesis.**
+- **Pattern for Astra:** a baseline's accuracy is only meaningful beside
+  the class distribution it was scored on; record the distribution with
+  the score.
+
+---
+
 ## Negative controls (NOT failures — recorded so they are never mined as such)
 
 `bench/deep-recall/cases.json` dc-05 (`pochaed` transposition), dc-07
@@ -291,6 +317,11 @@ ranked lane abstains on all 4/4 and recalls 8/8 gold cases at rank 1
 (`deep_recall_runtime`, verified at `9ec43a0`). They are correct behaviour,
 not dossier material. (Mimo checkpoint initially mislabelled dc-05/dc-09 as
 misses — corrected here.)
+
+`ew6_heldout_resumption` arm C ("unscoped resumption") reports a
+cross-project leak **by design**: without the scope binding, foreign-project
+records enter the pack. It is a reported control, not a failure — the
+scoped arm B is the one gated to exclude those terms.
 
 ## Open follow-ups
 
@@ -309,8 +340,12 @@ misses — corrected here.)
    lane boundary, not a retrieval miss — the question is whether the
    continuation operation should join both lanes or whether decisions
    belong in beliefs.
-3. Mine `docs/ADAPTIVE_LESSON_PILOT.md` and `ew6_heldout_resumption` for
-   measured lesson-application failures (next dossier increment).
+3. ~~Mine `docs/ADAPTIVE_LESSON_PILOT.md` and `ew6_heldout_resumption` for
+   measured lesson-application failures~~ — DONE (increment 3): FD-14
+   (never-apply baseline on a skewed set) and the arm-C unscoped-leak
+   control in the negative-controls section; the wrong-activation and
+   version-prose failures were already FD-09/FD-10, and FD-11 already
+   covers the frozen handover.
 4. Every dossier entry above should gain a one-line "attention cost of the
    failure" (what the agent wasted) once Phase B pilot instrumentation
    exists.

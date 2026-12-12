@@ -10,6 +10,7 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod acquisition;
 pub mod adaptive_lesson;
 pub mod authority;
 pub mod bounded;
@@ -17,6 +18,7 @@ pub mod bridge_intent;
 pub mod dreamer;
 pub mod epistemic;
 pub mod evidence_compatibility;
+pub mod invalidation;
 pub mod ledger;
 pub mod lexical;
 pub mod memory;
@@ -27,6 +29,11 @@ pub mod source;
 pub mod source_outline;
 pub mod write_envelope;
 
+pub use acquisition::{
+    AcquisitionError, AcquisitionReport, AcquisitionRequest, AssessmentStatus, DecisionKind, Field,
+    Gate, Gates, MAX_JOINT_EVALS, MAX_OBSERVATIONS, MAX_PROBE_OUTCOMES, Observation,
+    PartialContext, PricedObservation, ProbeOutcome, Recommendation, recommend_observation,
+};
 pub use adaptive_lesson::{
     ApplicabilityContext, ApplicabilityVerdict, LessonApplicability, LessonApplicabilityError,
     NeedsReviewReason, NotApplicableReason, OutcomeEvidence, ToolRequirement,
@@ -62,6 +69,10 @@ pub use evidence_compatibility::{
     EvidenceRecord, FactSupport, ImpossibleReason, JointLevel, MAX_COMBINED_FACTS,
     MAX_EVIDENCE_RECORDS, MAX_HISTORY_EVENTS, MAX_HISTORY_REVISIONS, OverallClaim, RequiredFact,
     SemanticKey, UnknownReason, Window, assess_combination,
+};
+pub use invalidation::{
+    ChangeBatch, Edit, GroupAnswer, QueryStamp, Row, apply_edits, full_recompute, materialize,
+    refresh, reuse,
 };
 pub use ledger::{
     LedgerEvent, LedgerEventError, LedgerEventRepository, LedgerIngestResult,
