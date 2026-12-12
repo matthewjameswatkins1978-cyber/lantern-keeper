@@ -107,7 +107,48 @@ The native side of the path is no longer the gap. On this branch, verified by te
 - The native schema version is recorded but never enforced (audit §7.7), which makes
   a version-crossing migration undetectable rather than refused.
 
-## 7. Next action
+## 7. Permanent gap: `belief_revision` cannot be carried (evidence, not a TODO)
+
+Native `BeliefRevision` requires eight fields; the hosted row can supply five:
+
+| native field | hosted source |
+| --- | --- |
+| `id` | `belief_revision.id` |
+| `belief_id` | `belief_revision.belief_id` |
+| `created_at` | `belief_revision.created_at` |
+| `previous_value` | derivable from the previous revision's payload, or null |
+| `new_value` | derivable from this row's payload, or null |
+| **`trace_id`** | **nothing** — `trace` carries `id`, `payload`, `created_at` and no belief link at all |
+| **`transition_type`** | **nothing** — `ReconciliationAction` is never recorded on the hosted row |
+| `claim_id` | nothing, though it is optional |
+
+Checked against `crates/lighting-store-d1/migrations/0001_hosted_schema.sql`: the hosted
+`belief_revision` is `(id, belief_id, from_updated_at, payload, created_at)` with a
+`UNIQUE (belief_id, from_updated_at)` arbiter, and the hosted `trace` table has no
+`belief_id`, no transition and no claim reference.
+
+**Therefore `belief_revision` is declared incompatible and stays that way.** The two
+missing fields are not formatting gaps:
+
+- `trace_id` would have to be guessed by matching payload text between two tables that share
+  no key — an invented provenance link, which is exactly what the verbatim-identity decision
+  exists to prevent.
+- `transition_type` records *why* a belief changed. It is not recoverable from the row, and a
+  default would assert a reconciliation action the host never took.
+
+Two things would reopen this, and neither is in hand:
+
+1. a hosted export that actually populates a trace/transition column (none exists in
+   migrations 0001–0005);
+2. a decision that a migration may synthesise provenance for history rows — which would need
+   to come from Lucy, not from the converter.
+
+Until then, revision *lineage text* survives inside the belief and claim payloads and in the
+`belief_revision` rows themselves if exported natively later; what does not survive is the
+native revision *graph* for migrated beliefs. That is a real, bounded loss and it is named
+here rather than discovered during a cutover.
+
+## 8. Next action
 
 Write the D1 export → logical export reader (item §4.1) against a small synthetic D1
 export fixture committed as a test fixture, not against private data, and drive the
