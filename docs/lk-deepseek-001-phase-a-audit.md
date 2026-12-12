@@ -4,8 +4,8 @@ Mission: LK-ACCELERATION-001, Agent 1 (DeepSeek lane: infrastructure, consolidat
 
 Status: **draft**. Facts below are verified against the working revision (audit children cite path:line). Nothing here is a release claim.
 
-- Revision audited: `lk/pairing-provider-002` @ `4a6bb91619ab53a05f40e55cff54a7625fa847ec` (pushed to origin, verified via `git ls-remote`).
-- Audit lane worktree: `D:\Projects\lantern-ds-infra` on `lk/deepseek-infra-001` (same base commit).
+- Revision audited: `lk/pairing-provider-002` @ `4a6bb91619ab53a05f40e55cff54a7625fa847ec` (verified ancestor of `origin/master`). §1–§7 describe truth at that revision; **§8 records the verified delta to `origin/master` @ `9ec43a0`**, which this branch is rebased onto (work continues from master).
+- Audit lane worktree: `D:\Projects\lantern-ds-infra` on `lk/deepseek-infra-001` (base `9ec43a0`, audit content from `4a6bb91`).
 - Toolchain pins verified at this revision: `surrealdb = "=4.0.1"` with features `kv-surrealkv` + `protocol-ws` (`Cargo.toml:31`); Rust 1.98.1 / Edition 2024 per `rust-toolchain.toml`.
 
 ## 1. Canonical memory contract
@@ -21,7 +21,7 @@ The single semantic authority is `lighting-core` (no I/O by design, `crates/ligh
 
 - **A. Embedded SurrealKV** — normal local path via `lighting-store-surreal`. The embedded/remote switch is **runtime env config, not a cargo feature**: `LIGHTING_STORAGE` = `embedded-surrealkv` (default) | `remote-surreal` (`ss/src/config.rs:4-6,51-59,77-81`); single switch point `SurrealStore::connect` (`ss/src/connection.rs:62-71`) via `surrealdb::engine::any::Any` — all repositories are engine-agnostic across both lanes.
 - **B. Standalone SurrealDB on same host** — fully scripted at this revision: `scripts/start-surreal.ps1` starts SurrealDB 4.0.1 (`--bind 127.0.0.1:8000`, `surrealkv:$DataDir` backend, version-gated, readiness-probed via `surreal is-ready`, PID file `.lighting-runtime/surrealdb.json`); `stop-surreal.ps1`, `check-surreal.ps1` exist. Remote URL default `ws://127.0.0.1:8000` (`ss/src/config.rs:5`); **remote durability is unconfigured** (`ss/src/connection.rs:64`).
-- **C. Hosted Worker + D1** — `apps/lighting-worker` + `crates/lighting-store-d1` (src/lib.rs, 3 migrations, 9 test files). Implements a narrow keyed-write seam (remember + correction) and scoped reads only — see §6.1.
+- **C. Hosted Worker + D1** — `apps/lighting-worker` + `crates/lighting-store-d1`. Implements a narrow keyed-write seam (remember + correction) and scoped reads only — see §6.1.
 
 ## 3. Migration dataset (Phase C source truth)
 
@@ -60,9 +60,8 @@ Implemented (hosted seam only):
 NOT implemented in hosted lane (native Surreal lane implements all 8 traits — `lighting-store-surreal/src/{epistemic_store.rs:198, memory_store.rs:281, bounded_store.rs:241, ledger_store.rs:41, memory_path_store.rs:70, bridge_intent_store.rs:54, source_store.rs:78, envelope_native.rs:80}`):
 - `EpistemicRepository` (33 methods) — hosted has **no claim/episode/trace write at all** (`remember` provably writes none, `tests/remember_m1.rs:315-325`).
 - `MemoryRepository`, `BoundedEpistemicRepository`, `LedgerEventRepository`, `MemoryPathRepository`, `BridgeIntentRepository`, `SourceRepository` (standalone), `NativeWriteEnvelope`.
-- Authority tables deliberately excluded from hosted schema (`migrations/0001_hosted_schema.sql:5-7`).
 
-Auth/identity: Worker auth is **secret-based and stateless-capable today** — bearer extraction + SHA-256 match against env secrets (`LANTERN_MCP_CREDENTIALS/PROJECT/ENROLLMENT/DEPLOY_PROOF`, `worker lib.rs:35-40,155-196`); only D1 reads are `schema_meta` status and replay/idempotency lookups. The `access_principal/credential/grant` tables seen in the production D1 export belong to the newer pairing/identity control plane (branch work 3997e82), not to the current worker auth path.
+Auth/identity: Worker auth is **secret-based and stateless-capable at 4a6bb91** — bearer extraction + SHA-256 match against env secrets (`LANTERN_MCP_CREDENTIALS/PROJECT/ENROLLMENT/DEPLOY_PROOF`, `worker lib.rs:35-40,155-196`); only D1 reads are `schema_meta` status and replay/idempotency lookups. The `access_principal/credential/grant` tables seen in the production D1 export belong to the newer pairing/identity control plane (branch work 3997e82), not to the current worker auth path — **see §8 for the master delta, where the access plane lands in the hosted schema**.
 
 Idempotency/transactions: composite key `principal|scope|caller_key` (`lib.rs:242-244`); one logical transition = one D1 `batch()` = one transaction with full rollback (`lib.rs:9-15`); CAS enforced by `UNIQUE(belief_id, from_updated_at)` + `belief_cas_expected` trigger (`0001_hosted_schema.sql:118-146`); no retry loop anywhere — conflicts resolve via one-shot replay re-lookup returning the winner's receipt (`worker lib.rs:746-758,853-866`); payload-hash mismatch → typed `IdempotencyConflict` (`worker lib.rs:871-879`). Honest boundary: "not D1-proven until the deployed lane runs it" (`lib.rs:21-25`).
 
@@ -106,7 +105,7 @@ HTTP: single router `crates/lighting-service/src/app.rs::build_router` (~60 rout
 MCP — three distinct surfaces:
 - Native stdio (`apps/lighting/src/mcp.rs`): the canonical 8 — context, remember, search, why, correct, status, foreman_queue, foreman_review (`mcp.rs:119-353,523-608`).
 - Native Streamable-HTTP (`apps/lighting/src/mcp_http.rs`): read-only subset of 4 (status/search/context/why, `REMOTE_READ_TOOLS` mcp_http.rs:23-27); non-listed → `-32601`; loopback-only bind (:137-139).
-- Hosted worker (catalog `crates/lantern-mcp-core/src/lib.rs:334`): 8 tools but a *different* set — drops both foreman tools, adds `lantern_get_source` and `lantern_list_notes` (`lib.rs:287-320`); every tool takes a required `scope` (:336-337).
+- Hosted worker (catalog `crates/lantern-mcp-core/src/lib.rs:334`): 8 tools but a *different* set — drops both foreman tools, adds `lantern_get_source` and `lantern_list_notes` (`lib.rs:287-320`); every tool takes a required `scope` (:336-337). **At master the hosted catalog is 13 tools — see §8.**
 
 Idempotency/receipts/scope/authority at the surface:
 - Native correction idempotency binds `principal|scope_hash` + payload hash (`lighting-service/src/epistemic_ops.rs:331-366`); conflict → `idempotency_conflict` (:113-115); **principal hard-coded `"matthew"` pending M3 auth** (`epistemic_ops.rs:78-81`). CAS via `expected_revision` → `revision_conflict` (:109-111).
@@ -134,3 +133,15 @@ Divergence risks (surface):
 5. Workspace test baseline: blocked behind a concurrent build on the shared target dir at audit time; rerun in the isolated worktree.
 6. Export/restore completeness vs mission requirements: the mission requires migration to preserve idempotency receipts, but the native export omits `correction_idempotency`/`bounded_receipt` entirely — Phase C must close this gap (in the reader and possibly the exporter).
 7. Surreal-store defect queue for coordinated review (shared crate — DeepSeek proposes, Mimo/Lucy review before edits): episode duplication (`envelope_native.rs:225`), unbounded `search_memory_items` at limit=0 + BM25 bypass (`epistemic_store.rs:690-706`), LIMIT 50 truncation (`memory_path_store.rs:369,397,424`), non-transactional restore + no-UPSERT + context_pack asymmetry (`export.rs`), stale doc `lib.rs:3`, dead schema tables, unused `StoreConfig::websocket_address`, schema version never enforced.
+
+## 8. Delta to `origin/master` @ `9ec43a0` (57 commits after 4a6bb91; verified by targeted re-inspection, 2026-12-12)
+
+Unchanged at master: SurrealDB pin `=4.0.1` + features (`Cargo.toml:31`); `apps/lighting-worker` still outside the workspace; native hard-coded principal persists (now `pub const CORRECTION_IDEMPOTENCY_PRINCIPAL: &str = "matthew"`, `epistemic_ops.rs:81`, plus hard-coded actor/holder keys at `epistemic_dto.rs:329`, `epistemic_ops.rs:498-499,2012`).
+
+Changed at master (hosted lane grew materially):
+1. Hosted D1 migrations are now **five**: 0001–0003 plus `0004_access_grants.sql` (ACCESS-001 §6 managed grant authority: stable principal identity, SHA-256 credential digest binding — raw token never stored — per-normalised-scope read/write grants, optimistic revision, separate access-operation idempotency kind, `access_managed_cutover` one-time owner-authorised cutover marker) and `0005_source_alias.sql` (LK-12A explicit source aliases; release ordering is load-bearing — pre-0005 schema makes hosted search fail closed with an explicit missing-schema error). §6.1's "authority tables deliberately excluded" statement is superseded on master: the access plane IS now in the hosted schema.
+2. Hosted MCP tool catalog is now **13 tools** (`lantern-mcp-core/src/lib.rs:373-396`): the former 8 + `lantern_get_section` (EW5 hosted sections) + `lantern_access_set/get/list` + `lantern_access_bind_credential` (steward-only; binding split — conversational surface carries no credential material, regrant never revives a revoked binding, `lib.rs:437-438`). The three-surface tool-set divergence in §6.3 is therefore WIDER at master.
+3. Worker authorization at master reads D1 grant rows (`access_grants_for`, `apps/lighting-worker/src/lib.rs:269,1715`) in addition to env-secret authentication (`authenticate_request` :169, `authenticate_enrollment` :305) — auth is no longer purely stateless; the env secrets remain but managed-grant enforcement exists behind the cutover marker. §6.1's "stateless-capable today" holds at 4a6bb91 and is PARTIALLY superseded at master.
+4. `lighting-core/src/epistemic.rs` and `crates/lighting-store-surreal/src/epistemic_store.rs` changed (LK-12A alias recall, adaptive-lesson types per Mimo's cognitive audit `docs/lk-mimo-001-phase-a-cognitive-audit.md` @ a2b5506). Surreal-store §6.2 claims were verified at 4a6bb91; the listed defect sites may have shifted line numbers at master — re-verify each site before any fix.
+
+Consequence for Phase B/C: qualification and migration design must target master @ `9ec43a0`, not 4a6bb91; the §8 items above (access plane in hosted schema, alias lane, 13-tool catalog) expand both the migration dataset surface and the parity-check surface.
