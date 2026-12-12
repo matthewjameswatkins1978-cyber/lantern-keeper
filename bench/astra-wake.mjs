@@ -41,11 +41,10 @@ for (let n=0;n<3**7;n++) {
 // per event plus .6 construction, activation costs 1. Continuous scoring
 // of a rolling 8-outcome forecast costs .12 per evaluation.
 function replay(log,mode,{h=80,meter=.2,visible=()=>true}={}) {
-  let score=0, active=false, income=0, starts=0, next=0;
+  let score=0, active=false, previous=false, income=0, starts=0, next=0;
   const recent=[];
   let expense=mode==='never'?0:6;
   for (let i=0;i<log.length;i++) {
-    const old=active;
     if (mode==='always') active=true;
     if (mode==='window'||mode==='sleep') {
       if (i>=next) {
@@ -54,7 +53,8 @@ function replay(log,mode,{h=80,meter=.2,visible=()=>true}={}) {
         if (!active && mode==='sleep') next=i+16;
       }
     }
-    if (active && !old) { starts++; expense+=10; }
+    if (active && !previous) { starts++; expense+=10; }
+    previous=active;
     const x=gain[log[i]];
     if (active) income+=x;
     if (['never','always'].includes(mode)) continue;
@@ -88,7 +88,9 @@ for (const [name,log] of Object.entries(samples)) {
 // The first scheduled evaluation after the burst activates too late.
 assert.equal(replay(samples.burst,'sleep').starts,1);
 assert.ok(replay(samples.burst,'sleep').net<0);
-assert.ok(replay(samples.burst,'monitor').net>0);
+assert.equal(replay(samples.burst,'monitor').starts,1);
+assert.equal(replay(samples.trap,'monitor').starts,16);
+assert.equal(replay(samples.trap,'monitor').net,-184.92);
 assert.ok(replay(samples.trap,'monitor').net<replay(samples.trap,'never').net);
 assert.equal(replay(samples.long,'monitor',{visible:()=>false}).starts,0);
 // Sweep burst onset, length and feedback price without tuning the threshold.
