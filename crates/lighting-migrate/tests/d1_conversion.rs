@@ -112,11 +112,7 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
     for (d1_table, native_table, rows) in [
         ("source", "source", 2),
         ("episode", "episode", 2),
-        ("epistemic_claim", "epistemic_claim", 2),
-        ("belief", "belief", 2),
-        ("belief_revision", "belief_revision", 2),
         ("trace", "trace", 1),
-        ("memory_item", "memory_item", 2),
         ("correction_idempotency", "correction_idempotency", 2),
         ("access_principal", "access_principal", 1),
         ("access_credential", "access_credential", 1),
@@ -135,6 +131,25 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         assert!(
             entry.refused.is_empty(),
             "{d1_table} must not refuse a well-formed row: {:?}",
+            entry.refused
+        );
+    }
+
+    // Payload-bearing families whose hosted payload is not native-shaped are refused by
+    // name rather than written and then poisoning native reads (Ember F1, found
+    // independently against the converter: a converted row hard-errors its whole family).
+    for (d1_table, reason) in [
+        ("epistemic_claim", "payload_not_native_epistemic_claim"),
+        ("belief", "payload_not_native_belief"),
+        ("belief_revision", "payload_not_native_belief_revision"),
+        ("memory_item", "payload_not_native_memory_item"),
+    ] {
+        let entry = family(&outcome, d1_table);
+        assert_eq!(entry.rows_converted, 0, "{d1_table} must not convert");
+        assert_eq!(
+            entry.refused.get(reason),
+            Some(&entry.rows_read),
+            "{d1_table} must refuse every row by name, got {:?}",
             entry.refused
         );
     }
@@ -178,17 +193,8 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
             .contains_key("record_id_derived"),
         "a composite idempotency key is not restore-safe and must be reported as derived"
     );
-    assert!(
-        family(&outcome, "memory_item")
-            .warnings
-            .contains_key("dedupe_key_synthesized")
-    );
-    assert!(
-        family(&outcome, "belief_revision")
-            .warnings
-            .contains_key("dangling_belief_reference"),
-        "a revision whose belief is absent must be reported"
-    );
+    // memory_item and belief_revision no longer convert at all (payload guard), so their
+    // fidelity warnings are unreachable; the refusal assertions above cover them.
     assert!(
         family(&outcome, "episode")
             .warnings
@@ -337,7 +343,13 @@ async fn schema_mismatch_refuses_the_record_and_names_the_column()
     let outcome = convert_d1_export(&parsed);
     let entry = family(&outcome, "epistemic_claim");
     assert_eq!(entry.rows_converted, 0);
-    assert_eq!(entry.refused.get("missing_dedupe_key"), Some(&1));
+    // The payload guard fires before the column guard, and that order is deliberate:
+    // an undecodable payload must never be written even when other columns are also
+    // wrong, because the write would poison every read of the family rather than fail.
+    assert_eq!(
+        entry.refused.get("payload_not_native_epistemic_claim"),
+        Some(&1)
+    );
     assert!(
         !outcome.is_complete(),
         "a refusal makes the conversion incomplete"

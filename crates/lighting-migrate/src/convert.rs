@@ -82,7 +82,12 @@ impl ConversionOutcome {
     /// True only when every row was either converted or belongs to a family the
     /// converter knowingly does not carry. A refusal always makes this false.
     pub fn is_complete(&self) -> bool {
+        // Incompatible families are data the conversion does not carry, so a
+        // conversion with any of them is not complete - --require-complete passing
+        // while four families are declared incompatible would be a lie in the CLI's
+        // own vocabulary.
         self.report.rows_refused == 0
+            && self.report.rows_incompatible == 0
             && !self
                 .report
                 .families
@@ -215,6 +220,36 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
         }
     }
 
+    // Duplicate native identity: two exported rows can map onto the same record id (an
+    // active and a revoked credential sharing a fingerprint is the realistic case).
+    // Restore aborts with a transaction error that names no record at all, so the
+    // duplicate is refused here, counted, and the surviving row keeps its identity.
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut deduped: Vec<LogicalRecord> = Vec::new();
+    for record in records {
+        let id = record
+            .record
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if seen.insert((record.table.clone(), id)) {
+            deduped.push(record);
+        } else {
+            if let Some(family) = families
+                .iter_mut()
+                .find(|family| family.d1_table == record.table)
+            {
+                *family
+                    .refused
+                    .entry("duplicate_identity".to_owned())
+                    .or_default() += 1;
+                family.rows_converted = family.rows_converted.saturating_sub(1);
+            }
+        }
+    }
+    let records = deduped;
+
     let report = ConversionReport {
         rows_read: families.iter().map(|family| family.rows_read).sum(),
         rows_converted: families.iter().map(|family| family.rows_converted).sum(),
@@ -321,7 +356,7 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             }
         }
         "epistemic_claim" => {
-            let payload = checked_payload(row, &mut warnings)?;
+            let payload = checked_payload(native_table, row, &mut warnings)?;
             object.insert("payload".to_owned(), payload.into());
             object.insert(
                 "dedupe_key".to_owned(),
@@ -333,7 +368,7 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "belief" => {
-            let payload = checked_payload(row, &mut warnings)?;
+            let payload = checked_payload(native_table, row, &mut warnings)?;
             if let Some(scope) = payload_scope(&payload) {
                 object.insert("scope".to_owned(), scope);
             }
@@ -346,7 +381,7 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "belief_revision" => {
-            let payload = checked_payload(row, &mut warnings)?;
+            let payload = checked_payload(native_table, row, &mut warnings)?;
             object.insert("payload".to_owned(), payload.into());
             object.insert(
                 "belief_id".to_owned(),
@@ -370,7 +405,7 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "memory_item" => {
-            let payload = checked_payload(row, &mut warnings)?;
+            let payload = checked_payload(native_table, row, &mut warnings)?;
             object.insert("payload".to_owned(), payload.into());
             object.insert("content".to_owned(), required_text(row, "content")?.into());
             object.insert(
@@ -642,20 +677,51 @@ pub fn normalize_timestamp(raw: &str) -> Option<String> {
     None
 }
 
-/// Payload must be JSON and must carry a scope, because the native schema derives
-/// tenancy from `payload.scope`. A payload without one converts into a record no
-/// scoped read can see, so it is converted and flagged rather than dropped.
-fn checked_payload(row: &D1Row, warnings: &mut Vec<&'static str>) -> Result<String, String> {
+/// A payload must decode as the native domain type, or the record must not be written.
+///
+/// Ember proved the failure mode this prevents: the native store parses `payload` as
+/// the full domain struct, so a converted `memory_item` carrying the *hosted* payload
+/// aborts the whole unscoped search with `missing field id` instead of being skipped.
+/// One unconvertible record poisons every read of its family, which is far worse than
+/// refusing it here with a name and a count.
+fn checked_payload(
+    native_table: &str,
+    row: &D1Row,
+    warnings: &mut Vec<&'static str>,
+) -> Result<String, String> {
     let payload = required_text(row, "payload")?;
     let parsed: Value = serde_json::from_str(&payload).map_err(|_| "payload_not_json")?;
     let has_scope = parsed
         .get("scope")
         .map(|scope| scope.is_object())
         .unwrap_or(false);
-    if !has_scope {
+    if !has_scope && matches!(native_table, "epistemic_claim" | "belief" | "memory_item") {
         warnings.push("scope_absent_in_payload");
     }
+    let decodes = match native_table {
+        "epistemic_claim" => payload_decodes::<lighting_core::Claim>(&payload),
+        "belief" => payload_decodes::<lighting_core::Belief>(&payload),
+        "belief_revision" => payload_decodes::<lighting_core::BeliefRevision>(&payload),
+        "memory_item" => payload_decodes::<lighting_core::MemoryItem>(&payload),
+        "trace" => payload_decodes::<lighting_core::Trace>(&payload),
+        _ => true,
+    };
+    if !decodes {
+        return Err(match native_table {
+            "epistemic_claim" => "payload_not_native_epistemic_claim",
+            "belief" => "payload_not_native_belief",
+            "belief_revision" => "payload_not_native_belief_revision",
+            "memory_item" => "payload_not_native_memory_item",
+            "trace" => "payload_not_native_trace",
+            _ => "payload_not_native",
+        }
+        .to_owned());
+    }
     Ok(payload)
+}
+
+fn payload_decodes<T: serde::de::DeserializeOwned>(payload: &str) -> bool {
+    serde_json::from_str::<T>(payload).is_ok()
 }
 
 /// Serialise a record id the way the store does.
