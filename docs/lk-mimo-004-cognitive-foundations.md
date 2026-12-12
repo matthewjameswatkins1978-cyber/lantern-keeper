@@ -92,3 +92,19 @@ Gates at `79e7b2d4` (all run, window-coordinated with DeepSeek):
 4. n=1 cells never rank arms; per-class rates accompany any accuracy figure
    (FD-13/FD-14).
 5. Build windows are announced before launch, never after a "Go".
+
+## 5. Post-acceptance repair (F-C1)
+
+The COMPLETE receipt for this packet cites `6a8ee55a`. After acceptance,
+Ember's independent adversarial pass (LK-EMBER-001 Mission C) found F-C1:
+`StateGap::AmbiguousEvidence` carried lane-stripped keys and rebuilt
+`evidence_required` by first-match over the records, so an ambiguity in
+one lane could name another — a requester could loop on
+`evidence_required` without ever closing the gap (her pins C2/C3).
+
+Repaired at `96645600` (pushed, remote verified): entries now carry
+`(Lane, SemanticKey)` end to end, the first-match find and the silent
+Beliefs default are gone, and both pins are mirrored as tests. Gates at
+that revision: fmt clean, clippy `-D warnings` clean, lighting-core
+153/153, dependents check clean. The acceptance-time counts elsewhere
+in this report remain as measured at `6a8ee55a`.
