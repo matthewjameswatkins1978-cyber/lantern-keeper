@@ -61,12 +61,53 @@ lane, so any further throughput work has to look at statement and index cost ins
 - `store_lane_qualification` re-run for the measurement table above.
 - `clippy -D warnings` clean, `fmt --check` clean.
 
+## 4. Interruption drill: what survives a hard kill
+
+The earlier statement here — that interruption was proven "by construction rather than
+by killing a process" — is now replaced by an actual measurement.
+`crates/lighting-store-surreal/tests/abrupt_termination.rs` spawns a child process
+that writes memories and records an acknowledgement after each successful write, and
+then terminates it with `kill` (on Windows `TerminateProcess`: no graceful shutdown,
+no flush, no shutdown hook). The parent — a fresh process — reopens the same directory
+and counts.
+
+Measured on this host, debug build, embedded durable lane:
+
+| run | acknowledged before kill | recovered after reopen |
+| --- | --- | --- |
+| 1 | 3 | 3 |
+| 2 | 23 | 23 |
+| 3 (steady state) | 20 | 20 |
+
+**Every write the store had acknowledged survived an abrupt termination.** The
+assertion is deliberately the conservative one: recovered ≥ acknowledged. Anything in
+flight at the instant of death has no guarantee and none is claimed — the count is
+allowed to be higher, never lower.
+
+Two properties of the drill worth keeping:
+
+- it kills on *acknowledgement count*, not on a timer, so it cannot pass by killing
+  during start-up and finding an empty store (the first attempt of this drill did
+  exactly that, at 700 ms, before store open and migration had finished);
+- it asserts the run was genuinely interrupted (`acknowledged < TARGET_WRITES`) and
+  that at least one write had been acknowledged, so a run that finishes early fails
+  loudly instead of quietly proving nothing.
+
+## 4a. What this does not prove
+
+- **Volume or host loss**: a reopen after process death is not a disk failure. Nothing
+  here says anything about losing the underlying volume, and no claim is made.
+- **Torn page recovery inside SurrealKV**: the drill shows the store reopened and its
+  acknowledged records were present. It does not inspect the value log for partial
+  records, because there is no supported way to do that from outside the engine.
+- **Concurrency**: one writer only.
+
 ## Remaining limits
 
-- Interrupted restore is still proven by construction (a torn export is refused on
-  hash mismatch; a completed restore is verified record by record) rather than by
-  killing a process mid-restore. That drill needs a child process holding the store,
-  which is the next piece of Mission 4.
+- Interrupted *restore* is still proven by construction (a torn export is refused on
+  hash mismatch; a completed restore is verified record by record). The drill above
+  covers interruption of a *writer*; killing a restore mid-flight is the remaining
+  case and needs its own harness.
 - No claim is made about protection from volume or host loss. Export verification
   proves the export restores; it says nothing about the durability of the host that
   held the original data.
