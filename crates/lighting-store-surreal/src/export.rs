@@ -99,9 +99,27 @@ struct ExportRecord {
 /// An export directory that passed manifest and content-hash verification.
 struct ExportContents {
     format: String,
+    export_hash: String,
+    generated_at: Option<String>,
+    schema_version: Option<u64>,
+    record_counts: BTreeMap<String, usize>,
     fenced: bool,
     fence_id: Option<String>,
     records: Vec<ExportRecord>,
+}
+
+impl ExportContents {
+    fn descriptor(&self) -> SnapshotDescriptor {
+        SnapshotDescriptor {
+            export_hash: self.export_hash.clone(),
+            generated_at: self.generated_at.clone(),
+            fenced: self.fenced,
+            fence_id: self.fence_id.clone(),
+            schema_version: self.schema_version,
+            record_counts: self.record_counts.clone(),
+            records: self.records.len(),
+        }
+    }
 }
 
 impl SurrealStore {
@@ -319,7 +337,7 @@ impl SurrealStore {
         directory: impl AsRef<Path>,
     ) -> Result<RestoreSummary, ExportError> {
         let directory = directory.as_ref();
-        let contents = self.read_export(directory).await?;
+        let contents = SurrealStore::read_export(directory).await?;
 
         // One key query per table, not one point lookup per record: restore
         // cost must scale with table count, not with record count.
@@ -396,12 +414,12 @@ impl SurrealStore {
         directory: impl AsRef<Path>,
     ) -> Result<RestoreVerification, ExportError> {
         let directory = directory.as_ref();
-        let contents = self.read_export(directory).await?;
+        let contents = SurrealStore::read_export(directory).await?;
         self.verify_records(directory, &contents).await
     }
 
     /// Read and content-verify an export directory without touching the store.
-    async fn read_export(&self, directory: &Path) -> Result<ExportContents, ExportError> {
+    async fn read_export(directory: &Path) -> Result<ExportContents, ExportError> {
         let manifest_path = directory.join("manifest.json");
         let manifest_text = tokio::fs::read_to_string(&manifest_path)
             .await
@@ -503,8 +521,27 @@ impl SurrealStore {
             }
         }
 
+        let mut record_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for record in &records {
+            *record_counts.entry(record.table.clone()).or_default() += 1;
+        }
+        let export_hash = manifest
+            .get("export_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let generated_at = manifest
+            .get("generated_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let schema_version = manifest.get("schema_version").and_then(Value::as_u64);
+
         Ok(ExportContents {
             format: EXPORT_FORMAT.to_owned(),
+            export_hash,
+            generated_at,
+            schema_version,
+            record_counts,
             fenced,
             fence_id,
             records,
@@ -729,4 +766,154 @@ async fn select_table(
         Err(error) if error.to_string().contains("does not exist") => Ok(Vec::new()),
         Err(error) => Err(ExportError::Query(error)),
     }
+}
+
+/// An authoritative observation point for change tracking.
+///
+/// In v1 this is a fenced export directory: the descriptor is the contract and a
+/// directory is one implementation of it. An unfenced snapshot is *not*
+/// authoritative for change tracking, because concurrent writers can commit
+/// between the records it reads.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SnapshotDescriptor {
+    /// Content address over every exported file, as recorded in the manifest.
+    pub export_hash: String,
+    pub generated_at: Option<String>,
+    pub fenced: bool,
+    pub fence_id: Option<String>,
+    pub schema_version: Option<u64>,
+    pub record_counts: BTreeMap<String, usize>,
+    pub records: usize,
+}
+
+/// What changed between two snapshots.
+///
+/// Record ids only: a payload is fetched from either snapshot on demand rather
+/// than retained twice, so the report stays small and nothing is duplicated out
+/// of the canonical store. Ids are reported as `table:key` with the key
+/// unquoted, matching how a restore reads an exported id; quote the key in
+/// SurrealQL when it contains characters outside `[A-Za-z0-9_]`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChangeSet {
+    /// `export_hash` of the earlier snapshot.
+    pub from: String,
+    /// `export_hash` of the later snapshot.
+    pub to: String,
+    pub added: BTreeMap<String, Vec<String>>,
+    pub removed: BTreeMap<String, Vec<String>>,
+    pub changed: BTreeMap<String, Vec<String>>,
+    /// True when a report list was bounded, so that list is a sample rather than
+    /// the complete set of affected ids.
+    pub truncated: bool,
+}
+
+/// Maximum affected record ids reported per table per category.
+pub const CHANGE_REPORT_LIMIT: usize = 100;
+
+/// Describe an export directory as an authoritative observation point.
+pub async fn describe_snapshot(
+    directory: impl AsRef<Path>,
+) -> Result<SnapshotDescriptor, ExportError> {
+    let contents = SurrealStore::read_export(directory.as_ref()).await?;
+    Ok(contents.descriptor())
+}
+
+/// Report which records differ between two export directories.
+///
+/// Both directories are content-verified first, so a mismatched or truncated
+/// snapshot is refused instead of producing a plausible partial answer. The
+/// comparison is by exported record payload, which means idempotency and receipt
+/// state are part of the change surface: a refused replay that stamped a receipt
+/// shows up as a change, which is what an invalidation consumer needs to see.
+pub async fn diff_snapshots(
+    from: impl AsRef<Path>,
+    to: impl AsRef<Path>,
+) -> Result<ChangeSet, ExportError> {
+    let before = SurrealStore::read_export(from.as_ref()).await?;
+    let after = SurrealStore::read_export(to.as_ref()).await?;
+
+    let before_records = record_map(&before);
+    let after_records = record_map(&after);
+
+    let mut change_set = ChangeSet {
+        from: before.export_hash.clone(),
+        to: after.export_hash.clone(),
+        added: BTreeMap::new(),
+        removed: BTreeMap::new(),
+        changed: BTreeMap::new(),
+        truncated: false,
+    };
+
+    for ((table, key), payload) in &after_records {
+        match before_records.get(&(table.clone(), key.clone())) {
+            None => push_change(&mut change_set.added, table, key, &mut change_set.truncated),
+            Some(previous) if previous != payload => push_change(
+                &mut change_set.changed,
+                table,
+                key,
+                &mut change_set.truncated,
+            ),
+            Some(_) => {}
+        }
+    }
+    for (table, key) in before_records.keys() {
+        if !after_records.contains_key(&(table.clone(), key.clone())) {
+            push_change(
+                &mut change_set.removed,
+                table,
+                key,
+                &mut change_set.truncated,
+            );
+        }
+    }
+
+    Ok(change_set)
+}
+
+type RecordMap = BTreeMap<(String, String), String>;
+
+fn record_map(contents: &ExportContents) -> RecordMap {
+    contents
+        .records
+        .iter()
+        .map(|record| {
+            (
+                (record.table.clone(), record.key.clone()),
+                record.record.to_string(),
+            )
+        })
+        .collect()
+}
+
+fn push_change(
+    target: &mut BTreeMap<String, Vec<String>>,
+    table: &str,
+    key: &str,
+    truncated: &mut bool,
+) {
+    let entries = target.entry(table.to_owned()).or_default();
+    if entries.len() < CHANGE_REPORT_LIMIT {
+        entries.push(format!("{table}:{key}"));
+    } else {
+        *truncated = true;
+    }
+}
+
+/// Fetch one record's exported payload from a snapshot directory.
+///
+/// A [`ChangeSet`] names removed records by id and names the snapshot they were
+/// removed from, so this is how a consumer reads a removed record's last known
+/// content. The persistence layer returns the record exactly as exported instead
+/// of decoding domain semantics (subject, predicate, holder) for it.
+pub async fn record_in_snapshot(
+    directory: impl AsRef<Path>,
+    table: &str,
+    key: &str,
+) -> Result<Option<Value>, ExportError> {
+    let contents = SurrealStore::read_export(directory.as_ref()).await?;
+    Ok(contents
+        .records
+        .iter()
+        .find(|record| record.table == table && record.key == key)
+        .map(|record| record.record.clone()))
 }

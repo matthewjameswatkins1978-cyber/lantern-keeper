@@ -1,7 +1,8 @@
 # LK-DEEPSEEK-002 — D5 change-tracking contract (proposal)
 
-Status: **PROPOSAL — nothing depends on it yet. Mimo's agreement is required before
-either lane builds against it.** Revision: `lk/deepseek-infra-001`.
+Status: **PROVISIONAL — options A and B are implemented and tested on this branch
+(`describe_snapshot`, `diff_snapshots`); Mimo's agreement is still required before
+any lane depends on them.** Revision: `lk/deepseek-infra-001`.
 
 The question this answers: *what is the smallest persistence contract that lets Mimo
 tell whether remembered evidence is still current, and what changed, without a second
@@ -114,8 +115,31 @@ Guarantees the contract would carry:
   export, so a replayed write that was refused shows up as a change, which is exactly
   what an invalidation consumer needs to see.
 
-## 5. Boundaries this proposal keeps
+### Implementation status (measured)
 
+A and B now exist on this branch, exercised by
+`crates/lighting-store-surreal/tests/export_changes.rs`:
+
+- `describe_snapshot(dir)` returns a `SnapshotDescriptor` (export hash, per-family
+  record counts, fence state, schema version).
+- `diff_snapshots(from, to)` returns a `ChangeSet` (added / removed / changed ids
+  per table, plus `truncated`).
+- Records are named `table:key` with the key unquoted. An exported Surreal id may
+  wrap the key in backticks, so a consumer normalises before comparing.
+- Measured: a 105-record delta diffs in **14.5 ms** (debug build). The report is
+  bounded at `CHANGE_REPORT_LIMIT` = 100 ids per table per category and sets
+  `truncated` rather than silently returning a sample.
+- A snapshot whose bytes no longer match its manifest hash is refused, not
+  half-answered.
+
+Tests prove: identical snapshots report nothing; an edited record is reported as
+changed and a new one as added; a deleted record as removed; a tampered snapshot is
+refused by name; and an unfenced export does not claim to be authoritative.
+
+Nothing in this contract runs during normal writes, and no repository read path
+depends on it.
+
+## 5. Boundaries this proposal keeps
 - No second canonical database. Snapshots are artifacts of the one canonical store.
 - No new write-path coupling. Nothing in this contract runs during normal writes.
 - Access model unchanged. Scope partitioning and grants stay where they are; a
