@@ -277,6 +277,22 @@ fn main() -> anyhow::Result<()> {
                     .context("Lighting restore task panicked")?
             })
         }
+        Command::D1Convert {
+            input,
+            output,
+            fence_id,
+            require_complete,
+            report,
+        } => {
+            let rt = durable_runtime()?;
+            rt.block_on(d1_convert(
+                input,
+                output,
+                fence_id,
+                require_complete,
+                report,
+            ))
+        }
         Command::ProjectHandoff { project_id, json } => {
             let url = cli.service_url.unwrap_or_else(default_service_url);
             run_cli_command(&url, CliCommand::ProjectHandoff { project_id, json })
@@ -570,6 +586,26 @@ enum Command {
     Restore {
         /// Source directory containing manifest.json and NDJSON files.
         input: std::path::PathBuf,
+    },
+    /// Convert a Cloudflare D1 export into a native logical export directory.
+    ///
+    /// Writes exactly the format `lighting restore` accepts. Every row is either
+    /// converted, refused with a named reason, or declared incompatible with a
+    /// reason; the printed report says which.
+    D1Convert {
+        /// Source D1 export (.sql).
+        input: std::path::PathBuf,
+        /// Destination directory for the logical export.
+        output: std::path::PathBuf,
+        /// Record an operator-held write fence id in the manifest.
+        #[arg(long)]
+        fence_id: Option<String>,
+        /// Fail instead of leaving a partial conversion behind.
+        #[arg(long)]
+        require_complete: bool,
+        /// Also write the conversion report JSON to this path.
+        #[arg(long)]
+        report: Option<std::path::PathBuf>,
     },
     /// Produce a Codex-ready handoff for a Project.
     ProjectHandoff {
@@ -881,6 +917,50 @@ async fn restore_data(input: std::path::PathBuf) -> anyhow::Result<()> {
         .await
         .context("failed to restore Lantern records")?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+async fn d1_convert(
+    input: std::path::PathBuf,
+    output: std::path::PathBuf,
+    fence_id: Option<String>,
+    require_complete: bool,
+    report_path: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    let (outcome, summary) =
+        lighting_migrate::convert_d1_file_to_logical_export(&input, &output, fence_id.as_deref())
+            .await
+            .context("failed to convert the D1 export")?;
+
+    // The report is written before any failure decision, so a refused conversion
+    // still leaves the evidence that explains the refusal.
+    let report = serde_json::to_value(&outcome.report)?;
+    if let Some(path) = &report_path {
+        tokio::fs::write(path, serde_json::to_vec_pretty(&report)?)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to write the conversion report to {}",
+                    path.display()
+                )
+            })?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "export": summary,
+            "complete": outcome.is_complete(),
+            "has_warnings": outcome.has_warnings(),
+            "conversion": report,
+        }))?
+    );
+
+    if require_complete && !outcome.is_complete() {
+        anyhow::bail!(
+            "conversion incomplete: {} row(s) refused; see the printed report for reasons",
+            outcome.report.rows_refused
+        );
+    }
     Ok(())
 }
 

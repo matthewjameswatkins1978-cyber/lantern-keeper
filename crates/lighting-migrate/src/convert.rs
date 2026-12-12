@@ -331,6 +331,9 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
         }
         "belief" => {
             let payload = checked_payload(row, &mut warnings)?;
+            if let Some(scope) = payload_scope(&payload) {
+                object.insert("scope".to_owned(), scope);
+            }
             object.insert("payload".to_owned(), payload.into());
             object.insert("state".to_owned(), required_text(row, "state")?.into());
             object.insert("stale".to_owned(), required_bool(row, "stale")?.into());
@@ -384,6 +387,15 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             // re-runs, and reported.
             let key = record_key("memory_item", row)?;
             object.insert("dedupe_key".to_owned(), format!("d1:{key}").into());
+            // Native memory_item requires an array here. Empty means owner-only,
+            // which is the value the rest of the codebase writes for a record that
+            // grants nobody extra visibility. `scope_key` and `holder_actor_id` are
+            // deliberately left absent: the native schema documents that an unbound
+            // record is excluded from every scoped read rather than defaulting to
+            // visible, which is the fail-closed direction, and deriving a native
+            // scope key here would duplicate lighting-core's normalisation.
+            object.insert("visible_to_holders".to_owned(), Value::Array(Vec::new()));
+            warnings.push("scope_binding_absent_fail_closed");
             warnings.push("dedupe_key_synthesized");
         }
         "correction_idempotency" => {
@@ -588,4 +600,15 @@ fn record_id_string(table: &str, key: &str) -> String {
     } else {
         format!("{table}:`{key}`")
     }
+}
+
+/// The store materialises `scope` on belief and claim rows from `payload.scope`.
+/// Writing the same projection here keeps a converted snapshot comparable with a
+/// native re-export: without it, every scope-bearing record would diff as changed
+/// for a field the conversion never claimed to omit.
+fn payload_scope(payload: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|parsed| parsed.get("scope").cloned())
+        .filter(Value::is_object)
 }

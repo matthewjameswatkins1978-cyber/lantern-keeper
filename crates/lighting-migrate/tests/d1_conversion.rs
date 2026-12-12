@@ -13,8 +13,8 @@ use lighting_migrate::{
     parse_d1_export, write_logical_export,
 };
 use lighting_store_surreal::{
-    StoreConfig, SurrealLedgerRepository, SurrealMemoryPathRepository, SurrealMemoryRepository,
-    SurrealSourceRepository, SurrealStore, diff_snapshots,
+    StoreConfig, SurrealEpistemicRepository, SurrealLedgerRepository, SurrealMemoryPathRepository,
+    SurrealMemoryRepository, SurrealSourceRepository, SurrealStore, diff_snapshots,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -57,6 +57,15 @@ async fn open_store(path: PathBuf) -> Result<SurrealStore, Box<dyn std::error::E
         .migrate()
         .await?;
     SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealAuthorityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealReceiptRepository::new(store.clone())
         .migrate()
         .await?;
     Ok(store)

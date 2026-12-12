@@ -75,7 +75,40 @@ comparison. Converted ids are now serialised the way the store serialises them.
 - `episode.project_id` relationships are reported, not recreated.
 - The four `access_*` families cannot be carried until native identity exists.
 
-## Next action
+## CLI wiring and the two defects it exposed
 
-Wire `lighting d1-convert` into the CLI, then run Mission 2 (native identity
+`lighting d1-convert <input.sql> <output-dir> [--fence-id ID] [--report PATH]
+[--require-complete]` now runs the conversion and prints the report plus
+`complete` / `has_warnings`. `--require-complete` fails the command instead of
+leaving a partial conversion behind; the report is written before that decision so
+the refusal is still explained.
+
+Running the shipping path end to end (`d1-convert` then `lighting restore` into a
+scratch store) exposed two defects that the crate's own tests had missed, because
+those tests opened a store with a partial migration set:
+
+1. **`memory_item` needs `visible_to_holders`.** The native row declares
+   `visible_to_holders TYPE array<string>` (not optional), so a converted
+   `memory_item` failed to restore with `Expected array but found NONE`. It is now
+   written as `[]` — the value the rest of the codebase uses for "grants nobody
+   extra visibility" — and reported as `scope_binding_absent_fail_closed`.
+   `scope_key` and `holder_actor_id` stay deliberately absent: the native schema
+   documents that an unbound record is *excluded from every scoped read rather than
+   defaulting to visible*, which is the fail-closed direction. Deriving a native
+   scope key here would duplicate `lighting-core`'s normalisation, so migrated soft
+   memory is conservatively invisible to scoped reads until it is re-bound, and the
+   report says so.
+2. **`belief` materialises a derived `scope` field.** Without the projection a
+   converted snapshot and a native re-export of the same data differ by that one
+   field, so every scope-bearing belief would diff as *changed*. The converter now
+   writes the same `payload.scope` projection the store does. `epistemic_claim` has
+   no such field natively, so it is not projected there.
+
+The crate tests now migrate the same repository set the shipping restore path does
+(source, memory-path, memory, ledger, epistemic, authority, receipt), which is what
+makes them able to catch this class of failure at all.
+
+Verified end to end on the synthetic fixture: 15 records created, 0 skipped,
+`verified: true`, run through the real `lighting` binary rather than only the library.
+
 boundary) which is also what unblocks the access-plane families.
