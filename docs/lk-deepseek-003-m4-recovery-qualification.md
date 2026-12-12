@@ -102,12 +102,48 @@ Two properties of the drill worth keeping:
   records, because there is no supported way to do that from outside the engine.
 - **Concurrency**: one writer only.
 
+## 4b. Restore-interruption drill: killed mid-flight, then resumed
+
+`crates/lighting-store-surreal/tests/restore_interruption.rs` builds a 600-record
+logical export of `trace` rows through the real writer, restores it in a child
+process, kills that process with `TerminateProcess` while it is writing, and then
+resumes in the parent:
+
+```
+drill: interrupted restore left 200 of 600 trace records
+drill: resumed restore created 400 skipped 200 verified true
+```
+
+**No exported record was lost, and none was duplicated.** The resumed attempt created
+exactly the 400 that were missing, skipped the 200 already present, and verified.
+
+### The property this exposed, which changes what "interrupted restore" means
+
+The first attempt at this drill killed at 3.5 s and found **zero** records, because
+restore now writes per-table transactions of 100 records and a killed batch rolls back
+whole. That is correct behaviour, and it is the honest statement of the guarantee:
+
+- an interrupted restore can lose **up to one batch of progress**;
+- it can never lose **durable data**, because the export is content-verified and the
+  restore is idempotent and re-runnable;
+- the rollback unit is a batch, never a record and never the export.
+
+A drill that kills too early therefore looks like total loss and would teach the wrong
+lesson; the test asserts `partial > 0 && partial < TOTAL`, so it fails loudly in both
+directions rather than passing by accident.
+
+### Practical detail worth knowing
+
+SurrealKV takes an exclusive lock on its directory, so a second handle cannot read the
+target while the writing process lives — including immediately after a kill if the
+first handle in the same process is still open. Counting requires closing the writing
+handle first. That surfaced as a spurious-looking "file is locked" failure; it is a
+locking property, not a data problem.
 ## Remaining limits
 
-- Interrupted *restore* is still proven by construction (a torn export is refused on
-  hash mismatch; a completed restore is verified record by record). The drill above
-  covers interruption of a *writer*; killing a restore mid-flight is the remaining
-  case and needs its own harness.
+- Interrupted restore is now measured (§4b), not merely argued: 200 of 600 survived a
+  hard kill mid-flight, the resume created exactly the missing 400 and verified, and
+  the rollback unit is one batch of 100 records of progress - never exported data.
 - No claim is made about protection from volume or host loss. Export verification
   proves the export restores; it says nothing about the durability of the host that
   held the original data.
