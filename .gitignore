@@ -27,3 +27,9 @@ Desktop.ini
 # Never commit — synthetic values, no real credentials ever live here.
 .dev.vars
 .preview-secrets/
+# Local agent/runtime artifacts (machine-local, regenerated or unknown
+# origin; never commit, never delete — ignore only).
+/$out/
+/.lighting-backup/
+/target-bridge-test/
+/history.txt

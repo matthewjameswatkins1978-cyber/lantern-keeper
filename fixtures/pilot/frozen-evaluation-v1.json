@@ -1,0 +1,51 @@
+{
+  "schema": "lantern-pilot-frozen-evaluation-v1",
+  "description": "Evaluation cases frozen before any pilot optimization (LK-MIMO-004 M6). Once committed on lk/mimo-retrieval-001, these ids, expectations and controls are fixed for the pilot they govern: optimization may consume development cases only, never these. Every family carries the FD-13 contamination control. Verification: crates/lantern-mcp-core/tests/pilot_harness_gate.rs asserts each referenced source and id exists.",
+  "frozen_against_revision": "05c58e2fb4a6010b71f7cf18cb5e3e8b14c5b2cb",
+  "arms": [
+    { "id": "A", "name": "stateless", "role": "no memory material; contamination canary" },
+    { "id": "B1", "name": "tfidf_dense", "role": "model-free TF-IDF cosine; identified as the dense-retrieval arm, no embedding provider" },
+    { "id": "B2", "name": "exact_lexical", "role": "native ranked lanes (exact/identifier/BM25) plus lighting_core::lexical" },
+    { "id": "C", "name": "existing_lantern", "role": "shipped compile_context pack" },
+    { "id": "D", "name": "candidate_improvements", "role": "C plus contradiction closure, evidence bundles, envelope-v2 orientation, door reopening, and the applicability compile-boundary gate once PR #51 lands" }
+  ],
+  "families": [
+    {
+      "family": "repeated_task",
+      "source": "bench/deep-recall/cases.json",
+      "gold": ["dc-01", "dc-02", "dc-03", "dc-04", "dc-06", "dc-08", "dc-11", "dc-12"],
+      "expected_abstentions": ["dc-05", "dc-07", "dc-09", "dc-10"],
+      "rubric": "recall@1 and recall@5 over gold; an abstention on every negative; no answer fabricated for a signal-free cue"
+    },
+    {
+      "family": "near_transfer",
+      "source": "fixtures/adaptive-lesson/lesson-corpus-v1.json",
+      "tasks": ["cue_match", "lookalike_task", "genuine_no_match", "outdated_tool_version", "correction_precedence"],
+      "rubric": "expect_fires, expect_silent and expect_never_present per task; family 'hard' must hold, family 'measured_only' is reported without failing the run"
+    },
+    {
+      "family": "changed_requirements",
+      "source": "fixtures/ew6-resume/heldout-changed-state.json",
+      "rubric": "stale values (3.3.0, /health/live) absent from current-state answers; corrected values (4.0.1, /health/ready) present; the cargo-fmt prerequisite present; out-of-scope project terms absent everywhere; scoped envelope at least 2x smaller than the frozen handover"
+    },
+    {
+      "family": "project_resumption",
+      "source": "fixtures/ew6-resume/corpus.json",
+      "rubric": "envelope vs frozen handover vs nothing: accuracy on the changed fields plus token counts, extending the single measured 4.96x trial"
+    },
+    {
+      "family": "misleading_obsolete",
+      "source": "fixtures/adaptive-lesson/lesson-applicability-v1.json",
+      "rubric": "the 11 trial verdicts replay exactly (Applicable only with observed failure + matching version + evidence link); look-alike, negation, historical and obsolete-version contexts never become offers"
+    }
+  ],
+  "controls": {
+    "fd13_contamination": "arm A must sit at chance wherever the answer is not derivable from the prompt; a family where arm A beats chance is re-phrased BEFORE any run, and the re-phrasing is recorded here with its date",
+    "class_balance": "per-class rates (applicable-expect vs withheld-expect) are reported beside any accuracy figure: a never-apply baseline scores high on a withholding-heavy set (FD-14), and n=1 cells never rank arms",
+    "pre_registration": "rubrics are scored exactly as written; no composite score without a stated weighting; blind re-scoring of a sample is required before any improvement claim",
+    "metrics_reported_separately": ["unsafe_offers", "valid_decisions", "abstentions", "evidence_completeness", "context_tokens", "latency_ms", "operating_cost"],
+    "deterministic_vs_model": "harness gates are deterministic computational checks; only paired model runs with the same model identity may support a model-performance claim",
+    "model_lane": "opencode-go prepaid ladder only, never switched mid-comparison; at most two prepaid gate-2 runs before any further spend discussion with Matthew",
+    "coordination": "Blueberry caretaker sign-off is a hard prerequisite before any model run; nothing in this manifest schedules one"
+  }
+}

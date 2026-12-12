@@ -1918,6 +1918,27 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
     // history-state records first-class candidates for this selection — a
     // superseded record gets a +3 intent bonus instead of the active +2.
     let history_intent = history_requested(&query_tokens);
+    // Rung-2 contradiction closure index (LK-MIMO Phase D). Every input
+    // belief reduced to its canonical identity - subject, predicate, scope
+    // hash - plus holder, value and state, so a selected belief can later
+    // disclose conflicting or disputed siblings. Built from the full input,
+    // not the filtered candidates, so an unselected sibling still surfaces;
+    // owned rows because `all_beliefs` is consumed by selection below.
+    let identity_index: Vec<(String, String, String, String, String, String, BeliefState)> =
+        all_beliefs
+            .iter()
+            .map(|belief| {
+                (
+                    belief.subject_key.clone(),
+                    belief.predicate_key.clone(),
+                    belief.scope_hash.clone(),
+                    belief.id.to_string(),
+                    belief.holder_key.clone(),
+                    belief.current_value.clone(),
+                    belief.state,
+                )
+            })
+            .collect();
     let mut belief_candidates: Vec<(i32, Vec<String>, Belief)> = all_beliefs
         .into_iter()
         .map(|belief| {
@@ -2018,6 +2039,41 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         }
     }
 
+    // Rung-2 closure (LK-MIMO Phase D): disclose what contradicts a selected
+    // belief, computed over the already-fetched input - no extra read, no
+    // model call. Three kinds: author-declared contradictory claims (lineage),
+    // an active sibling holding a different value for the same
+    // subject/predicate/scope, and a disputed sibling on the same key.
+    // Superseded siblings are ordinary history, not closure. Presentation is
+    // bounded like SECTION-1: MAX_CONTRADICTION_HITS entries, budget-exempt,
+    // with any omission disclosed in the rendered section.
+    let (closure_entries, closure_omitted) =
+        contradiction_closure(&identity_index, &claims, &selected_beliefs);
+    for entry in &closure_entries {
+        if let Some(reasons) = candidate_reasons.get_mut(&entry.belief_id) {
+            reasons.push(format!("{}:{}", entry.kind, entry.related_id));
+        }
+    }
+
+    // Rung-3 evidence bundles (LK-MIMO Phase D): attach each selected
+    // belief's supporting claims - value and provenance - directly beneath
+    // the belief line so a reader checks evidence instead of trusting the
+    // assertion. Resolved from the same already-fetched claims; no extra
+    // read, no model call. Presentation bounds follow the SECTION-1
+    // precedent; the pack-wide cut is disclosed, never silent.
+    let (evidence_bundle, evidence_cut) = supporting_evidence_bundles(&claims, &selected_beliefs);
+    for (belief_id, lines) in &evidence_bundle {
+        let rendered_count = lines
+            .iter()
+            .filter(|line| line.starts_with("claim "))
+            .count();
+        if rendered_count > 0
+            && let Some(reasons) = candidate_reasons.get_mut(belief_id)
+        {
+            reasons.push(format!("supporting-evidence:{rendered_count}"));
+        }
+    }
+
     let selected_ids = selected_beliefs
         .iter()
         .map(|belief| belief.id.to_string())
@@ -2036,6 +2092,12 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             }
             if history_intent {
                 lanes.push("temporal-history".to_owned());
+            }
+            if !closure_entries.is_empty() {
+                lanes.push("contradiction-closure".to_owned());
+            }
+            if !evidence_bundle.is_empty() || evidence_cut > 0 {
+                lanes.push("evidence-bundle".to_owned());
             }
             lanes
         },
@@ -2109,8 +2171,19 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         &legacy_beliefs,
         &selected_memories,
         &omitted_stale_ids,
+        &evidence_bundle,
     );
-    insert_historical_beliefs(&mut generated_context, &historical_beliefs);
+    insert_historical_beliefs(
+        &mut generated_context,
+        &historical_beliefs,
+        &evidence_bundle,
+    );
+    insert_contradiction_closure(&mut generated_context, &closure_entries, closure_omitted);
+    if evidence_cut > 0 {
+        generated_context.push_str(&format!(
+            "\nEvidence bound reached: {evidence_cut} supporting claims not shown.\n"
+        ));
+    }
     if let Some(intent) = intent.as_deref().filter(|value| !value.trim().is_empty()) {
         generated_context.insert_str(0, &format!("Intent: {}\n\n", intent.trim()));
     }
@@ -2391,6 +2464,204 @@ fn estimate_memory_tokens(memory: &MemoryItem) -> usize {
     ))
 }
 
+/// One bounded disclosure line: which selected belief is contradicted, by
+/// what, and where the contradicting record came from.
+struct ContradictionEntry {
+    belief_id: String,
+    kind: &'static str,
+    related_id: String,
+    detail: String,
+}
+
+/// Hard presentation bound on closure lines in one pack, following the
+/// SECTION-1 precedent: retrieval budgets stay hard; closure is a bounded
+/// disclosure, not a retrieval cost.
+const MAX_CONTRADICTION_HITS: usize = 8;
+
+/// Character bound for a contradicting value inside a closure line. A value
+/// past the bound is truncated with a visible marker, never silently dropped.
+const MAX_CONTRADICTION_VALUE_CHARS: usize = 160;
+
+fn bound_contradiction_value(value: &str) -> String {
+    let mut bounded: String = value.chars().take(MAX_CONTRADICTION_VALUE_CHARS).collect();
+    if bounded.chars().count() < value.chars().count() {
+        bounded.push('\u{2026}');
+    }
+    bounded
+}
+
+/// Rung-2 contradiction closure over the already-fetched compile input.
+///
+/// Pure and deterministic: selected-belief order, then lineage order, then
+/// input belief order. Three kinds: author-declared contradictory claims,
+/// an active sibling with a different value on the same canonical key
+/// (subject + predicate + scope hash), and a disputed sibling on that key.
+/// Different scopes never conflict - conditional knowledge stays conditional.
+/// Returns the bounded entries and how many the cap left undisclosed.
+fn contradiction_closure(
+    identity_index: &[(String, String, String, String, String, String, BeliefState)],
+    claims: &[Claim],
+    selected: &[Belief],
+) -> (Vec<ContradictionEntry>, usize) {
+    let mut entries: Vec<ContradictionEntry> = Vec::new();
+    for belief in selected {
+        let belief_id = belief.id.to_string();
+        for claim_id in &belief.lineage.contradictory_claim_ids {
+            let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) else {
+                continue;
+            };
+            entries.push(ContradictionEntry {
+                belief_id: belief_id.clone(),
+                kind: "lineage-contradiction",
+                related_id: claim_id.clone(),
+                detail: format!(
+                    "claim {claim_id}: \"{}\" (from {}, known {})",
+                    bound_contradiction_value(&claim.value),
+                    claim.originator_actor_id,
+                    claim.known_at.date_naive()
+                ),
+            });
+        }
+        for (subject, predicate, scope_hash, other_id, holder, value, state) in identity_index {
+            if subject != &belief.subject_key
+                || predicate != &belief.predicate_key
+                || scope_hash != &belief.scope_hash
+                || other_id == &belief_id
+            {
+                continue;
+            }
+            match state {
+                BeliefState::Active if value != &belief.current_value => {
+                    entries.push(ContradictionEntry {
+                        belief_id: belief_id.clone(),
+                        kind: "value-conflict",
+                        related_id: other_id.clone(),
+                        detail: format!(
+                            "belief {other_id} (holder {holder}): \"{}\"",
+                            bound_contradiction_value(value)
+                        ),
+                    });
+                }
+                BeliefState::Disputed => {
+                    entries.push(ContradictionEntry {
+                        belief_id: belief_id.clone(),
+                        kind: "disputed-sibling",
+                        related_id: other_id.clone(),
+                        detail: format!(
+                            "belief {other_id} (holder {holder}): \"{}\"",
+                            bound_contradiction_value(value)
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let omitted = entries.len().saturating_sub(MAX_CONTRADICTION_HITS);
+    entries.truncate(MAX_CONTRADICTION_HITS);
+    (entries, omitted)
+}
+
+/// Render the closure section directly before the stale-exclusion block,
+/// mirroring `insert_historical_beliefs`. An empty closure renders nothing,
+/// so a clean pack pays zero attention cost for this mechanism.
+fn insert_contradiction_closure(
+    rendered: &mut String,
+    entries: &[ContradictionEntry],
+    omitted: usize,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut section = String::from("## Contradictions & conflicts\n");
+    for entry in entries {
+        section.push_str(&format!(
+            "- [belief {}] {}: {}\n",
+            entry.belief_id, entry.kind, entry.detail
+        ));
+    }
+    if omitted > 0 {
+        section.push_str(&format!(
+            "- {omitted} further entries omitted (bound {MAX_CONTRADICTION_HITS}).\n"
+        ));
+    }
+    section.push('\n');
+    let marker = "## Stale exclusions\n";
+    if let Some(index) = rendered.find(marker) {
+        rendered.insert_str(index, &section);
+    } else {
+        rendered.push_str(&section);
+    }
+}
+
+/// Per-belief bound on rendered supporting-evidence lines (SECTION-1
+/// precedent: presentation bound; retrieval budgets stay hard).
+const MAX_EVIDENCE_PER_BELIEF: usize = 3;
+
+/// Pack-wide bound on rendered supporting-evidence lines. Past it, one
+/// trailing disclosure states exactly how many claims stayed hidden.
+const MAX_EVIDENCE_LINES: usize = 24;
+
+/// Rung-3 evidence bundles: for each selected belief, resolve its
+/// supporting claims from the already-fetched claim list and render value
+/// plus provenance beneath the belief line. Deterministic (selection order,
+/// then lineage order). Unresolvable claim ids are skipped, mirroring the
+/// native fetch-all path. Returns the per-belief lines (including a "+N"
+/// note when a belief has more support than the bound shows) and the count
+/// the pack-wide bound hid.
+fn supporting_evidence_bundles(
+    claims: &[Claim],
+    selected: &[Belief],
+) -> (BTreeMap<String, Vec<String>>, usize) {
+    let mut bundles: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for belief in selected {
+        let supporting: Vec<&Claim> = belief
+            .lineage
+            .supporting_claim_ids
+            .iter()
+            .filter_map(|id| claims.iter().find(|claim| claim.id.as_str() == id))
+            .collect();
+        if supporting.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        for claim in supporting.iter().take(MAX_EVIDENCE_PER_BELIEF) {
+            if used >= MAX_EVIDENCE_LINES {
+                break;
+            }
+            lines.push(format!(
+                "claim {}: \"{}\" (from {}, known {})",
+                claim.id,
+                bound_contradiction_value(&claim.value),
+                claim.originator_actor_id,
+                claim.known_at.date_naive()
+            ));
+            used += 1;
+        }
+        let unrendered = supporting.len() - lines.len();
+        if unrendered > 0 {
+            if used < MAX_EVIDENCE_LINES {
+                lines.push(format!(
+                    "(+{unrendered} further supporting claims not shown)"
+                ));
+                used += 1;
+            } else {
+                cut += unrendered;
+            }
+        }
+        if !lines.is_empty() {
+            bundles.insert(belief.id.to_string(), lines);
+        }
+    }
+    (bundles, cut)
+}
+
+// Eight positional slices by design: query, four holder sections, soft
+// memories, stale exclusions, evidence bundle. A parameter struct would
+// obscure which section is which without changing the semantics.
+#[allow(clippy::too_many_arguments)]
 fn render_context(
     query: &str,
     current_beliefs: &[Belief],
@@ -2399,13 +2670,14 @@ fn render_context(
     legacy_beliefs: &[Belief],
     soft_memories: &[MemoryItem],
     omitted_stale_ids: &[String],
+    evidence: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let mut rendered = format!("# Lantern Context\n\nQuery: {query}\n");
     rendered.push('\n');
-    render_belief_section(&mut rendered, "Matthew beliefs", current_beliefs);
-    render_belief_section(&mut rendered, "Lucy beliefs", lucy_beliefs);
-    render_belief_section(&mut rendered, "Shared beliefs", shared_beliefs);
-    render_belief_section(&mut rendered, "Legacy beliefs", legacy_beliefs);
+    render_belief_section(&mut rendered, "Matthew beliefs", current_beliefs, evidence);
+    render_belief_section(&mut rendered, "Lucy beliefs", lucy_beliefs, evidence);
+    render_belief_section(&mut rendered, "Shared beliefs", shared_beliefs, evidence);
+    render_belief_section(&mut rendered, "Legacy beliefs", legacy_beliefs, evidence);
     rendered.push_str("## Soft memories\n");
     if soft_memories.is_empty() {
         rendered.push_str("None selected.\n\n");
@@ -2431,9 +2703,13 @@ fn render_context(
     rendered
 }
 
-fn insert_historical_beliefs(rendered: &mut String, beliefs: &[Belief]) {
+fn insert_historical_beliefs(
+    rendered: &mut String,
+    beliefs: &[Belief],
+    evidence: &BTreeMap<String, Vec<String>>,
+) {
     let mut section = String::new();
-    render_belief_section(&mut section, "Historical beliefs", beliefs);
+    render_belief_section(&mut section, "Historical beliefs", beliefs, evidence);
     let marker = "## Stale exclusions\n";
     if let Some(index) = rendered.find(marker) {
         rendered.insert_str(index, &section);
@@ -2442,7 +2718,12 @@ fn insert_historical_beliefs(rendered: &mut String, beliefs: &[Belief]) {
     }
 }
 
-fn render_belief_section(rendered: &mut String, title: &str, beliefs: &[Belief]) {
+fn render_belief_section(
+    rendered: &mut String,
+    title: &str,
+    beliefs: &[Belief],
+    evidence: &BTreeMap<String, Vec<String>>,
+) {
     rendered.push_str("## ");
     rendered.push_str(title);
     rendered.push('\n');
@@ -2460,6 +2741,16 @@ fn render_belief_section(rendered: &mut String, title: &str, beliefs: &[Belief])
             belief.confidence,
             belief.scope
         ));
+        // Rung-3 bundle: evidence sits directly beneath the claim it
+        // supports, indented one level, so an assertion is never rendered
+        // without its provenance beside it.
+        if let Some(lines) = evidence.get(&belief.id.to_string()) {
+            for line in lines {
+                rendered.push_str("  - evidence ");
+                rendered.push_str(line);
+                rendered.push('\n');
+            }
+        }
     }
     rendered.push('\n');
 }
