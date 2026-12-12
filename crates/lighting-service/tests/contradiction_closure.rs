@@ -481,3 +481,44 @@ async fn different_scope_is_not_a_conflict() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+/// The scoped compile path shares compile_select, so closure must survive
+/// its bounded fetches (scoped candidate limit + hydrated lineage claims).
+#[tokio::test]
+async fn scoped_compile_discloses_closure() -> Result<(), Box<dyn std::error::Error>> {
+    let service = service().await?;
+    let base = Utc::now() - Duration::minutes(5);
+    capture_and_reconcile(
+        &service,
+        claim_request("matthew", "matthew", "matthew", "Zed", "Mac", true, base),
+    )
+    .await?;
+    let contradicting = capture_and_reconcile(
+        &service,
+        claim_request(
+            "matthew",
+            "lucy",
+            "lucy",
+            "Cursor",
+            "Mac",
+            true,
+            base + Duration::minutes(1),
+        ),
+    )
+    .await?;
+
+    let pack = service
+        .compile_context_scoped(compile_request("preferred editor zed"))
+        .await?;
+
+    let rendered = &pack.generated_context;
+    assert!(
+        rendered.contains("## Contradictions & conflicts"),
+        "scoped pack must disclose closure:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(contradicting.id.as_str()),
+        "scoped pack must carry the contradicting claim id:\n{rendered}"
+    );
+    Ok(())
+}
