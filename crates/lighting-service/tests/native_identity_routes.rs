@@ -489,3 +489,37 @@ async fn off_mode_keeps_the_memory_lane_permissive() -> Result<(), Box<dyn std::
     let _ = std::fs::remove_dir_all(harness._path);
     Ok(())
 }
+
+#[tokio::test]
+async fn the_router_gate_covers_a_route_with_no_guard_of_its_own()
+-> Result<(), Box<dyn std::error::Error>> {
+    // /api/v1/ledger/events has no per-handler guard and its service has no identity
+    // wiring. The point of the router gate is that such a route is still covered —
+    // and the body here is deliberately invalid, so a 401 also proves the gate runs
+    // BEFORE request deserialization rather than after it.
+    let harness = harness("gate-ledger", IdentityMode::Require).await?;
+    let (status, body) = post(&harness, "/api/v1/ledger/events", "{}".to_owned(), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(code(&body), "credential_required");
+
+    // A read is not blocked by the mutation gate.
+    let read = Request::builder()
+        .method("GET")
+        .uri("/api/v1/beliefs")
+        .body(Body::empty())
+        .expect("request");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(read)
+        .await
+        .expect("router response");
+    assert_ne!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the gate must not block reads"
+    );
+
+    let _ = std::fs::remove_dir_all(harness._path);
+    Ok(())
+}

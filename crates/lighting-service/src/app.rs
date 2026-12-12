@@ -279,6 +279,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/retrieval/projects",
             axum::routing::post(project_retrieval_routes::retrieve_by_project),
         )
+        // One gate for every mutating request, so a route added without its own
+        // guard is covered by construction rather than by somebody remembering.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::identity::require_credential,
+        ))
         .with_state(state)
 }
 

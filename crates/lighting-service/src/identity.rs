@@ -356,6 +356,51 @@ pub async fn guard_read(
     guard_access(identity, headers, scope, Access::Read).await
 }
 
+/// Router-wide credential gate for mutating requests.
+///
+/// The per-route guards authorize a *scope*; this covers the route that nobody
+/// remembered to add a guard to. In `Require` mode every mutating `/api/v1` request
+/// must carry a valid credential, whoever handles it — sources, ledger ingest, bridge
+/// intents, foreman review, definitions, and any route added later.
+///
+/// It is deliberately coarse. It does not decide tenancy; scope authorization stays on
+/// the routes that carry a scope, where the requested scope is actually known. What it
+/// removes is the class of defect where a mutating route is simply forgotten — the
+/// class that produced an unguarded claim route next to a guarded correction route.
+pub async fn require_credential(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    headers: axum::http::HeaderMap,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let mutating = matches!(
+        *request.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    let api_path = request.uri().path().starts_with("/api/v1");
+    if !mutating || !api_path {
+        return next.run(request).await;
+    }
+
+    let identity = state
+        .epistemic_service
+        .as_ref()
+        .and_then(|service| service.identity());
+    if identity.is_none_or(|service| service.mode() == IdentityMode::Off) {
+        return next.run(request).await;
+    }
+
+    match guard_write(identity, &headers, None).await {
+        Ok(_) => next.run(request).await,
+        Err(failure) => failure.response().into_response(),
+    }
+}
+
 pub fn authorization_header(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
