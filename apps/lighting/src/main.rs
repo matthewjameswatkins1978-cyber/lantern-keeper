@@ -762,7 +762,29 @@ async fn serve() -> anyhow::Result<()> {
         MarkerRetrievalService::new(Arc::clone(&mp_repo), Arc::clone(&source_repo));
     let project_retrieval_service =
         ProjectRetrievalService::new(Arc::clone(&mp_repo), Arc::clone(&source_repo));
-    let memory_service = MemoryService::new(Arc::clone(&memory_repo));
+    // Native caller identity. Without this wiring the mode exists and does nothing:
+    // service.identity() would be None in the deployed service no matter what
+    // LIGHTING_AUTH_MODE said, which is worse than not having the boundary at all.
+    let identity_mode = lighting_service::identity::IdentityMode::from_env();
+    let identity_repo = lighting_store_surreal::SurrealIdentityRepository::new(store.clone());
+    identity_repo
+        .migrate()
+        .await
+        .context("failed to initialise the native identity schema")?;
+    let identity_service =
+        lighting_service::identity::IdentityService::new(identity_repo, identity_mode);
+    match identity_mode {
+        lighting_service::identity::IdentityMode::Require => {
+            info!("Native caller identity: REQUIRE — every guarded route needs a credential");
+        }
+        lighting_service::identity::IdentityMode::Off => {
+            info!(
+                "Native caller identity: OFF — credentials are honoured when presented, but not required"
+            );
+        }
+    }
+    let memory_service =
+        MemoryService::new(Arc::clone(&memory_repo)).with_identity(identity_service.clone());
     let bridge_intent_service =
         lighting_service::BridgeIntentService::new(Arc::new(bridge_intent_repo));
     let ledger_repo = SurrealLedgerRepository::new(store.clone());
@@ -771,7 +793,8 @@ async fn serve() -> anyhow::Result<()> {
         Arc::new(epistemic_repo),
         Arc::clone(&source_repo),
         Arc::clone(&mp_repo),
-    );
+    )
+    .with_identity(identity_service);
     let tethers_client = match TethersEngineClient::from_env() {
         Ok(client) => Some(client),
         Err(TethersEngineError::MissingEnginePath) => None,
