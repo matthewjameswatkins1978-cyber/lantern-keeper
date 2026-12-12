@@ -1,7 +1,7 @@
 # LK-DEEPSEEK-002 — D2 SurrealDB lane qualification
 
-Status: **MEASURED — local, single host, debug-build caveat stated below.**
-Revision: `lk/deepseek-infra-001`. Harness: `crates/lighting-store-surreal/tests/store_lane_qualification.rs`.
+Status: **MEASURED — local, single host. The release re-run below SUPERSEDES every
+ratio in the debug table; do not quote the debug numbers as engine performance.**
 
 This record answers one deployment question: **does Lantern Keeper need a
 standalone SurrealDB server, or is embedded SurrealKV enough?** It replaces the
@@ -136,3 +136,58 @@ Two consequences, stated plainly:
 
 The original text is left above rather than rewritten, because a record of a wrong
 claim plus its correction is more useful to the next engineer than a quiet edit.
+
+## Release re-run (LK-DEEPSEEK-003 Mission 5) — this supersedes the ratios above
+
+The table in §Results measured the embedded lane in a **debug** build against an
+optimised vendor binary. That was flagged here as a bias, and it was worse than a
+bias: it inverted the conclusion. Both lanes have now been re-measured in a release
+build (`cargo test -p lighting-store-surreal --release --test
+store_lane_qualification`, 39 min cold build, `-j 2`), same host, same workload,
+against SurrealDB 4.0.1 on `127.0.0.1:8010`.
+
+| phase | embedded (release) | server (release) | reading |
+| --- | --- | --- | --- |
+| connect + open | 596.8 ms | 17.6 ms | server wins: it was already running. Cold server start was 1.02 s, so embedded is cheaper cold. |
+| schema + migrate | 230.2 ms | 421.8 ms | embedded 1.8× faster |
+| write | 1.877 ms/op | 2.018 ms/op | embedded faster |
+| point read | 0.356 ms/op | 0.483 ms/op | embedded 1.36× faster |
+| phrase search | 1.794 ms/op | 1.792 ms/op | identical |
+| export | 0.091 ms/rec | 0.136 ms/rec | embedded faster |
+| restore | 2.194 ms/rec | 2.222 ms/rec | identical |
+
+Search returned 925 rows on both lanes again, so the workloads are comparable.
+
+### What this overturns
+
+The debug table said the standalone server was **~11× faster on writes** and ~8× on
+reads and search. Those numbers were a build-optimisation artifact, not an engine
+property. Measured fairly, **embedded matches or beats the standalone server on every
+data operation on this host**, and its only real disadvantage is that a long-lived
+server amortises start-up across many clients while an embedded store pays open cost
+per process.
+
+Three consequences, one of them uncomfortable:
+
+1. **The provisional default is now the measured choice.** Embedded SurrealKV is kept
+   not because it is simpler but because it is at least as fast, carries the durability
+   guarantee (`sync=every`), needs no service, credentials or network hop, and survives
+   a hard kill with every acknowledged record intact.
+2. **A standalone server still has exactly one justification**: several processes or
+   hosts sharing one store. It is not a performance upgrade.
+3. **Debug-build numbers must never be quoted as engine performance.** The same
+   workload moved 13× on writes between debug and release (24.7 → 1.88 ms/op). Every
+   earlier ratio in this record was therefore measuring the compiler, not the engine.
+   The lesson is recorded rather than deleted: the debug table stays above, marked
+   superseded, because a record of a wrong measurement plus its correction is more
+   useful than a quiet edit.
+
+### Updated tooling facts
+
+- Cold release build of this workspace with `surrealdb` in the dependency graph: **39
+  min** at `-j 2` on this host. Plan a window for it; it is not an incremental cost.
+- Standalone server resident memory with the qualification corpus loaded: **128.5 MB**
+  (80.8 MB fresh). Embedded adds no second process.
+- Restore at the current ~4 100-record corpus, release build: ~9 s embedded, ~9 s
+  server. The earlier 96 s planning figure came from debug numbers and should not be
+  used for RTO.
