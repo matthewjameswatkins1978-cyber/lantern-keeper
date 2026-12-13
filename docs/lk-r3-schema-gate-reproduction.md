@@ -82,7 +82,20 @@ lies at `%TEMP%\r3d-schema-repro\` — excluded by the repository's `.gitignore`
    silent: `manifest-full.json` → `"schema_version": 10`.
    **This is the gate's regression: an ordinary operator export of a fully
    migrated store declares 10 — the store's real version was never in the
-   manifest, and nothing failed.** Evidence: `evidence/manifest-full.json` (committed); raw `full-export.log` at
+   manifest, and nothing failed.**
+
+   Two strengthenings, since a reviewer could ask about record counts:
+   (i) the store was schema-initialised but carried NO records
+   (`record_count: 0` in both committed manifests), and (ii) that does not
+   weaken the claim — the stamp executes inside the migrate chain BEFORE
+   any data read (instrumented re-run, `surrealdb=trace` at 23:30:12.083Z:
+   `UPSERT __lighting_schema:bootstrap CONTENT { ... schema_version: 10 ... }`,
+   immediately followed by the SELECT pass at .089–.253), so the version
+   field is structurally independent of record count. The on-store proof
+   does not involve records at all: `doctor --json` on store-full read
+   **13** before the exports (result 2) and reads **10** after them
+   (`evidence/doctor-after-exports.json`, committed) — the ordinary export
+   regressed the real store's own version, exit 0, nothing failed. Evidence: `evidence/manifest-full.json` (committed); raw `full-export.log` at
    `%TEMP%\r3d-schema-repro\` (excluded by `.gitignore`), decisive lines above.
 
 4. Doctor on a schemaless store reports `schema_version: null` with a
@@ -133,6 +146,35 @@ a subset ending at receipt(10), so they stamp 10 onto any store they touch.
 
 Plus preserved behaviour: the newer-export refusal (`export.rs`, manifest >
 NATIVE) must stay green.
+
+## Observation outside this gate — reported, NOT claimed as a defect
+
+While attempting the stronger record-carrying form of result 3, an
+unresolved visibility split was observed repeatedly on `store-full`:
+
+- a `source-add` row written through `lighting serve` (source_id
+  `d76a0114-4d52-4cde-b078-5cc09e687af4`, outcome `stored`, exit 0) is read
+  back by `source-show` through two independently fresh `serve` processes
+  (full content returned both times);
+- `lighting export` on the same store files, same binary, same
+  `StoreConfig::from_env()` — connect applies `use_ns`/`use_db`
+  unconditionally (connection.rs:86-89), and the service's own config log
+  and the export's kvs path both name store-full / lantern_keeper /
+  lighting_dev — reports `record_count: 0`; the export's
+  `SELECT * FROM source` executes without error (`surrealdb=trace`,
+  23:30:12.089Z) and returns empty;
+- no destructive SQL exists anywhere in the store crate (search for
+  `REMOVE TABLE`/`DELETE FROM`: zero hits), and a concurrent export fails
+  loudly with a file lock (os error 33), so two processes were never
+  reading different files at the same time.
+
+Honest status: mechanism NOT identified after sustained investigation.
+Recorded for SEPARATE TRIAGE — not claimed as a defect, not part of this
+gate. It does not weaken the gate evidence: the version regression is
+proven on-store by doctor (13 → 10) and by the trace, neither of which
+involves record visibility. The committed manifests' `record_count: 0` is
+therefore explained twice over: an empty store (results 1–2) and this
+unresolved split (the attempted result 3).
 
 ## Non-claims
 

@@ -1,0 +1,16 @@
+{
+  "database": "lighting_dev",
+  "database_connection": "connected",
+  "edition": "2024",
+  "endpoint": "ws://127.0.0.1:8000",
+  "expected_surrealdb": "4.0.1",
+  "health": "ok",
+  "lantern_version": "0.2.0",
+  "namespace": "lantern_keeper",
+  "rust_toolchain": "1.98.1",
+  "schema_version": 10,
+  "schema_version_expected": 11,
+  "server_version": "4.0.1",
+  "status": "WARNING",
+  "storage": "embedded-surrealkv"
+}
