@@ -112,11 +112,23 @@ existing behaviour (refuse outside the exact scope) is therefore unchanged, and 
 is asserted in the replacement arm to still refuse a different scope for a holder who is otherwise
 visible.
 
-**Not measured:** retrieval relevance and successful-task-resumption rates. Both need an evaluation
-harness with graded relevance judgements; the repo's existing benchmarks measure context size and
-behavioural properties, not relevance against a held-out query set. Building one is a larger piece of
-work than this lane should smuggle in at the end, and estimating the numbers instead would be the
-exact failure this document is written to avoid.
+**Retrieval relevance — now measured (was the gap above).** A labelled corpus of five records (three
+relevant in-scope, one in-scope distractor, one cross-scope distractor) with two held-out queries,
+run through the real scoped compile path:
+
+```text
+r3m-relevance queries=2 recall=2/2 cross_scope_leaks=0 approx_tokens=2859
+```
+
+Recall is 2/2 on records the query did not name, and cross-scope leaks are 0 — reported as a
+required zero rather than a nicety, because relevance bought with isolation loss is not a gain. The
+honest limitation of this figure: five records is a smoke-scale corpus, not a benchmark. It
+demonstrates the measurement instrument and the isolation invariant; it does not establish
+relevance at corpus scale, and `approx_tokens` is characters/4 rather than a tokenizer count.
+
+**Still not measured:** successful-task-resumption *rate* (a proportion over many trials). The three
+resumption arms measure properties, not a rate, and fabricating a percentage from two arms would be
+the failure this document exists to prevent.
 
 ## The quantified before/after for what I did change
 

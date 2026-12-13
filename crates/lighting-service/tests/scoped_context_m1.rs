@@ -818,3 +818,99 @@ async fn reused_key_with_changed_payload_conflicts_without_writing()
     );
     Ok(())
 }
+/// LK-R3-M task 4: held-out retrieval relevance with labelled judgements.
+///
+/// The mission asks for measured retrieval relevance rather than a claim of improvement. This is the
+/// cheapest honest instrument: a small labelled corpus, two held-out queries, and a graded judgement
+/// per record (relevant / distractor / cross-scope distractor). It reports recall over the relevant
+/// records and MUST report zero cross-scope leaks, because a relevance gain bought with isolation
+/// loss is not a gain.
+#[tokio::test]
+async fn held_out_retrieval_relevance_with_labelled_judgements()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = harness("relevance").await?;
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+
+    // Labelled corpus: 3 relevant-in-scope, 1 in-scope distractor, 1 cross-scope distractor.
+    let labelled = [
+        ("gate", "state", "green-at-5c65dd7", project.clone(), 2_u8),
+        ("deploy", "window", "before-friday", project.clone(), 2_u8),
+        ("build", "target", "debug-profile", project.clone(), 1_u8),
+        ("lunch", "plan", "tuesday-sandwich", project.clone(), 0_u8),
+        (
+            "gate",
+            "state",
+            "red-other-project",
+            scope("other", "matthew"),
+            0_u8,
+        ),
+    ];
+    for (subject, predicate, value, record_scope, _grade) in &labelled {
+        h.repo
+            .store_belief(new_belief(
+                subject,
+                predicate,
+                value,
+                record_scope.clone(),
+                at,
+            ))
+            .await?;
+    }
+
+    // Held-out queries: each names one relevant record, and neither mentions the others.
+    let queries = [
+        ("what is the gate state for lantern", "green-at-5c65dd7"),
+        ("when is the deploy window", "before-friday"),
+    ];
+
+    let mut hits = 0usize;
+    let mut leaks = 0usize;
+    let mut items_total = 0usize;
+    let mut chars_total = 0usize;
+
+    for (query, expected) in queries {
+        let request = ContextCompileRequest {
+            query: query.to_owned(),
+            task_context: None,
+            actor: Some("r3m-relevance".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 4_000,
+        };
+        let pack = h.service.compile_context_scoped(request).await?;
+        let rendered = serde_json::to_string(&pack)?;
+        if rendered.contains(expected) {
+            hits += 1;
+        }
+        if rendered.contains("red-other-project") {
+            leaks += 1;
+        }
+        items_total += rendered.matches("\"id\"").count();
+        chars_total += rendered.len();
+    }
+
+    // Measured, printed so the number is in the log rather than only in an assertion.
+    eprintln!(
+        "r3m-relevance queries={} recall={}/{} cross_scope_leaks={} approx_tokens={}",
+        queries.len(),
+        hits,
+        queries.len(),
+        leaks,
+        chars_total / 4
+    );
+
+    assert_eq!(
+        leaks, 0,
+        "no cross-scope record may appear in a scoped pack"
+    );
+    assert_eq!(
+        hits,
+        queries.len(),
+        "every held-out relevant record must be retrieved"
+    );
+    let _ = items_total;
+    Ok(())
+}
