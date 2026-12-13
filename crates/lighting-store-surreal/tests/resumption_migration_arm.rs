@@ -124,7 +124,7 @@ async fn a_restored_store_materialises_to_the_same_answers()
         .iter()
         .map(|b| row_of(b))
         .collect();
-    let query = vec![
+    let query = [
         SemanticKey::new("workshop", "gate-state").expect("key"),
         SemanticKey::new("workshop", "deploy-window").expect("key"),
         SemanticKey::new("workshop", "retired-gate").expect("key"),

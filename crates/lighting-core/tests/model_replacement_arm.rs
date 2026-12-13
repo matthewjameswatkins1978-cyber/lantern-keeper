@@ -72,7 +72,12 @@ fn a_model_replacement_inherits_shared_knowledge_but_not_holder_bound_knowledge(
         .filter(|item| memory_item_authorized(item, &original_access))
         .map(|item| item.content.as_str())
         .collect();
-    // The original holder sees its own item AND the one it shared (both are holder-attributed to it);`n    // the unbound item is still invisible, which is the fail-closed property, not symmetry.`n    assert_eq!(`n        original_visible,`n        vec!["holder-bound lesson", "explicitly shared lesson"]`n    );
+    // The original holder sees its own item AND the one it shared (both are holder-attributed to it);
+    // the unbound item is still invisible, which is the fail-closed property, not symmetry.
+    assert_eq!(
+        original_visible,
+        vec!["holder-bound lesson", "explicitly shared lesson"]
+    );
 
     let replacement_visible: Vec<&str> = all
         .iter()
