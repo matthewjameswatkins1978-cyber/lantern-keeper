@@ -337,3 +337,71 @@ async fn unknown_secret_is_refused_without_revealing_principals()
     let _ = std::fs::remove_dir_all(path);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_role_changes_produce_one_winner_and_one_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    use lighting_core::identity::PrincipalRole;
+
+    let (repository, _path) = repository("role-race").await?;
+    repository
+        .upsert_principal(&AccessPrincipal {
+            role: PrincipalRole::Ordinary,
+            id: principal_id("principal:race"),
+            state: PrincipalState::Active,
+            revision: 3,
+            updated_at: Utc::now(),
+        })
+        .await?;
+
+    // Two owners change the same principal's role from the same expected revision. The guarded
+    // UPDATE must let exactly one land: the other reports None, which means NOTHING was written.
+    // The previous route shape read, compared, then upserted, so both would have returned success
+    // on a lost update - and a lost update reported as success is worse than a conflict, because
+    // neither caller knows to retry.
+    let first = repository.clone();
+    let second = repository.clone();
+    let id = principal_id("principal:race");
+    let (a, b) = tokio::join!(
+        first.set_role_with_revision(&id, PrincipalRole::Steward, 3),
+        second.set_role_with_revision(&id, PrincipalRole::Owner, 3)
+    );
+
+    let wrote = [&a, &b].iter().filter(|r| matches!(r, Ok(Some(_)))).count();
+    let refused = [&a, &b].iter().filter(|r| matches!(r, Ok(None))).count();
+    assert_eq!(
+        wrote, 1,
+        "exactly one role change may land, got {a:?} / {b:?}"
+    );
+    assert_eq!(
+        refused, 1,
+        "the loser must be told the predicate failed, got {a:?} / {b:?}"
+    );
+
+    // Revision advances exactly once, and the stored role is the winner's role - not a blend, and
+    // not whichever write happened to finish last.
+    let stored = repository
+        .principal(&id)
+        .await?
+        .expect("principal survives");
+    assert_eq!(stored.revision, 4, "one increment, not two and not zero");
+    let winner_role = match (&a, &b) {
+        (Ok(Some(_)), _) => PrincipalRole::Steward,
+        (_, Ok(Some(_))) => PrincipalRole::Owner,
+        _ => panic!("no winner"),
+    };
+    assert_eq!(stored.role, winner_role);
+
+    // A stale expectation is refused without writing anything at all.
+    let stale = repository
+        .set_role_with_revision(&id, PrincipalRole::Ordinary, 3)
+        .await?;
+    assert_eq!(stale, None, "a stale revision must not write");
+    let after = repository.principal(&id).await?.expect("principal");
+    assert_eq!(
+        after.revision, 4,
+        "a refused change must not advance revision"
+    );
+    assert_eq!(after.role, winner_role);
+    Ok(())
+}

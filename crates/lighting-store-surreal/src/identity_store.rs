@@ -186,6 +186,44 @@ impl SurrealIdentityRepository {
         refuse_statements(&mut response, "upsert principal")
     }
 
+    /// Change a principal's role under a revision predicate, in ONE statement.
+    ///
+    /// `None` means the predicate failed and NOTHING was written. That distinction is the whole
+    /// point: the previous route shape read the principal, compared revisions in the handler, then
+    /// upserted, so two concurrent owner requests could both read revision 7, both pass, and both
+    /// report success on a lost update. A lost update reported as success is worse than a conflict,
+    /// because neither caller knows to retry.
+    ///
+    /// The guard is trustworthy here because Surreal returns the UPDATED ROWS: an empty result is
+    /// evidence that the predicate matched nothing, not a statement that silently "succeeded" —
+    /// which is exactly the trap that made an earlier CAS guard of mine meaningless.
+    pub async fn set_role_with_revision(
+        &self,
+        principal: &PrincipalId,
+        role: PrincipalRole,
+        expected_revision: u64,
+    ) -> Result<Option<u64>, SurrealIdentityError> {
+        let id = identity_record_key(&["principal", &principal.to_string()]);
+        let mut response = self
+            .store
+            .query(
+                "UPDATE type::record('access_principal', $id)
+                 SET role = $role, revision = revision + 1, updated_at = $now
+                 WHERE revision = $expected;",
+            )
+            .bind(("id", id))
+            .bind(("role", role.as_str().to_owned()))
+            .bind(("expected", expected_revision as i64))
+            .bind(("now", Utc::now()))
+            .await
+            .map_err(SurrealIdentityError::Query)?;
+        refuse_statements(&mut response, "set role")?;
+        let updated: Vec<Object> = response.take(0).map_err(SurrealIdentityError::Query)?;
+        match updated.first() {
+            None => Ok(None),
+            Some(row) => Ok(Some(int_field(row, "revision").unwrap_or(0).max(0) as u64)),
+        }
+    }
     pub async fn principal(
         &self,
         id: &PrincipalId,
