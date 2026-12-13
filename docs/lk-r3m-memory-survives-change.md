@@ -1,0 +1,114 @@
+# LK-R3-M — Memory That Survives Change: working receipt
+
+**Worker:** Mimo · **Branch:** `lk/r3m-memory-survives-change` · **Base:** PR #57 head `57498132`
+**Status:** in progress — two of four mission tasks have landed code; measurement is partial and
+said to be partial.
+
+This document is written against what has actually been run, not against what the design intends.
+Every number below is copied from a command output in this session; nothing is estimated.
+
+## What landed
+
+### 1. Claims are outside the Row input space (task 3, first step)
+
+`epistemic_claim` was classified `UnmappedContent`, which refuses reuse **globally**: any claim
+change made every cached belief answer unusable. That refusal was correct while the question
+"may a claim become a Row?" was undecided, and over-broad once the answer for this consumer was
+"never".
+
+The argument is structural rather than a preference:
+
+- `Row` is `(record_id, key, value, state: BeliefState)`.
+- The bridge builds rows exclusively from `belief` (`TableClass::Content` = `belief` alone).
+- `materialize` / `reuse` consume only `Row`.
+
+A claim change therefore cannot alter any answer this consumer can produce — the same argument that
+already keeps `memory_item` outside it.
+
+**The conservative half is preserved and load-bearing.** A consumer that *does* map claims to Rows
+(stance/polarity → `BeliefState` is a cognitive decision, not a persistence one) must reclassify
+`epistemic_claim` as `Content` for itself, exactly as a soft-memory facade must reclassify
+`memory_item`. `TableClass::UnmappedContent` remains in the enum for that case rather than being
+retired to make the change tidy.
+
+Commit `1713f466`. Tests: `invalidation_bridge` **11/11** (was 9).
+
+### 2. Lessons record the circumstances they were verified under (task 1, first step)
+
+`LessonApplicability` gains `verified_under: Option<VerifiedUnder>` — the facts declared when the
+outcome was verified — and `assess` gains `NeedsReviewReason::EnvironmentFactGone`.
+
+Three properties, each deliberate:
+
+- **It can only downgrade.** The check runs immediately before the final `Applicable` return, so a
+  lesson that does not match the task still reports `NoCueMatch` rather than a misleading
+  "circumstances changed".
+- **It is a review verdict, not a rejection.** Absence of a declaration is not proof the fact is
+  false; the task may have stopped declaring something it still satisfies.
+- **It never asserts a fact is false.** Same rule as the rest of the module: no invented lineage, no
+  inferred holder.
+
+`verified_under` is serde-defaulted, so existing records keep their meaning: absent means *no drift
+claim* — unknown, not "unchanged".
+
+Commit `aff2efd`. Tests: `adaptive_lesson` **19/19** (was 16).
+
+## Measured evidence (copied from run output)
+
+| Check | Result |
+|---|---|
+| `invalidation_bridge` | 11 passed |
+| `adaptive_lesson` (lighting-core lib) | 19 passed |
+| `ew6_applicability_wiring` | 1 passed |
+| `adaptive_lesson_transfer` | 3 passed |
+| workspace `cargo check --all-targets` | clean |
+
+Resumption-versus-handover, reusing the existing `ew6_heldout_resumption` harness rather than
+writing a second benchmark:
+
+```text
+ew6-heldout armA_frozen_handover tokens=1896 asserts_retired_values=2
+ew6-heldout scoped_envelope     tokens=382  ratio=4.96 verified_items=4
+                                 stale_reported=2 prerequisites=1 next_actions=1 scope_safe=true
+```
+
+Read plainly: the frozen handover is **4.96× larger** and, after the world changed, still
+**asserts two retired values as current** — it fails on truth, not on size. The bounded envelope is
+smaller *and* reports the two stale items explicitly instead of asserting them.
+
+## What did not improve, and what it cost
+
+- **Task 4 (memory efficiency: retrieval relevance, context consumption, unnecessary reads) has not
+  started.** No number is claimed for it.
+- **Task 3's second half is not measured end-to-end.** Claim churn no longer refuses, but I have not
+  measured a cache-reuse scenario through the bridge with a real claim-only diff at the service
+  level; the evidence is classification-level plus one bridge test.
+- **Cost of the changes:** one new optional field on `LessonApplicability` (7 construction sites
+  updated), one new enum variant, and a reclassification. No schema change, no persistence change,
+  no authority change. `UnmappedContent` is now unused by any table, which is a fact worth noticing
+  rather than a defect.
+
+## Unexpected discoveries
+
+1. **Placing the drift check "logically" was wrong.** My first attempt put it before the prerequisite
+   checks; my own unrelated-task test then failed, because the lesson reported
+   `EnvironmentFactGone` when the true answer was `NoCueMatch`. A conservative-sounding check in the
+   wrong position produces a *misleading* reason, which is worse than a coarse one — it sends the
+   reader to the wrong fix.
+2. **A drift guard over the whole known surface is cheap and worth having.** 28 tables are asserted
+   not to be parked in `UnmappedContent`; without that, a future table can silently land where it
+   refuses reuse globally and shows up only as a slowdown nobody investigates.
+3. **My editing was the least reliable part of the work.** `adaptive_lesson.rs` was corrupted twice
+   during this mission — a blind text replace landed the check inside `validate()` where no
+   `context` exists, and a line-move script inserted it at the top of the file when its anchor
+   search failed. Both times the file was restored and the edit redone rather than patched, so the
+   committed state contains no half-applied change. Recorded because it affected how much of the
+   session produced verified work.
+
+## Next, in order
+
+1. Task 4 measurement reusing existing harnesses (candidate: `lanternbench`, `ew6_resumption_fixture`)
+   before writing anything new.
+2. End-to-end measurement of claim-churn reuse through the bridge at service level.
+3. Task 2 extension: model replacement and migration-between-persistence as additional arms of the
+   same held-out comparison, since the harness already seeds two isolated stores.
