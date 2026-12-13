@@ -50,6 +50,8 @@ Hosted CI (PR #57): both rust runs green at `9d79218` (fmt/check/clippy/test/pyt
 - **#26 (LK-CHAT-001 OAuth):** keep open/draft as the read-only ChatGPT candidate; not part of #57; deployment remains owner-provisioned.
 - **#57:** the single integration candidate. Recommend Lucy review → merge when satisfied; no other integration PR should merge ahead of it.
 
+Evidence recording note: a Lantern Keeper shared-memory save of this receipt was attempted by Ember's credential and refused (orbidden: credential lacks write permission for this scope, project=lantern) — the durable record is this repo document + PR #57, not a Lantern note. No permission was changed to work around it.
+
 ## Environment note
 
 D: filled to 0 GB mid-closeout (accumulated `target/` caches: lantern-keeper 153GB cleaned with owner consent, others noted). Link failures `0xffffffff/1318/1140` correlate with concurrent linkers/disk pressure; `-j1` sequential linking is the reliable local mode. DeepSeek pruned his own 118GB cache similarly.
