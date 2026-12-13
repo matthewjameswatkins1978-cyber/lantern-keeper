@@ -470,3 +470,73 @@ async fn an_expired_join_is_settled_by_the_sweep_and_releases_its_slot() {
             .is_ok()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_approvals_produce_exactly_one_winner() {
+    let (join, identity) = repository().await;
+    join.open(&request("req-race", "agent:muse"), "intent:race")
+        .await
+        .expect("opens");
+
+    let grants = vec![grant(true)];
+    let fingerprint = credential_fingerprint("synthetic-bearer-race").expect("fingerprint");
+
+    // Two stewards approve the SAME request at the SAME revision. The CAS row is unique on
+    // (request, revision), so exactly one commit may land; the other must be refused rather than
+    // silently applied. This is the concurrency claim the atomic transaction exists for, measured
+    // instead of asserted.
+    let plan_a = ProvisionPlan {
+        request_id: "req-race",
+        expected_revision: 0,
+        principal_id: "principal:muse",
+        credential_fingerprint: &fingerprint,
+        grants: &grants,
+        actor: "principal:lucy",
+        idempotency_key: "key-race-a",
+        intent_hash: "intent:race",
+        now_secs: Utc::now().timestamp(),
+    };
+    let plan_b = ProvisionPlan {
+        actor: "principal:owner",
+        idempotency_key: "key-race-b",
+        ..plan_a.clone()
+    };
+
+    let (first, second) = tokio::join!(join.approve(&plan_a), join.approve(&plan_b));
+
+    let winners = [&first, &second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    let conflicts = [&first, &second]
+        .iter()
+        .filter(|result| matches!(result, Err(JoinStoreError::Conflict { .. })))
+        .count();
+
+    assert_eq!(
+        winners, 1,
+        "exactly one concurrent approval may commit, got {first:?} / {second:?}"
+    );
+    assert_eq!(
+        conflicts, 1,
+        "the losing approval must be refused with a conflict, got {first:?} / {second:?}"
+    );
+
+    // And the store agrees: one principal, one credential binding, one grant, one join row.
+    assert_eq!(identity.principals().await.expect("lists").len(), 1);
+    assert_eq!(
+        identity
+            .grants_for(&PrincipalId::new("principal:muse").expect("id"))
+            .await
+            .expect("lists")
+            .len(),
+        1
+    );
+    let (_, row) = join
+        .request("req-race")
+        .await
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(row.state, JoinState::Approved);
+    assert_eq!(row.revision, 1, "the join advances exactly once");
+}
