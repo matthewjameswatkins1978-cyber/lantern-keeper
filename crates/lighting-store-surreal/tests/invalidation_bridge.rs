@@ -22,7 +22,9 @@ use lighting_core::{
     Belief, BeliefId, ChangeBatch, EpistemicRepository, GroupAnswer, NewBelief, QueryStamp, Row,
     Scope, SemanticKey, TrustClass, full_recompute, materialize, reuse,
 };
-use lighting_store_surreal::invalidation_bridge::{BridgeError, GlobalRefusal, bridge};
+use lighting_store_surreal::invalidation_bridge::{
+    BridgeError, GlobalRefusal, TableClass, bridge, classify,
+};
 use lighting_store_surreal::{
     ChangeSet, StoreConfig, SurrealEpistemicRepository, SurrealLedgerRepository,
     SurrealMemoryPathRepository, SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
@@ -325,7 +327,14 @@ async fn unknown_family_refuses_rather_than_passing_through() {
 }
 
 #[tokio::test]
-async fn claim_family_refuses_until_row_semantics_are_settled() {
+async fn claim_churn_no_longer_refuses_because_it_cannot_change_a_row() {
+    // This test used to assert a GLOBAL refusal. The refusal was correct while "may a claim become
+    // a Row?" was undecided; it became over-broad once the answer for this consumer was "never",
+    // because a claim-only diff made every cached belief answer unusable for no measured reason.
+    //
+    // The evidence is structural rather than a preference: `Row` is (record_id, key, value,
+    // BeliefState) and the bridge builds rows only from `belief`. A claim change cannot alter any
+    // answer `materialize`/`reuse` can produce.
     let changes = synthetic_change_set(
         BTreeMap::from([(
             "epistemic_claim".to_owned(),
@@ -333,15 +342,84 @@ async fn claim_family_refuses_until_row_semantics_are_settled() {
         )]),
         false,
     );
-    let refusals = refusal_of(&changes)
-        .await
-        .expect("unmapped content is a refusal");
-    assert_eq!(
-        refusals,
-        vec![GlobalRefusal::UnmappedContent {
-            table: "epistemic_claim".to_owned()
-        }]
+    let stamp = stamp(&changes.from);
+    let outcome = bridge(
+        &changes,
+        Path::new("/nonexistent-claim-from"),
+        Path::new("/nonexistent-claim-to"),
+        &stamp,
+    )
+    .await
+    .expect("a claim-only diff is not an error");
+    assert!(
+        outcome.refusals.is_empty(),
+        "a claim-only diff must not refuse globally, got {:?}",
+        outcome.refusals
     );
+    assert!(
+        outcome.batches.is_empty(),
+        "a claim-only diff produces no belief edits, got {:?}",
+        outcome.batches
+    );
+}
+
+#[test]
+fn claim_and_belief_are_classified_differently_and_deliberately() {
+    // The distinction is the whole point: only a table that can change a Row may be Content.
+    assert_eq!(classify("belief"), Some(TableClass::Content));
+    assert_eq!(classify("epistemic_claim"), Some(TableClass::NonEpistemic));
+    // A claim-as-Row consumer must reclassify for itself; the class remains available for it and
+    // for any future content table whose significance is genuinely unsettled.
+    assert!(matches!(
+        TableClass::UnmappedContent,
+        TableClass::UnmappedContent
+    ));
+}
+
+#[test]
+fn no_current_table_is_unmapped() {
+    // Drift guard. If a future export table is added and silently classified as unmapped content,
+    // reuse refuses globally and nobody notices except through a slowdown. If UnmappedContent is
+    // retired from the enum without this test being updated, that is a deliberate decision and
+    // should fail here rather than pass silently.
+    let known = [
+        "belief",
+        "epistemic_claim",
+        "authority_grant",
+        "authority_revocation",
+        "access_principal",
+        "access_credential",
+        "access_grant",
+        "predicate_definition",
+        "dimension_definition",
+        "source",
+        "episode",
+        "marker",
+        "ledger_event",
+        "receipt",
+        "project",
+        "episode_project_relation",
+        "episode_marker_relation",
+        "belief_revision",
+        "memory_item",
+        "memory_relation",
+        "trace",
+        "proposal",
+        "context_pack",
+        "correction_idempotency",
+        "bounded_receipt",
+        "bounded_cas",
+        "bridge_intent",
+        "memory",
+    ];
+    for table in known {
+        let class = classify(table).unwrap_or_else(|| panic!("{table} must be classified"));
+        assert_ne!(
+            class,
+            TableClass::UnmappedContent,
+            "{table} is classified as unmapped content; if that is intended, say so here"
+        );
+    }
 }
 
 #[tokio::test]
