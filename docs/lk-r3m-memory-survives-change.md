@@ -114,14 +114,30 @@ exist, not a speed-up, and it is stated as such.
   recomputation (`claim_only_change_reuses_without_rematerialisation`). What is still missing is a
   fixture that writes real claim records into two snapshots — the claim write API is outside this
   fixture, and I have said so in the test rather than implying a stronger fixture than exists.
-- **Task 2 has two arms, not four.** Frozen handover versus bounded resumption is measured (above), and
-  so is migration between persistence environments
-  (`resumption_migration_arm::a_restored_store_materialises_to_the_same_answers`, 1/1): export → restore
+- **Task 2 has three arms, not four.** Measured: frozen handover versus bounded resumption (above);
+  migration between persistence environments
+  (`resumption_migration_arm::a_restored_store_materialises_to_the_same_answers`, 1/1 — export → restore
   into a fresh store → identical materialised answers, with scope and belief state asserted to survive
-  the round trip and a superseded belief asserted absent from the materialised answer. **Model
-  replacement and unexpected interruption as separate arms remain unmeasured here** — interruption has
-  separate drills in the store lane (`abrupt_termination`, `restore_interruption`), but they are not
-  composed into this comparison.
+  and a superseded belief asserted absent); and model replacement
+  (`model_replacement_arm`, 2/2). **Unexpected interruption is still not composed into this
+  comparison** — the interruption drills exist in the store lane (`abrupt_termination`,
+  `restore_interruption`) but comparing them against a frozen handover was never done, which is a
+  different claim from "interruption is untested".
+
+### Model replacement: the measured answer is a loss
+
+A replacement agent inherits **1 of 3** knowledge classes in the fixture:
+
+| Knowledge class | Available to a replacement agent |
+|---|---|
+| Holder-bound lesson | **No** — belongs to its holder; needs explicit re-binding or re-teaching |
+| Explicitly shared lesson (`visible_to_holders`) | Yes |
+| Lesson with no holder and no visibility list | **No** — fails closed; no holder is inferred |
+
+A second test asserts the tempting fix is not taken: the same holder in a different **scope** is still
+refused, so replacement cannot be made seamless by widening visibility. This arm measures a boundary
+rather than a capability, which is the honest result: a benchmark reporting "continuity preserved"
+by relaxing isolation would have broken the constraint this mission forbids weakening.
 - **Cost of the changes:** one new optional field on `LessonApplicability` (7 construction sites
   updated), one new enum variant, and a reclassification. No schema change, no persistence change,
   no authority change. `UnmappedContent` is now unused by any table, which is a fact worth noticing
