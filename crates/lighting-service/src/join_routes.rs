@@ -776,8 +776,11 @@ pub async fn change_role(
             );
         }
     };
-    let mut target = match identity.repository().principal(&target_id).await {
-        Ok(Some(principal)) => principal,
+    // Existence read only (404 for unknown ids). The revision guard is the
+    // store's single guarded UPDATE — no read-then-compare in the handler:
+    // a compare before an unguarded upsert loses concurrent increments.
+    match identity.repository().principal(&target_id).await {
+        Ok(Some(_)) => {}
         Ok(None) => {
             return error(
                 StatusCode::NOT_FOUND,
@@ -792,29 +795,44 @@ pub async fn change_role(
                 "identity store unavailable",
             );
         }
-    };
-    if target.revision != expected_revision {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": {
-                "code": "join_revision_conflict",
-                "message": format!("expected revision {expected_revision}, live revision is {}", target.revision),
-                "live_revision": target.revision,
-            }})),
-        );
     }
-    target.role = new_role;
-    target.revision += 1;
-    target.updated_at = Utc::now();
-    match identity.repository().upsert_principal(&target).await {
-        Ok(()) => (
+    match identity
+        .repository()
+        .set_role_with_revision(&target_id, new_role, expected_revision)
+        .await
+    {
+        Ok(Some(revision)) => (
             StatusCode::OK,
             Json(serde_json::json!({
-                "principal": target.id.to_string(),
-                "role": target.role.as_str(),
-                "revision": target.revision,
+                "principal": target_id.to_string(),
+                "role": new_role.as_str(),
+                "revision": revision,
             })),
         ),
+        Ok(None) => {
+            // Nothing was written; reread for the live revision (or 404 if
+            // the principal vanished between the existence read and now).
+            match identity.repository().principal(&target_id).await {
+                Ok(Some(live)) => (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": {
+                        "code": "join_revision_conflict",
+                        "message": format!("expected revision {expected_revision}, live revision is {}", live.revision),
+                        "live_revision": live.revision,
+                    }})),
+                ),
+                Ok(None) => error(
+                    StatusCode::NOT_FOUND,
+                    "join_principal_not_found",
+                    &format!("principal {principal_id} not found"),
+                ),
+                Err(_) => error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity_unavailable",
+                    "identity store unavailable",
+                ),
+            }
+        }
         Err(_) => error(
             StatusCode::SERVICE_UNAVAILABLE,
             "identity_unavailable",
