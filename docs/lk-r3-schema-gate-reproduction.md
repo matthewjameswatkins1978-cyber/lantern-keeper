@@ -176,6 +176,33 @@ involves record visibility. The committed manifests' `record_count: 0` is
 therefore explained twice over: an empty store (results 1–2) and this
 unresolved split (the attempted result 3).
 
+Three hypotheses eliminated (the integration owner's, tested — readers
+inherit what was ruled out, not just what was found):
+
+1. **Environment/namespace mismatch**: `doctor` run in the same shell as the
+   export prints `namespace=lantern_keeper`, `database=lighting_dev` —
+   identical to the service's own config log; `use_ns`/`use_db` exist in
+   exactly one place workspace-wide (connection.rs:86-89, unconditional).
+2. **Flush/durability visibility**: a second source row (source_id
+   `e4afbc0b-1f27-4459-b57e-f5f5b9b3f045`, outcome `stored`) was added
+   through the service, left 15 seconds with the service alive, then shut
+   down — export still reported `record_count: 0`. Experiment limit stated
+   honestly: `taskkill` refuses non-force termination for this console app,
+   so a graceful shutdown was unobtainable on this host. Additionally both
+   processes build the identical `surrealkv://...?versioned=true&sync=every`
+   endpoint from the same `connect()` code, so the sync mode cannot differ
+   between entry points, and fresh serve processes read BOTH rows back
+   afterwards (physically present and flushed).
+3. **Path/sibling-directory**: a concurrent export fails on the same lock
+   file (os error 33), proving both processes resolve identical paths.
+
+Working/failing matrix: repository-write → in-process export WORKS (3×
+identical hashes); restore-subprocess → export WORKS (`ember_cli_journey`
+green locally, 1/1, 5.85s); service-write → fresh-serve `source-show` WORKS
+(two rows, two independent fresh processes); service-write → export-read
+FAILS (repeatedly, SELECT executes clean, returns empty). Mechanism remains
+unidentified after three hypotheses eliminated — hence separate triage.
+
 ## Non-claims
 
 - No fix is present in this commit; this document is the pre-fix evidence.
