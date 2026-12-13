@@ -95,6 +95,7 @@ fn request(query: &str) -> ContextCompileRequest {
         intent: None,
         item_budget: 64,
         token_budget: 4_000,
+        task_context: None,
     }
 }
 
@@ -198,6 +199,7 @@ async fn seed() -> Result<EpistemicService, Box<dyn std::error::Error>> {
                 scope: None,
                 visible_to_holders: Vec::new(),
                 salience: item["salience"].as_f64().unwrap_or(0.5) as f32,
+                lesson_applicability: None,
             })
             .await?;
     }
@@ -242,6 +244,7 @@ async fn seed() -> Result<EpistemicService, Box<dyn std::error::Error>> {
                 scope: None,
                 visible_to_holders: Vec::new(),
                 salience: 0.4,
+                lesson_applicability: None,
             })
             .await?;
     }
@@ -290,6 +293,7 @@ async fn seed_orientation_extras(
                 scope: None,
                 visible_to_holders: Vec::new(),
                 salience: 0.7,
+                lesson_applicability: None,
             })
             .await?;
     }

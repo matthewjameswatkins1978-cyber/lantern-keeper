@@ -129,6 +129,7 @@ fn compile_request(query: &str) -> ContextCompileRequest {
         intent: None,
         item_budget: 32,
         token_budget: 4_096,
+        task_context: None,
     }
 }
 

@@ -186,6 +186,7 @@ async fn remember_rejected(
             scope: None,
             visible_to_holders: Vec::new(),
             salience: 0.7,
+            lesson_applicability: None,
         })
         .await?;
     Ok(())
@@ -200,6 +201,7 @@ fn compile_request(query: &str) -> ContextCompileRequest {
         intent: None,
         item_budget: 32,
         token_budget: 4_096,
+        task_context: None,
     }
 }
 
