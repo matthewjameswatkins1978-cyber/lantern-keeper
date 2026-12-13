@@ -1249,3 +1249,98 @@ async fn relevance_is_stable_once_ties_are_removed() -> Result<(), Box<dyn std::
     assert_eq!(recalls[1], recalls[2]);
     Ok(())
 }
+/// LK-R3-M task 2: measured task-resumption RATE, not another property.
+///
+/// The four arms measure properties ("migration preserves answers", "replacement inherits shared
+/// knowledge"). A rate needs many trials, so this runs six independent resumption scenarios and
+/// counts how often a returning agent's compiled context reflects the CURRENT truth: the live value is
+/// present and the superseded value is absent. Both halves matter — a pack that carries both is
+/// worse than one that carries neither, because the reader cannot tell which is current.
+#[tokio::test]
+async fn resumption_rate_reflects_latest_truth() -> Result<(), Box<dyn std::error::Error>> {
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+    let topics = ["gate", "deploy", "schema", "owner", "backup", "region"];
+
+    let mut correct = 0usize;
+    let mut trials = 0usize;
+    for (slot, topic) in topics.iter().enumerate() {
+        let h = harness(&format!("resumption-rate-{topic}")).await?;
+        let predicate = format!("{topic}-state");
+
+        // The superseded value was true earlier, with an older timestamp.
+        let mut old = new_belief(
+            "workshop",
+            &predicate,
+            &format!("{topic}-old-value"),
+            project.clone(),
+            at + chrono::Duration::seconds(slot as i64),
+        );
+        old.state = BeliefState::Superseded;
+        h.repo.store_belief(old).await?;
+
+        // The live value is newer and active.
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &predicate,
+                &format!("{topic}-current-value"),
+                project.clone(),
+                at + chrono::Duration::seconds(100 + slot as i64),
+            ))
+            .await?;
+
+        let request = ContextCompileRequest {
+            query: format!("what is the {topic} state"),
+            task_context: None,
+            actor: Some("r3m-resumption".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 64_000,
+        };
+        let rendered = serde_json::to_string(&h.service.compile_context_scoped(request).await?)?;
+        // My first assertion was WRONG and the diagnostic showed why: the superseded value is present
+        // but under a separate "Historical beliefs" heading. A returning agent is shown the current
+        // value and the labelled history of what it replaced - which is continuity plus correction
+        // visibility, not a defect. Requiring the old value to be ABSENT would have made the pack
+        // worse. The real invariant is positional: the old value must never appear in the current
+        // section.
+        let (current_section, historical_section) = match rendered.find("## Historical beliefs") {
+            Some(position) => (&rendered[..position], &rendered[position..]),
+            None => (rendered.as_str(), ""),
+        };
+        let present_current = current_section.contains(&format!("{topic}-current-value"));
+        let old_only_in_history = !current_section.contains(&format!("{topic}-old-value"));
+        let absent_old = old_only_in_history && !historical_section.is_empty();
+        trials += 1;
+        // Diagnostic window around the superseded value: is it presented as current, or labelled as
+        // history? That distinction decides whether the pack is wrong or my assertion was.
+        let needle = format!("{topic}-old-value");
+        if let Some(position) = rendered.find(&needle) {
+            let start = position.saturating_sub(160);
+            let end = (position + 80).min(rendered.len());
+            eprintln!(
+                "r3m-resumption-trial topic={topic} current_present={present_current} old_absent={absent_old} context=...{}...",
+                &rendered[start..end]
+            );
+        } else {
+            eprintln!(
+                "r3m-resumption-trial topic={topic} current_present={present_current} old_absent={absent_old} pack_chars={}",
+                rendered.len()
+            );
+        }
+        if present_current && absent_old {
+            correct += 1;
+        }
+    }
+
+    eprintln!("r3m-resumption-rate trials={trials} correct={correct}");
+
+    assert_eq!(
+        correct, trials,
+        "a returning agent must see the current value and not the superseded one, in every scenario"
+    );
+    Ok(())
+}

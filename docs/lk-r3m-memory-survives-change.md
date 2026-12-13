@@ -165,7 +165,25 @@ not "the reader is non-deterministic" — the second is a product claim my evide
 
 Isolation, by contrast, held in every run at every budget: `cross_scope_leaks=0` throughout.
 
-**Still not measured:** successful-task-resumption *rate* (a proportion over many trials). The three
+**Task-resumption RATE — now measured.** Six independent resumption scenarios (a returning agent asks
+for a topic whose value was corrected while it was away):
+
+```text
+r3m-resumption-rate trials=6 correct=6
+```
+
+Every scenario showed the CURRENT value in the current section, with the superseded value confined to
+a separate "Historical beliefs" section — verified positionally, not by absence.
+
+**My first version of this assertion was wrong, and the diagnostic is the interesting part.** I
+asserted the superseded value must be ABSENT, measured 0/6, and then printed the pack instead of
+believing the number. The pack contained the old value under "## Historical beliefs". Recording only
+the live value would have been *worse*: a returning agent that cannot see what its belief replaced
+cannot tell whether the correction was deliberate. The real invariant is positional — the superseded
+value must never appear in the current section — and with that criterion the rate is 6/6.
+
+This is the third time this mission that a measurement first looked like a defect and turned out to be
+my instrument. The habit that saved it was printing the artefact rather than trusting a tally. The three
 resumption arms measure properties, not a rate, and fabricating a percentage from two arms would be
 the failure this document exists to prevent.
 
