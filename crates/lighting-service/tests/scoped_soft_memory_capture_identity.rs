@@ -111,6 +111,7 @@ async fn capture_content(
             transmitter_actor_id: None,
             holder_actor_id: Some(holder.to_owned()),
             scope,
+            lesson_applicability: None,
             visible_to_holders: visible_to_holders
                 .iter()
                 .map(|holder| (*holder).to_owned())
@@ -139,6 +140,7 @@ async fn capture_unbound(
             holder_actor_id: None,
             scope: None,
             visible_to_holders: Vec::new(),
+            lesson_applicability: None,
             salience: 0.7,
         })
         .await

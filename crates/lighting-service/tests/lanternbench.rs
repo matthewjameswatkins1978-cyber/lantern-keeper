@@ -175,6 +175,7 @@ async fn lanternbench_context_partitions_perspectives_and_legacy_state()
     let pack = service
         .compile_context(ContextCompileRequest {
             query: "editor Zed Helix bounded imported".to_owned(),
+            task_context: None,
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
             scope: BTreeMap::from([(String::from("os"), String::from("mac"))]),
@@ -309,6 +310,7 @@ async fn lanternbench_history_soft_recall_stale_suppression_and_budget()
     let memory = service
         .remember_soft(MemoryItemRequest {
             kind: MemoryItemKind::Idea,
+            lesson_applicability: None,
             content: "the blind drummer game idea".to_owned(),
             source_id: None,
             episode_id: None,
@@ -329,6 +331,7 @@ async fn lanternbench_history_soft_recall_stale_suppression_and_budget()
             scope: BTreeMap::from([(String::from("os"), String::from("macos"))]),
             intent: None,
             item_budget: 10,
+            task_context: None,
             token_budget: 2048,
         })
         .await?;
@@ -344,6 +347,7 @@ async fn lanternbench_history_soft_recall_stale_suppression_and_budget()
     let history_pack = service
         .compile_context(ContextCompileRequest {
             query: "Didn't Matthew used to use VS Code?".to_owned(),
+            task_context: None,
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
             scope: BTreeMap::from([(String::from("os"), String::from("macos"))]),
@@ -366,6 +370,7 @@ async fn lanternbench_history_soft_recall_stale_suppression_and_budget()
     let soft_pack = service
         .compile_context(ContextCompileRequest {
             query: "What was that blind drummer idea?".to_owned(),
+            task_context: None,
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
             scope: BTreeMap::new(),
@@ -477,6 +482,7 @@ async fn lanternbench_correction_trace_and_zombie_severance()
             scope: BTreeMap::from([(String::from("os"), String::from("macos"))]),
             intent: None,
             item_budget: 5,
+            task_context: None,
             token_budget: 2048,
         })
         .await?;

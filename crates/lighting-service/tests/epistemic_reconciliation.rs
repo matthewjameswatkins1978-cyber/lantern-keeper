@@ -154,6 +154,7 @@ async fn claim_reconciliation_persists_history_and_lineage()
     let historical_pack = service
         .compile_context(ContextCompileRequest {
             query: "Zed editor".to_owned(),
+            task_context: None,
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
             scope: BTreeMap::from([(String::from("os"), String::from("macos"))]),
@@ -187,6 +188,7 @@ async fn claim_reconciliation_persists_history_and_lineage()
     let current_pack = service
         .compile_context(ContextCompileRequest {
             query: "What editor does Matthew use on Mac?".to_owned(),
+            task_context: None,
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
             scope: BTreeMap::from([(String::from("os"), String::from("macos"))]),
@@ -388,6 +390,7 @@ async fn context_compiler_returns_bounded_typed_pack_and_persists_it()
     let memory = service
         .remember_soft(MemoryItemRequest {
             kind: MemoryItemKind::CreativeSeed,
+            lesson_applicability: None,
             content: "An odd idea about ants playing strategy games".to_owned(),
             source_id: None,
             episode_id: None,
@@ -405,6 +408,7 @@ async fn context_compiler_returns_bounded_typed_pack_and_persists_it()
             query: "preferred editor ants games".to_owned(),
             actor: Some("lucy".to_owned()),
             project_hints: Vec::new(),
+            task_context: None,
             scope: BTreeMap::from([(String::from("os"), String::from("Mac"))]),
             intent: Some("retrieve useful context".to_owned()),
             item_budget: 2,
@@ -441,6 +445,7 @@ async fn context_compiler_returns_bounded_typed_pack_and_persists_it()
             query: "preferred editor ants games".to_owned(),
             actor: Some("lucy".to_owned()),
             project_hints: vec!["lantern".to_owned()],
+            task_context: None,
             scope: BTreeMap::from([(String::from("os"), String::from("Mac"))]),
             intent: None,
             item_budget: 10,
