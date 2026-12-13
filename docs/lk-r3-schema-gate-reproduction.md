@@ -186,15 +186,22 @@ inherit what was ruled out, not just what was found):
 2. **Flush/durability visibility**: a second source row (source_id
    `e4afbc0b-1f27-4459-b57e-f5f5b9b3f045`, outcome `stored`) was added
    through the service, left 15 seconds with the service alive, then shut
-   down — export still reported `record_count: 0`. Experiment limit stated
-   honestly: `taskkill` refuses non-force termination for this console app,
-   so a graceful shutdown was unobtainable on this host. Additionally both
+   down — export still reported `record_count: 0`. This hypothesis is
+   refuted WITHIN HOST LIMITS, not outright: the clean-shutdown axis itself
+   remains UNTESTED on this host (`taskkill` refuses non-force termination
+   for this console app, so graceful shutdown was unobtainable) — a future
+   reader must not infer that axis was tested and passed. Additionally both
    processes build the identical `surrealkv://...?versioned=true&sync=every`
    endpoint from the same `connect()` code, so the sync mode cannot differ
    between entry points, and fresh serve processes read BOTH rows back
    afterwards (physically present and flushed).
 3. **Path/sibling-directory**: a concurrent export fails on the same lock
    file (os error 33), proving both processes resolve identical paths.
+
+Surviving candidate space for the dispatch owner (a code-shape question,
+not surreal internals): how the export's read ENUMERATES or NAMES what it
+selects — table list versus actual table name, a record-key prefix filter,
+or a second read handle created before `use_ns`/`use_db` is applied.
 
 Working/failing matrix: repository-write → in-process export WORKS (3×
 identical hashes); restore-subprocess → export WORKS (`ember_cli_journey`
