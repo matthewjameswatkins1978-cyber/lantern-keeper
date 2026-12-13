@@ -795,6 +795,12 @@ async fn serve() -> anyhow::Result<()> {
         Arc::clone(&mp_repo),
     )
     .with_identity(identity_service);
+    let join_repository =
+        lighting_store_surreal::knockknock_store::SurrealJoinRepository::new(store.clone());
+    join_repository
+        .migrate()
+        .await
+        .context("failed to initialise the join admission schema")?;
     let tethers_client = match TethersEngineClient::from_env() {
         Ok(client) => Some(client),
         Err(TethersEngineError::MissingEnginePath) => None,
@@ -817,6 +823,7 @@ async fn serve() -> anyhow::Result<()> {
         bridge_intent_service: Some(bridge_intent_service),
         ledger_service: Some(ledger_service),
         epistemic_service: Some(epistemic_service),
+        join_repository: Some(join_repository),
         authority_service: Some(authority_service),
         dreamer_service: std::env::var("NEBIUS_API_KEY")
             .ok()

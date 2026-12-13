@@ -175,6 +175,23 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::post(epistemic_routes::compile_context),
                 )
                 .route(
+                    "/api/v1/joins",
+                    axum::routing::post(crate::join_routes::open_join)
+                        .get(crate::join_routes::list_joins),
+                )
+                .route(
+                    "/api/v1/joins/{request_id}",
+                    axum::routing::get(crate::join_routes::get_join),
+                )
+                .route(
+                    "/api/v1/joins/{request_id}/decide",
+                    axum::routing::post(crate::join_routes::decide_join),
+                )
+                .route(
+                    "/api/v1/principals/{principal_id}/role",
+                    axum::routing::post(crate::join_routes::change_role),
+                )
+                .route(
                     "/api/v1/foreman/queue",
                     axum::routing::get(epistemic_routes::foreman_queue),
                 )

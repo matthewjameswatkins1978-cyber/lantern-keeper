@@ -313,6 +313,25 @@ impl SurrealJoinRepository {
         rows.into_iter().next().map(decode_join).transpose()
     }
 
+    /// List joins, oldest first, bounded. Admission records only — authority
+    /// is never read from these rows (see module docs); this exists so a
+    /// steward can see what is pending.
+    pub async fn list_requests(&self, limit: usize) -> Result<Vec<JoinRequest>, JoinStoreError> {
+        let limit = (limit as i64).clamp(1, 200);
+        let rows: Vec<Object> = self
+            .store
+            .query("SELECT * FROM join_request ORDER BY created_at ASC, request ASC LIMIT $limit")
+            .bind(("limit", limit))
+            .await
+            .map_err(query)?
+            .take(0)
+            .map_err(query)?;
+        rows.into_iter()
+            .map(decode_join)
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| rows.into_iter().map(|(_, join)| join).collect())
+    }
+
     /// Approve a pending join and provision its access in one transaction.
     ///
     /// The transaction is the unit of meaning: a caller may claim "approved and provisioned" only

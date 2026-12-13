@@ -14,6 +14,7 @@ use crate::project_ops::ProjectService;
 use crate::project_retrieval_ops::ProjectRetrievalService;
 use crate::source_ops::SourceService;
 use crate::tethers_engine_client::TethersEngineClient;
+use lighting_store_surreal::knockknock_store::SurrealJoinRepository;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +31,7 @@ pub struct AppState {
     pub bridge_intent_service: Option<BridgeIntentService>,
     pub ledger_service: Option<LedgerService>,
     pub epistemic_service: Option<EpistemicService>,
+    pub join_repository: Option<SurrealJoinRepository>,
     pub authority_service: Option<AuthorityService>,
     pub dreamer_service: Option<DreamerService>,
     pub datastore_mode: Option<String>,
@@ -53,6 +55,7 @@ impl AppState {
             bridge_intent_service: None,
             ledger_service: None,
             epistemic_service: None,
+            join_repository: None,
             authority_service: None,
             dreamer_service: None,
             datastore_mode: None,
