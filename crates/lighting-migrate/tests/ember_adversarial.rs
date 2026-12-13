@@ -834,7 +834,7 @@ async fn h5_duplicate_source_restore_characterisation() -> Result<(), Box<dyn st
             restored.created, restored.skipped, restored.verified
         ),
     }
-    let restored = match restored {
+    let _restored = match restored {
         Ok(value) => value,
         Err(_) => {
             let _ = std::fs::remove_dir_all(&export_dir);

@@ -642,7 +642,7 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
     );
     restored_state.mark_ready();
     let restored_app = build_router(restored_state);
-    let mut builder = Request::builder()
+    let builder = Request::builder()
         .method("POST")
         .uri("/api/v1/epistemic/context")
         .header(header::CONTENT_TYPE, "application/json")

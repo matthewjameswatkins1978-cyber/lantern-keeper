@@ -158,7 +158,6 @@ fn router(service_url: &str) -> Router {
 mod tests {
     use super::*;
 
-    #[test]
     /// The native surfaces must match the shared transport contract.
     ///
     /// `lighting-core::mcp_contract` is the single authority for which tool names
@@ -216,6 +215,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn remote_catalog_contains_only_the_four_read_tools_with_safety_hints() {
         let tools = remote_read_tools();
         let names = tools

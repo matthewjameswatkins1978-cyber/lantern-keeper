@@ -379,10 +379,9 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     if let (Some(payload_scope), Some(column_scope)) = (
         payload.get("scope").filter(|scope| scope.is_object()),
         text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
-    ) {
-        if payload_scope != &column_scope {
-            return Err("scope_disagreement".to_owned());
-        }
+    ) && payload_scope != &column_scope
+    {
+        return Err("scope_disagreement".to_owned());
     }
     let id = required_text(row, "id")?;
     let hosted_state = required_text(row, "state")?;
@@ -453,7 +452,7 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
         "valid_to": Value::Null,
         "stale": stale,
         "stale_since": text(row, "stale_since")
-            .and_then(|raw| normalize_timestamp(raw))
+            .and_then(normalize_timestamp)
             .map(Value::String),
         "stale_reason": text(row, "stale_reason"),
         "dependency_generation": required_int(row, "dependency_generation").unwrap_or(0),
@@ -555,12 +554,12 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned);
     let column_subject = text(row, "subject_key").map(str::to_owned);
-    if let (Some(payload_subject), Some(column_subject)) = (&payload_subject, &column_subject) {
-        if payload_subject != column_subject {
-            // subject|predicate is the grouping key for targeted invalidation, so a
-            // silent winner here would let two paths disagree about a record's group.
-            return Err("semantic_key_disagreement".to_owned());
-        }
+    // subject|predicate is the grouping key for targeted invalidation, so a
+    // silent winner here would let two paths disagree about a record's group.
+    if let (Some(payload_subject), Some(column_subject)) = (&payload_subject, &column_subject)
+        && payload_subject != column_subject
+    {
+        return Err("semantic_key_disagreement".to_owned());
     }
     let subject_key = payload_subject
         .or(column_subject)
