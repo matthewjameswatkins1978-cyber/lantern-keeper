@@ -540,6 +540,30 @@ impl SurrealJoinRepository {
             revision: expected_revision + 1,
         })
     }
+    /// Settle every pending join whose TTL has passed, and release its identity slot.
+    ///
+    /// Without this the slot release only happened on contact (the next knock for that identity),
+    /// so a lapsed invitation could hold a verified subject's slot indefinitely. Expiry is a
+    /// stored transition here, not an inference: a reader never has to decide whether `pending`
+    /// with a past `expires_at` means pending or expired.
+    ///
+    /// Returns the number of rows transitioned, so a caller can report a real number instead of
+    /// asserting that a sweep happened.
+    pub async fn expire_due(&self, now_secs: i64) -> Result<usize, JoinStoreError> {
+        let mut response = self
+            .store
+            .query(
+                "UPDATE join_request SET state = 'expired', revision = revision + 1,
+                 identity_key = identity_key + '#closed:' + request
+                 WHERE state = 'pending' AND expires_at <= $now;",
+            )
+            .bind(("now", now_secs))
+            .await
+            .map_err(query)?;
+        self.refuse(&mut response, "expire due joins")?;
+        let updated: Vec<Object> = response.take(0).map_err(query)?;
+        Ok(updated.len())
+    }
     async fn receipt(
         &self,
         idempotency_key: &str,

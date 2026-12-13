@@ -411,3 +411,62 @@ async fn two_open_knocks_for_one_verified_identity_are_still_refused() {
         "expected a duplicate refusal, got {duplicate:?}"
     );
 }
+
+#[tokio::test]
+async fn an_expired_join_is_settled_by_the_sweep_and_releases_its_slot() {
+    let (join, _identity) = repository().await;
+    // Opened with a timestamp in the past, so it is expired on arrival rather than after a sleep.
+    let stale = JoinRequest::open(
+        "req-lapsed",
+        "Muse",
+        &VerifiedRecipient::new(
+            "host:issuer",
+            "agent:muse",
+            VerifiedChannel::StewardInvitation,
+        )
+        .expect("verified"),
+        vec![
+            lighting_core::identity::ScopeGrant::new(scope("lantern"), true, false).expect("grant"),
+        ],
+        "vault:binding-1",
+        Utc::now().timestamp() - lighting_core::knockknock::PENDING_TTL_SECS - 60,
+    )
+    .expect("opens");
+    join.open(&stale, "intent:lapsed").await.expect("opens");
+
+    let swept = join
+        .expire_due(Utc::now().timestamp())
+        .await
+        .expect("sweeps");
+    assert_eq!(
+        swept, 1,
+        "the lapsed join must be transitioned exactly once"
+    );
+
+    let (_, row) = join
+        .request("req-lapsed")
+        .await
+        .expect("reads")
+        .expect("row survives");
+    assert_eq!(row.state, JoinState::Expired);
+    assert_eq!(row.revision, 1);
+    assert!(
+        row.identity_key.contains("#closed:req-lapsed"),
+        "expiry must release the slot in the same transition"
+    );
+
+    // A second sweep is a no-op: the transition is stored, not recomputed.
+    assert_eq!(
+        join.expire_due(Utc::now().timestamp())
+            .await
+            .expect("sweeps again"),
+        0
+    );
+
+    // And the released subject can knock again.
+    assert!(
+        join.open(&request("req-after-lapse", "agent:muse"), "intent:after")
+            .await
+            .is_ok()
+    );
+}
