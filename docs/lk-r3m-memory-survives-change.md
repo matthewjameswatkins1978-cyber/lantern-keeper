@@ -272,6 +272,33 @@ by relaxing isolation would have broken the constraint this mission forbids weak
    committed state contains no half-applied change. Recorded because it affected how much of the
    session produced verified work.
 
+## Release-profile interruption proof (independently run, not assumed)
+
+The drill's window is now tunable, and the release profile was verified by the LK-R3-D lane on their
+host from integration `5546c50` — not by me, and not inherited from a passing debug run:
+
+```text
+release defaults (20000 records / 2000 ms), incremental build 1m22s, 24.16s run
+  drill: interrupted restore left 1900 of 20000 trace records
+  drill: resumed restore created 18100 skipped 1900 verified true
+  drill: interrupted+resumed export_hash=989bf465a321 clean export_hash=989bf465a321
+override (5000 records / 1500 ms), 7.11s run
+  drill: interrupted restore left 1100 of 5000 trace records
+  drill: resumed restore created 3900 skipped 1100 verified true
+  drill: interrupted+resumed export_hash=d53820a8a27d clean export_hash=d53820a8a27d
+```
+
+Both cases: killed mid-restore, resume created exactly the remainder and skipped exactly the partial,
+hash equality held. Neither diagnostic fired — no `left 0 of` (startup is inside the 2 s window on
+their host too) and no `completed all` (20000 has headroom against their host's speed). So the guard
+now fires in release mode *and* the window is correctly sized on a second machine, which is the
+difference between a knob existing and a knob being right.
+
+Attribution matters here: these are the other lane's measurements of my test. They are recorded as
+such, and the traceability caveat they raised is worth keeping — the unit filename stayed
+`restore_interruption-ad99cf6c6b5d55f6.exe` while its content was the fixed source, because it was
+built against a reused target dir. A filename is metadata; the content is the claim.
+
 ## Next, in order
 
 1. Task 4 measurement reusing existing harnesses (candidate: `lanternbench`, `ew6_resumption_fixture`)
