@@ -182,3 +182,31 @@ transform does read, turning a loss signal into noise. Both the claim and belief
 now reconciled with their transforms. The lesson is structural: the list and the transform
 must change together, and nothing enforces that yet.
 
+
+## 8. Post-closure repairs (recorded, not covered by the receipt)
+
+The mission receipt for LK-DEEPSEEK-003 closes at `359e034c` as PARTIAL. Two further
+converter repairs were made **after** that closure, in response to independent verification.
+They are listed here so the gap between the receipt and the branch head is explicit rather
+than discovered, in the same way D2 keeps its superseded table instead of deleting it. This
+document does not reopen the ledger; that is Lucy's and Matthew's call.
+
+| Finding | Defect | Repair |
+|---|---|---|
+| F-A3 | Memory items were emitted with `scope` but never `scope_key`, and the store filters scoped reads on the key column, so every migrated item was excluded from scoped reads. | `scope` and `scope_key` derived together with `lighting_core::normalize_scope` + `scope_hash`, both emitted; `731f415e` |
+| F-A4 | A payload-carried `holder_actor_id` was never projected into the record, so a holder-bearing row had a correct `scope_key` and was still unreachable by a holder-matched scoped read. | Non-null payload holder projected; the absence warning now fires only when the row genuinely has no holder; `3134ee9a` |
+| F-A4b | `consumed_columns` for `memory_item` omitted `kind`, which the transform requires, so every memory row drew a false `unmodelled_column:kind` warning. | `kind` listed; `scope_hash` deliberately kept warned because `memory_item` never reads it; `3134ee9a` |
+
+**F-A3 and F-A4 are the same mistake in opposite directions**, and that is the durable lesson:
+a payload value is not a projection column, and the SQL is the only authority on which one the
+read path filters on. I closed the scope gate first because I had already reasoned about it,
+then treated the holder gate as doctrine without re-deriving reachability from the query. The
+defect that survived was not the one I had thought about.
+
+Three reachability conditions now gate a migrated memory item, all named in code: `scope_key`
+column present, `holder_actor_id` column present when the payload records one, and
+`visible_to_holders` when it does not. Each absent case is counted rather than silent.
+
+Both findings were produced by probes written to the specification rather than to the passing
+case — Ember wrote the holder-bearing row I asked for, which is the only artefact that could
+distinguish "converted" from "reachable".
