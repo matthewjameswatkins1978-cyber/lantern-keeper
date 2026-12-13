@@ -62,7 +62,9 @@ initialise_schema → source(1) → memory_path(2,3) → memory(5) → ledger(6)
    `manifest-fresh.json` → `"schema_version": 10`
    (the subset path's last writer is receipt=10; note epistemic's 12 DDL DID
    run, so even the fresh path under-declares its own highest applied label).
-   Evidence: `evidence/fresh-export.log`, `evidence/manifest-fresh.json`.
+   Evidence: `evidence/manifest-fresh.json` (committed); raw `fresh-export.log`
+lies at `%TEMP%\r3d-schema-repro\` — excluded by the repository's `.gitignore`
+(`*.log`), with the decisive lines embedded above.
 
 2. **Full store (serve-initialized) + `doctor --json`** — the healthy modern
    store reports a warning because the CLI's own expectation is stale:
@@ -74,18 +76,19 @@ initialise_schema → source(1) → memory_path(2,3) → memory(5) → ledger(6)
    (`main.rs:35 EXPECTED_SCHEMA_VERSION: i64 = 11`, `:32` comment "currently
    bridge_intent_store = 11" — both predate identity.) This is the
    operator-visible mismatch class the integration owner flagged as part of
-   this gate. Evidence: `evidence/doctor-full.log`.
+   this gate. Evidence: raw `doctor-full.log` at `%TEMP%\r3d-schema-repro\` (excluded by `.gitignore` `*.log`); the JSON above is its decisive content.
 
 3. **FULL store (schema_version 13) + ordinary `lighting export`** — exit 0,
    silent: `manifest-full.json` → `"schema_version": 10`.
    **This is the gate's regression: an ordinary operator export of a fully
    migrated store declares 10 — the store's real version was never in the
-   manifest, and nothing failed.** Evidence: `evidence/full-export.log`,
-   `evidence/manifest-full.json`.
+   manifest, and nothing failed.** Evidence: `evidence/manifest-full.json` (committed); raw `full-export.log` at
+   `%TEMP%\r3d-schema-repro\` (excluded by `.gitignore`), decisive lines above.
 
 4. Doctor on a schemaless store reports `schema_version: null` with a
    correct hint to initialise first (not a defect; recorded for completeness).
-   Evidence: `evidence/doctor-fresh.log`.
+   Evidence: raw `doctor-fresh.log` at `%TEMP%\r3d-schema-repro\` (excluded by
+   `.gitignore` `*.log`).
 
 ## Root cause (source-level, agreed with the integration owner)
 
@@ -134,6 +137,10 @@ NATIVE) must stay green.
 ## Non-claims
 
 - No fix is present in this commit; this document is the pre-fix evidence.
+- Raw `*.log` files are excluded by the repository's `.gitignore` policy and
+  are not force-added or renamed to evade it; committed evidence is the two
+  manifests plus the decisive log lines embedded above. Raw logs remain at
+  `%TEMP%\r3d-schema-repro\` until cleaned.
 - Numbers come from the debug binary named above (provenance stated), not
   from a release build of `e51feb3`; the fix branch will re-run this exact
   script post-fix and publish both sides.
