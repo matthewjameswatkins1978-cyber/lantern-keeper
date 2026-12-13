@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use lighting_core::epistemic::{
-    Belief, Claim, MemoryItem, MemoryItemKind, NewBelief, NewClaim, NewMemoryItem,
-    PredicateStatus, Stance, TrustClass,
+    Belief, Claim, MemoryItem, MemoryItemKind, NewBelief, NewClaim, NewMemoryItem, PredicateStatus,
+    Stance, TrustClass,
 };
 use lighting_core::identity::{
     AccessPrincipal, Credential, CredentialState, PrincipalRole, PrincipalState, ScopeGrant,
@@ -90,8 +90,9 @@ fn scratch(label: &str) -> PathBuf {
     ))
 }
 
-async fn open_fixture_store(label: &str) -> Result<(SurrealStore, PathBuf), Box<dyn std::error::Error>>
-{
+async fn open_fixture_store(
+    label: &str,
+) -> Result<(SurrealStore, PathBuf), Box<dyn std::error::Error>> {
     let path = scratch(label);
     let mut config = StoreConfig::from_env();
     config.storage = "embedded-surrealkv".to_owned();
@@ -102,14 +103,24 @@ async fn open_fixture_store(label: &str) -> Result<(SurrealStore, PathBuf), Box<
     config.password.clear();
     let store = SurrealStore::connect(&config).await?;
     store.initialise_schema().await?;
-    SurrealSourceRepository::new(store.clone()).migrate().await?;
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
     SurrealMemoryPathRepository::new(store.clone())
         .migrate()
         .await?;
-    SurrealMemoryRepository::new(store.clone()).migrate().await?;
-    SurrealLedgerRepository::new(store.clone()).migrate().await?;
-    SurrealEpistemicRepository::new(store.clone()).migrate().await?;
-    SurrealIdentityRepository::new(store.clone()).migrate().await?;
+    SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
     Ok((store, path))
 }
 
@@ -274,8 +285,9 @@ fn seed_json(records: usize, revise_belief: Option<usize>, extra_claim: bool) ->
 
 /// Reads every `.ndjson` line of an export directory, grouped by the line's
 /// `table` field. Line-level identity: a changed payload is a changed line.
-fn read_table_lines(dir: &Path) -> Result<HashMap<String, HashSet<String>>, Box<dyn std::error::Error>>
-{
+fn read_table_lines(
+    dir: &Path,
+) -> Result<HashMap<String, HashSet<String>>, Box<dyn std::error::Error>> {
     let mut map: HashMap<String, HashSet<String>> = HashMap::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -301,10 +313,7 @@ fn read_table_lines(dir: &Path) -> Result<HashMap<String, HashSet<String>>, Box<
 /// Tables whose line sets differ between two export directories. Derived from
 /// the pair alone — no hidden state, which is what the consumer's ChangeSet
 /// derivation requires.
-fn changed_tables(
-    before: &Path,
-    after: &Path,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+fn changed_tables(before: &Path, after: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let before_lines = read_table_lines(before)?;
     let after_lines = read_table_lines(after)?;
     let mut tables: Vec<String> = before_lines
@@ -326,8 +335,8 @@ fn changed_tables(
 /// three byte-identical export directories (equal `export_hash`), and the
 /// scope must be exactly the six named tables with `belief_revision` absent.
 #[tokio::test]
-async fn r3d_fixture_regenerates_byte_identically_three_times(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn r3d_fixture_regenerates_byte_identically_three_times()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut hashes = Vec::new();
     let mut count_snapshots = Vec::new();
 
