@@ -27,6 +27,15 @@
 //! The persisted states are exactly `PENDING`, `APPROVED`, `DENIED`, `EXPIRED`. `CONNECTED` is an
 //! observation made by a later authenticated read, not a stored lifecycle state — storing it
 //! would let a transport success masquerade as a durable fact.
+//!
+//! **How far the "enforced in types" claim actually reaches (Ember K5).** The checks above are
+//! enforced by the domain functions, but `VerifiedRecipient::new` and the `JoinRequest` fields
+//! are public, so a caller that constructs or mutates them directly bypasses the invariants. The
+//! honest claim is therefore narrower than it first read: the facade is the only writer in this
+//! build, and `decide`/`effective_grants` are trustworthy for rows that arrived through it.
+//! Making construction crate-private would require the store crate to gain a restore constructor,
+//! which is a deliberate change rather than a passing one, so it is recorded as a known limit
+//! instead of being asserted away.
 
 use crate::Scope;
 use crate::identity::{IdentityError, PrincipalState, ScopeGrant};
@@ -145,7 +154,16 @@ impl VerifiedRecipient {
     /// label. Two knocks from the same verified subject are the same identity even if the label
     /// differs, and that is what prevents duplicate principals.
     pub fn identity_key(&self) -> String {
-        format!("{}|{}", self.issuer, self.subject)
+        // Length-prefixed, never delimiter-joined (Ember K2): `("a|b", "c")` and `("a", "b|c")`
+        // both rendered as `a|b|c` and would share one uniqueness slot, letting one verified
+        // subject occupy another's identity.
+        format!(
+            "{}:{}|{}:{}",
+            self.issuer.len(),
+            self.issuer,
+            self.subject.len(),
+            self.subject
+        )
     }
 }
 
@@ -157,6 +175,17 @@ pub enum KnockknockError {
     },
     /// The broker had not prepared a credential binding before the join was submitted.
     BindingAbsent,
+    /// A requested scope could not be normalised.
+    ScopeInvalid {
+        reason: &'static str,
+    },
+    /// The same canonical scope was requested twice.
+    DuplicateScopeGrant {
+        scope: String,
+    },
+    /// An approval that would grant nothing. It would consume the pending state and revision
+    /// while granting no authority, so it is refused rather than applied.
+    ApprovalGrantsNothing,
     /// A requested grant lies outside the approver's own ceiling.
     OutsideStewardCeiling {
         scope: String,
@@ -203,6 +232,9 @@ impl PartialEq for KnockknockError {
         match (self, other) {
             (IdentityUnverified { reason: a }, IdentityUnverified { reason: b }) => a == b,
             (BindingAbsent, BindingAbsent) | (Expired, Expired) => true,
+            (ScopeInvalid { reason: a }, ScopeInvalid { reason: b }) => a == b,
+            (DuplicateScopeGrant { scope: a }, DuplicateScopeGrant { scope: b }) => a == b,
+            (ApprovalGrantsNothing, ApprovalGrantsNothing) => true,
             (IdempotencyConflict, IdempotencyConflict) => true,
             (RoleMutationRefused, RoleMutationRefused) => true,
             (OutsideStewardCeiling { scope: a }, OutsideStewardCeiling { scope: b }) => a == b,
@@ -241,19 +273,28 @@ pub type Ceiling = Vec<ScopeGrant>;
 /// read only cannot authorise a requested read+write on that scope, and a wider scope is never
 /// authorised by a narrower ceiling.
 pub fn within_ceiling(requested: &ScopeGrant, ceiling: &[ScopeGrant]) -> bool {
-    let wanted = canonical(&requested.scope);
+    // An uninhabitable scope authorises nothing: an un-normalisable request is refused rather
+    // than compared as raw text (Ember K1).
+    let Some(wanted) = canonical(&requested.scope) else {
+        return false;
+    };
     ceiling.iter().any(|held| {
-        canonical(&held.scope) == wanted
-            && (held.can_read || !requested.can_read)
-            && (held.can_write || !requested.can_write)
+        canonical(&held.scope).is_some_and(|held_scope| {
+            held_scope == wanted
+                && (held.can_read || !requested.can_read)
+                && (held.can_write || !requested.can_write)
+        })
     })
 }
 
-fn canonical(scope: &Scope) -> BTreeMap<String, String> {
-    scope
-        .iter()
-        .map(|(key, value)| (key.trim().to_lowercase(), value.trim().to_lowercase()))
-        .collect()
+/// Canonicalise through the SAME function the native capture path uses.
+///
+/// Ember K1: an earlier hand-rolled lowercasing of every value authorised a requested
+/// `project:lantern` against a ceiling holding `project:Lantern`. Native `normalize_scope`
+/// lowercases only the folding families (os/context) and preserves the project value, so my
+/// second implementation was both wrong and unnecessary. One normalisation authority, reused.
+fn canonical(scope: &Scope) -> Option<Scope> {
+    crate::normalize_scope(scope).ok()
 }
 
 /// Outcome classes named by the spec's receipt. They describe what happened, so a caller never
@@ -312,6 +353,21 @@ impl JoinRequest {
             return Err(KnockknockError::IdentityUnverified {
                 reason: "request id must be present for idempotent retries",
             });
+        }
+        // Ember K3: duplicate canonical scopes are rejected at the door rather than at approval.
+        // Under a write-capable ceiling an approval carrying the same scope twice would leave the
+        // effective grant set ambiguous, and the ambiguity would surface only after the fact.
+        let mut seen: Vec<Scope> = Vec::new();
+        for grant in &requested_grants {
+            let normalised = canonical(&grant.scope).ok_or(KnockknockError::ScopeInvalid {
+                reason: "scope could not be normalised",
+            })?;
+            if seen.contains(&normalised) {
+                return Err(KnockknockError::DuplicateScopeGrant {
+                    scope: format!("{normalised:?}"),
+                });
+            }
+            seen.push(normalised);
         }
         Ok(Self {
             request_id,
@@ -412,6 +468,12 @@ impl JoinRequest {
                     .unwrap_or_else(|| self.requested_grants.clone());
                 // Narrowing is allowed, widening is not: every grant handed out must be inside
                 // the approver's own ceiling.
+                if grants.is_empty() {
+                    // Ember K4: a zero-grant approval consumes the pending state and the
+                    // revision while granting nothing. A decision that gives no authority is a
+                    // denial with a reason, not an approval.
+                    return Err(KnockknockError::ApprovalGrantsNothing);
+                }
                 for grant in &grants {
                     if !within_ceiling(grant, ceiling) {
                         return Err(KnockknockError::OutsideStewardCeiling {
@@ -838,5 +900,74 @@ mod tests {
             .expect("verified");
         assert_eq!(a.identity_key(), b.identity_key());
         assert_ne!(a.identity_key(), c.identity_key());
+    }
+
+    #[test]
+    fn a_ceiling_authorises_only_the_scope_the_steward_actually_holds() {
+        // Ember K1: the ceiling value keeps its native case, so a differently-cased project is a
+        // different scope and must not be authorised.
+        let mut held = Scope::new();
+        held.insert("project".to_owned(), "Lantern".to_owned());
+        let ceiling = vec![ScopeGrant::new(held, true, true).expect("held")];
+
+        let mut requested = Scope::new();
+        requested.insert("project".to_owned(), "lantern".to_owned());
+        let requested = ScopeGrant::new(requested, true, true).expect("requested");
+
+        assert!(!within_ceiling(&requested, &ceiling));
+
+        // The same case is authorised, so the refusal above is about case, not about the scope
+        // being absent from the ceiling altogether.
+        let mut same = Scope::new();
+        same.insert("project".to_owned(), "Lantern".to_owned());
+        let same = ScopeGrant::new(same, true, true).expect("same");
+        assert!(within_ceiling(&same, &ceiling));
+    }
+
+    #[test]
+    fn identity_keys_cannot_be_forged_by_delimiter_boundaries() {
+        // Ember K2: ("a|b","c") and ("a","b|c") rendered identically before the length prefix, so
+        // one verified subject could occupy another's uniqueness slot.
+        let left = VerifiedRecipient::new("a|b", "c", VerifiedChannel::OwnerConsent).expect("ok");
+        let right = VerifiedRecipient::new("a", "b|c", VerifiedChannel::OwnerConsent).expect("ok");
+        assert_ne!(left.identity_key(), right.identity_key());
+    }
+
+    #[test]
+    fn a_duplicate_scope_is_refused_at_the_door() {
+        let recipient = recipient();
+        let duplicate = JoinRequest::open(
+            "req-dup",
+            "Muse",
+            &recipient,
+            vec![grant("lantern", true, true), grant("lantern", true, true)],
+            "vault:binding-1",
+            1_000,
+        );
+        assert!(matches!(
+            duplicate,
+            Err(KnockknockError::DuplicateScopeGrant { .. })
+        ));
+    }
+
+    #[test]
+    fn an_approval_that_grants_nothing_is_refused_and_leaves_the_request_pending() {
+        // Ember K4: zero grants consumed the pending state and the revision while giving the agent
+        // no authority at all.
+        let mut request = open();
+        let ceiling = vec![grant("lantern", true, true)];
+        let result = request.decide(
+            Decision::Approve {
+                narrower: Some(Vec::new()),
+            },
+            None,
+            &ceiling,
+            0,
+            "principal:lucy",
+            1_010,
+        );
+        assert_eq!(result, Err(KnockknockError::ApprovalGrantsNothing));
+        assert_eq!(request.state, JoinState::Pending);
+        assert_eq!(request.revision, 0);
     }
 }
