@@ -175,6 +175,23 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::post(epistemic_routes::compile_context),
                 )
                 .route(
+                    "/api/v1/joins",
+                    axum::routing::post(crate::join_routes::open_join)
+                        .get(crate::join_routes::list_joins),
+                )
+                .route(
+                    "/api/v1/joins/{request_id}",
+                    axum::routing::get(crate::join_routes::get_join),
+                )
+                .route(
+                    "/api/v1/joins/{request_id}/decide",
+                    axum::routing::post(crate::join_routes::decide_join),
+                )
+                .route(
+                    "/api/v1/principals/{principal_id}/role",
+                    axum::routing::post(crate::join_routes::change_role),
+                )
+                .route(
                     "/api/v1/foreman/queue",
                     axum::routing::get(epistemic_routes::foreman_queue),
                 )
@@ -279,6 +296,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/retrieval/projects",
             axum::routing::post(project_retrieval_routes::retrieve_by_project),
         )
+        // One gate for every mutating request, so a route added without its own
+        // guard is covered by construction rather than by somebody remembering.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::identity::require_credential,
+        ))
         .with_state(state)
 }
 

@@ -165,6 +165,7 @@ fn new_claim_with_evidence(
 fn request(query: &str, scope: Scope) -> ContextCompileRequest {
     ContextCompileRequest {
         query: query.to_owned(),
+        task_context: None,
         actor: Some("m1-test".to_owned()),
         project_hints: Vec::new(),
         scope,

@@ -23,6 +23,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+lighting-migrate = { path = "../lighting-migrate" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 lighting-store-d1 = { path = "../lighting-store-d1" }
 dotenvy.workspace = true

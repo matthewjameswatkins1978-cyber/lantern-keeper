@@ -32,11 +32,31 @@ fn error_response(error: EpistemicOperationError) -> (StatusCode, Json<serde_jso
 
 pub async fn capture_claim(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ClaimRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // Caller identity, then scope, then the write — the same guard order as the
+    // correction route, so a claim cannot be captured under a scope the caller was
+    // never granted. In the legacy mode an unauthenticated caller is unaffected; a
+    // presented credential is always checked.
+    let identity = service.identity();
+    let caller = match crate::identity::caller_from_headers(identity, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure.response(),
+    };
+    if let Err(failure) = crate::identity::authorize_scope(
+        identity,
+        &caller,
+        &request.scope,
+        lighting_core::identity::Access::Write,
+    )
+    .await
+    {
+        return failure.response();
+    }
     match service.capture_claim(request).await {
         Ok(claim) => (
             StatusCode::CREATED,
@@ -48,11 +68,17 @@ pub async fn capture_claim(
 
 pub async fn capture_live_claim(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<LiveClaimRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
     match service.capture_live_claim(request).await {
         Ok(result) => (StatusCode::CREATED, Json(serde_json::json!(result))),
         Err(error) => error_response(error),
@@ -74,12 +100,35 @@ pub async fn list_claims(
 
 pub async fn record_correction(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<CorrectionRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
-    match service.record_correction(request).await {
+    // Caller identity first, then scope, then the write. In the legacy mode an
+    // unauthenticated caller keeps working under the documented operator
+    // principal; a presented credential is always honoured, so identity can
+    // never make a request less checked than it was.
+    let identity = service.identity();
+    let caller = match crate::identity::caller_from_headers(identity, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure.response(),
+    };
+    if let Err(failure) = crate::identity::authorize_scope(
+        identity,
+        &caller,
+        &request.scope,
+        lighting_core::identity::Access::Write,
+    )
+    .await
+    {
+        return failure.response();
+    }
+    match service
+        .record_correction_as(request, &caller.principal)
+        .await
+    {
         Ok(result) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"correction": result})),
@@ -90,12 +139,30 @@ pub async fn record_correction(
 
 pub async fn compile_context(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<crate::epistemic_dto::ContextCompileRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
-    match service.compile_context(request).await {
+    // Reads are guarded too. Retrieval is where tenancy leaks, and a scoped context
+    // compile that is not authorized is a cross-scope read dressed as a search.
+    if let Err(failure) =
+        crate::identity::guard_read(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
+    // A scope-carrying request MUST go through the scoped compile. The unscoped path treats
+    // scope as a relevance bonus and fetches every belief, memory item and claim, which is a
+    // cross-scope content leak rather than a ranking nuance (Ember F-B6: a foreign belief
+    // rendered in full inside another scope's pack). Empty scope keeps the legacy unscoped
+    // behaviour, because there is no tenancy being asserted.
+    let compiled = if request.scope.is_empty() {
+        service.compile_context(request).await
+    } else {
+        service.compile_context_scoped(request).await
+    };
+    match compiled {
         Ok(pack) => (StatusCode::OK, Json(serde_json::json!({"context": pack}))),
         Err(error) => error_response(error),
     }
@@ -117,11 +184,19 @@ pub async fn reconcile_claim(
 
 pub async fn create_belief(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<BeliefRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // BeliefRequest carries a scope, so this is a scope-bearing write: the router gate
+    // guarantees a credential, this guarantees the caller may write *that* scope.
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, Some(&request.scope)).await
+    {
+        return failure.response();
+    }
     match service.create_belief(request).await {
         Ok(belief) => (
             StatusCode::CREATED,
@@ -295,11 +370,20 @@ pub async fn mark_belief_stale(
 
 pub async fn remember_soft(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<MemoryItemRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.epistemic_service else {
         return error_response(EpistemicOperationError::Unavailable);
     };
+    // An absent scope means the write is deliberately unbound; the caller is still
+    // resolved, so `Require` mode cannot be bypassed by omitting the scope, but there
+    // is no tenancy to authorize when there is no scope.
+    if let Err(failure) =
+        crate::identity::guard_write(service.identity(), &headers, request.scope.as_ref()).await
+    {
+        return failure.response();
+    }
     match service.remember_soft(request).await {
         Ok(memory_item) => (
             StatusCode::CREATED,

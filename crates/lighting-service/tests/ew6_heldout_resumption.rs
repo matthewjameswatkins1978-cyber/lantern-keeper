@@ -96,6 +96,7 @@ fn estimate_tokens(value: &str) -> usize {
 fn request(state: &Value) -> ContextCompileRequest {
     ContextCompileRequest {
         query: state["query"].as_str().expect("query").to_owned(),
+        task_context: None,
         actor: Some(COMPILE_ACTOR.to_owned()),
         project_hints: Vec::new(),
         scope: scope_for("ew6-fixture"),
@@ -264,6 +265,7 @@ async fn store_memory_item(
     Ok(service
         .remember_soft(lighting_service::epistemic_dto::MemoryItemRequest {
             kind,
+            lesson_applicability: None,
             content: item["content"].as_str().expect("content").to_owned(),
             source_id,
             episode_id: None,

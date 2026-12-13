@@ -1,22 +1,26 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use chrono::Utc;
 use lighting_core::lexical::context_tokens;
 use lighting_core::{
-    Belief, BeliefId, BeliefLineage, BeliefRevision, BeliefRevisionId, BeliefState, Claim, ClaimId,
-    ContextPack, ContextPackId, ContextSection, ContextTrace, CorrectionIdempotencyRecord,
-    CorrectionWriteBatch, DimensionDefinition, Episode, EpisodeTitle, EpistemicError,
-    EpistemicRepository, EpistemicRepositoryError, MemoryItem, MemoryItemSearch,
-    MemoryPathRepository, NewBelief, NewClaim, NewGraphRelation, NewMemoryItem, NewSource,
-    PredicateDefinition, PredicateStatus, Proposal, ProposalId, ReconciliationAction,
-    ReconciliationDecision, Source, SourceContent, SourceKind, SourceRepository, SourceTitle,
-    Stance, StoreSourceResult, Trace, TraceId, TrustClass, normalize_registry_key,
-    propagate_stale_beliefs, reconcile_claim,
+    ApplicabilityContext, ApplicabilityVerdict, Belief, BeliefId, BeliefLineage, BeliefRevision,
+    BeliefRevisionId, BeliefState, Claim, ClaimId, ContextPack, ContextPackId, ContextSection,
+    ContextTrace, CorrectionIdempotencyRecord, CorrectionWriteBatch, DimensionDefinition, Episode,
+    EpisodeTitle, EpistemicError, EpistemicRepository, EpistemicRepositoryError, LessonBlocked,
+    LessonOfferDecision, MAX_RETIRED_RECORDS, MAX_RETIRED_VALUE_CHARS, MemoryItem,
+    MemoryItemSearch, MemoryPathRepository, NewBelief, NewClaim, NewGraphRelation, NewMemoryItem,
+    NewSource, OutcomeEvidence, OutcomeEvidenceCheck, PredicateDefinition, PredicateStatus,
+    Proposal, ProposalId, ReconciliationAction, ReconciliationDecision, RetiredRecord, Source,
+    SourceContent, SourceKind, SourceRepository, SourceTitle, Stance, StoreSourceResult, Trace,
+    TraceId, TrustClass, normalize_registry_key, propagate_stale_beliefs, reconcile_claim,
 };
 use sha2::{Digest, Sha256};
 
 use crate::epistemic_dto::{
-    BeliefRequest, ClaimRequest, ContextCompileRequest, CorrectionRequest,
+    BeliefRequest, ClaimRequest, CompileTaskContext, ContextCompileRequest, CorrectionRequest,
     DimensionDefinitionRequest, ForemanReviewRequest, LiveClaimRequest, MemoryItemRequest,
     MemoryItemSearchRequest, PredicateDefinitionRequest, ReconcileClaimRequest, RelationRequest,
 };
@@ -72,6 +76,12 @@ const SCOPED_CANDIDATE_LIMIT: usize = 128;
 /// Bounded point lookups; typed nonaccepted beyond. D1 batched hydration is
 /// an M2 concern.
 const MAX_LINEAGE_HYDRATION_IDS: usize = 512;
+/// Hard cap on outcome-evidence handle checks per compiled pack.
+///
+/// Handle verification is a mandatory gate, so it must also be bounded: a
+/// hostile corpus cannot force unbounded work, and a past-budget lesson is
+/// recorded as `VerificationBudgetExhausted` rather than assumed good.
+const MAX_OUTCOME_EVIDENCE_CHECKS: usize = 16;
 /// Response-size ceiling for hosted context packs (256 KiB, aligned with
 /// `docs/mcp.md`).
 const HOSTED_CONTEXT_PACK_MAX_BYTES: usize = 256 * 1024;
@@ -124,6 +134,10 @@ pub struct EpistemicService {
     repo: Arc<dyn EpistemicRepository>,
     source_repo: Option<Arc<dyn SourceRepository>>,
     memory_path_repo: Option<Arc<dyn MemoryPathRepository>>,
+    /// Native caller identity, when the service was wired with one. Absent means
+    /// the legacy behaviour: no credential is required and the documented
+    /// operator principal is used.
+    identity: Option<crate::identity::IdentityService>,
 }
 
 /// The computed half of a reconciliation (Q18 gap 5): everything a write
@@ -157,6 +171,7 @@ impl EpistemicService {
             repo,
             source_repo: None,
             memory_path_repo: None,
+            identity: None,
         }
     }
 
@@ -169,7 +184,21 @@ impl EpistemicService {
             repo,
             source_repo: Some(source_repo),
             memory_path_repo: Some(memory_path_repo),
+            identity: None,
         }
+    }
+
+    /// Wire caller identity into this service. Without it the service keeps the
+    /// legacy behaviour; with it, a presented credential is always honoured and
+    /// the mode decides whether one is required.
+    pub fn with_identity(mut self, identity: crate::identity::IdentityService) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// The identity service, if this service was wired with one.
+    pub fn identity(&self) -> Option<&crate::identity::IdentityService> {
+        self.identity.as_ref()
     }
 
     pub async fn capture_claim(
@@ -322,9 +351,28 @@ impl EpistemicService {
         })
     }
 
+    /// Record a correction under the legacy operator principal.
+    ///
+    /// Kept for callers that have no authenticated caller (reconciliation helpers
+    /// and existing tests). A request with a credential must go through
+    /// [Self::record_correction_as] so the idempotency key carries the real
+    /// principal instead of a constant.
     pub async fn record_correction(
         &self,
         request: CorrectionRequest,
+    ) -> Result<CorrectionResult, EpistemicOperationError> {
+        self.record_correction_as(request, CORRECTION_IDEMPOTENCY_PRINCIPAL)
+            .await
+    }
+
+    /// Record a correction under an explicit principal.
+    ///
+    /// The principal is part of the idempotency key, so two callers reusing the
+    /// same client key cannot replay each other's receipts.
+    pub async fn record_correction_as(
+        &self,
+        request: CorrectionRequest,
+        principal: &str,
     ) -> Result<CorrectionResult, EpistemicOperationError> {
         // Keyed idempotency envelope (LK-HOST-001 delta-2). With no key this
         // block is skipped entirely and the legacy path runs unchanged.
@@ -343,7 +391,7 @@ impl EpistemicService {
                     ));
                 }
                 let composite = format!(
-                    "{CORRECTION_IDEMPOTENCY_PRINCIPAL}|{}|{caller_key}",
+                    "{principal}|{}|{caller_key}",
                     lighting_core::scope_hash(&request.scope)
                 );
                 let payload_hash = correction_payload_hash(&request)?;
@@ -1141,6 +1189,15 @@ impl EpistemicService {
         &self,
         request: MemoryItemRequest,
     ) -> Result<MemoryItem, EpistemicOperationError> {
+        // Applicability is a claim about evidence, so a malformed claim is
+        // refused at capture rather than stored and reasoned about later.
+        if let Some(applicability) = request.lesson_applicability.as_ref() {
+            applicability.validate().map_err(|error| {
+                EpistemicOperationError::Invalid(format!(
+                    "lesson applicability is malformed: {error}"
+                ))
+            })?;
+        }
         let item = MemoryItem::new(NewMemoryItem {
             episode_id: request.episode_id,
             source_id: request.source_id,
@@ -1154,7 +1211,8 @@ impl EpistemicService {
             salience: request.salience,
             created_at: Utc::now(),
         })
-        .map_err(map_domain_error)?;
+        .map_err(map_domain_error)?
+        .with_lesson_applicability(request.lesson_applicability);
         // Store dedupe is capture identity, not content alone: verify that what
         // came back is the capture this caller submitted, so a replay can never
         // hand this caller another scope's or holder's record. A store that
@@ -1278,6 +1336,8 @@ impl EpistemicService {
             beliefs: all_beliefs,
             memories: all_memories,
             claims,
+            memory_authorized: false,
+            task_context: None,
         });
         let mut pack = selection.pack;
         self.attach_sections(&mut pack).await?;
@@ -1401,6 +1461,7 @@ impl EpistemicService {
         let pack_id = ContextPackId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
             EpistemicOperationError::Invalid("context ID could not be created".to_owned())
         })?;
+        let memory_authorized = request.actor.is_some();
         let mut pack = compile_select(CompileSelectInput {
             query,
             intent: request.intent,
@@ -1414,6 +1475,8 @@ impl EpistemicService {
             beliefs,
             memories,
             claims,
+            memory_authorized,
+            task_context: request.task_context,
         })
         .pack;
         pack.soft_memory_capped = soft_memory_capped;
@@ -1847,12 +1910,216 @@ struct CompileSelectInput {
     beliefs: Vec<Belief>,
     memories: Vec<MemoryItem>,
     claims: Vec<Claim>,
+    /// True only when `memories` came from an authorized, holder-bound scoped
+    /// read. The native fetch-all path passes `false` and therefore never
+    /// offers a structured lesson, whatever the predicate would say.
+    memory_authorized: bool,
+    /// Task context declared by the request. Omitted means no structured
+    /// lesson can be `Applicable`: there is nothing to assess against, and cue
+    /// text is never inferred from the query prose.
+    task_context: Option<CompileTaskContext>,
 }
 
 struct CompileSelectOutput {
     pack: ContextPack,
     /// Exact `Trace.details` payload for the native caller to persist.
     trace_details: BTreeMap<String, String>,
+}
+
+/// The already-authorized evidence a pack may resolve a handle against.
+struct EvidenceSet<'a> {
+    claim_ids: BTreeSet<&'a str>,
+    /// belief id -> (recorded stale, still recorded current)
+    beliefs: &'a BTreeMap<String, (bool, bool)>,
+    /// memory item id -> (is itself a structured lesson, recorded attribution)
+    memory_items: BTreeMap<String, (bool, Vec<String>)>,
+    /// recorded attribution handles, keyed by `<kind>:<id>`; a declared
+    /// attribution must match one of these, so free caller text cannot
+    /// manufacture a verified outcome.
+    attributions: BTreeMap<String, Vec<String>>,
+    source_ids: &'a BTreeSet<String>,
+    episode_ids: &'a BTreeSet<String>,
+}
+
+/// Compile-boundary verification of a declared outcome evidence handle.
+///
+/// The predicate in `adaptive_lesson` checks only that a handle is *present*.
+/// Resolving it is this boundary's job, and it resolves against evidence the
+/// pack already fetched under authorization: no new read, no trust in the
+/// lesson's own claim about its evidence. A blank, untyped, unknown-kind,
+/// missing, stale or no-longer-current handle is recorded as unverified, and an
+/// unverified lesson is never offered.
+fn verify_outcome_evidence(
+    declared: Option<&OutcomeEvidence>,
+    evidence: &EvidenceSet<'_>,
+    subject: &str,
+) -> OutcomeEvidenceCheck {
+    let Some(declared) = declared else {
+        return OutcomeEvidenceCheck {
+            evidence_handle: String::new(),
+            attributed_to: String::new(),
+            resolved_kind: None,
+            unverified_reason: Some("lesson declares no outcome evidence".to_owned()),
+        };
+    };
+    let mut check = OutcomeEvidenceCheck {
+        evidence_handle: declared.evidence_handle.clone(),
+        attributed_to: declared.attributed_to.clone(),
+        resolved_kind: None,
+        unverified_reason: None,
+    };
+    let handle = declared.evidence_handle.trim();
+    let attribution = declared.attributed_to.trim().to_owned();
+    if attribution.is_empty() {
+        check.unverified_reason =
+            Some("outcome evidence is not attributed to any actor or receipt".to_owned());
+        return check;
+    }
+    let Some((kind, id)) = handle.split_once(':') else {
+        check.unverified_reason = Some(format!(
+            "evidence handle '{handle}' is not a typed <kind>:<id> handle"
+        ));
+        return check;
+    };
+    let kind = kind.trim().to_ascii_lowercase();
+    let id = id.trim();
+    let bind = |kind: &str, recorded: &[String]| -> Option<String> {
+        bind_attribution(&attribution, handle, kind, recorded)
+    };
+    let reason = match kind.as_str() {
+        "claim" => match evidence.claim_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to a claim in this corpus"
+            )),
+            true => bind("claim", recorded_attribution(evidence, handle)),
+        },
+        "belief" => match evidence.beliefs.get(id) {
+            Some((false, true)) => bind("belief", recorded_attribution(evidence, handle)),
+            Some((true, _)) => Some(format!(
+                "evidence handle '{handle}' resolves to a belief recorded as stale"
+            )),
+            Some(_) => Some(format!(
+                "evidence handle '{handle}' resolves to a belief that is no longer current"
+            )),
+            None => Some(format!(
+                "evidence handle '{handle}' does not resolve to a belief in this corpus"
+            )),
+        },
+        "memory_item" if id == subject => {
+            // A lesson citing itself is not evidence that the outcome was
+            // verified: the handle would resolve trivially for any capture.
+            Some(format!(
+                "evidence handle '{handle}' cites the lesson itself"
+            ))
+        }
+        "memory_item" => match evidence.memory_items.get(id) {
+            None => Some(format!(
+                "evidence handle '{handle}' does not resolve to a memory item in this corpus"
+            )),
+            // Indirect self-attestation: a second structured lesson is another
+            // claim, not an outcome record, so citing one proves nothing about
+            // the outcome this lesson asserts.
+            Some((true, _)) => Some(format!(
+                "evidence handle '{handle}' cites another structured lesson, which is a claim rather than an outcome record"
+            )),
+            Some((false, recorded)) => bind("memory_item", recorded),
+        },
+        // A source or episode reference establishes where a record came from.
+        // It is reference resolution, not a verified outcome, and is labelled
+        // as such rather than trusted.
+        "source" => match evidence.source_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to a source in this corpus"
+            )),
+            true => Some(format!(
+                "evidence handle '{handle}' resolves to a source, which records provenance rather than an outcome"
+            )),
+        },
+        "episode" => match evidence.episode_ids.contains(id) {
+            false => Some(format!(
+                "evidence handle '{handle}' does not resolve to an episode in this corpus"
+            )),
+            true => Some(format!(
+                "evidence handle '{handle}' resolves to an episode, which records provenance rather than an outcome"
+            )),
+        },
+        other => Some(format!(
+            "evidence handle kind '{other}' cannot be verified at the compile boundary"
+        )),
+    };
+    match reason {
+        Some(reason) => check.unverified_reason = Some(reason),
+        None => check.resolved_kind = Some(kind),
+    }
+    check
+}
+
+/// The attribution handles recorded on a memory item, owner first.
+fn memory_attribution(memory: &MemoryItem) -> Vec<String> {
+    let mut handles = Vec::new();
+    for candidate in [
+        memory.originator_actor_id.clone(),
+        memory.transmitter_actor_id.clone(),
+        memory.holder_actor_id.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique(&mut handles, candidate);
+    }
+    handles
+}
+
+/// The attribution handles recorded on a claim, originator first.
+fn claim_attribution(claim: &Claim) -> Vec<String> {
+    let mut handles = Vec::new();
+    push_unique(&mut handles, claim.originator_actor_id.clone());
+    for candidate in [
+        claim.transmitter_actor_id.clone(),
+        claim.holder_actor_id.clone(),
+        Some(claim.speaker_actor_id.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique(&mut handles, candidate);
+    }
+    handles
+}
+
+/// The attribution handles recorded on a resolved evidence record.
+fn recorded_attribution<'a>(evidence: &'a EvidenceSet<'_>, handle: &str) -> &'a [String] {
+    evidence
+        .attributions
+        .get(handle)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Bind a declared attribution to the attribution recorded on the resolved
+/// record.
+///
+/// The lesson author's text alone is not evidence: when nothing recorded on the
+/// resolved record matches it, the handle is unattributed resolution rather
+/// than a verified outcome. A record that declares no attribution can never be
+/// used as outcome evidence, because there is nothing to bind it to.
+fn bind_attribution(
+    declared: &str,
+    handle: &str,
+    kind: &str,
+    recorded: &[String],
+) -> Option<String> {
+    if recorded.is_empty() {
+        return Some(format!(
+            "evidence handle '{handle}' resolves to a {kind} that declares no attribution"
+        ));
+    }
+    if recorded.iter().any(|candidate| candidate == declared) {
+        return None;
+    }
+    Some(format!(
+        "attribution '{declared}' does not match the attribution recorded on '{handle}'"
+    ))
 }
 
 fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
@@ -1869,6 +2136,8 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         beliefs: all_beliefs,
         memories: all_memories,
         claims,
+        memory_authorized,
+        task_context,
     } = input;
     let mut searchable_query = query.clone();
     for hint in &project_hints {
@@ -1880,6 +2149,27 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
     // history-state records first-class candidates for this selection — a
     // superseded record gets a +3 intent bonus instead of the active +2.
     let history_intent = history_requested(&query_tokens);
+    // Rung-2 contradiction closure index (LK-MIMO Phase D). Every input
+    // belief reduced to its canonical identity - subject, predicate, scope
+    // hash - plus holder, value and state, so a selected belief can later
+    // disclose conflicting or disputed siblings. Built from the full input,
+    // not the filtered candidates, so an unselected sibling still surfaces;
+    // owned rows because `all_beliefs` is consumed by selection below.
+    let identity_index: Vec<(String, String, String, String, String, String, BeliefState)> =
+        all_beliefs
+            .iter()
+            .map(|belief| {
+                (
+                    belief.subject_key.clone(),
+                    belief.predicate_key.clone(),
+                    belief.scope_hash.clone(),
+                    belief.id.to_string(),
+                    belief.holder_key.clone(),
+                    belief.current_value.clone(),
+                    belief.state,
+                )
+            })
+            .collect();
     let mut belief_candidates: Vec<(i32, Vec<String>, Belief)> = all_beliefs
         .into_iter()
         .map(|belief| {
@@ -1910,14 +2200,170 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| left.id.to_string().cmp(&right.id.to_string()))
     });
-    let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = all_memories
-        .into_iter()
-        .map(|memory| {
-            let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
-            (score, reasons, memory)
+    // Evidence handles must resolve inside evidence this pack already fetched
+    // under authorization. Nothing here performs a new read, and nothing trusts
+    // a lesson's own claim about its own evidence.
+    let belief_evidence: BTreeMap<String, (bool, bool)> = belief_candidates
+        .iter()
+        .map(|(_, _, belief)| {
+            (
+                belief.id.to_string(),
+                (belief.stale, belief.state == BeliefState::Active),
+            )
         })
-        .filter(|(score, _, _)| *score > 0)
         .collect();
+    let mut source_evidence: BTreeSet<String> = claims
+        .iter()
+        .filter_map(|claim| claim.source_id.clone())
+        .collect();
+    let mut episode_evidence: BTreeSet<String> = claims
+        .iter()
+        .filter_map(|claim| claim.episode_id.clone())
+        .collect();
+    for memory in &all_memories {
+        if let Some(source_id) = &memory.source_id {
+            source_evidence.insert(source_id.clone());
+        }
+        if let Some(episode_id) = &memory.episode_id {
+            episode_evidence.insert(episode_id.clone());
+        }
+    }
+    // Attribution is bound from the records themselves, never from lesson prose:
+    // a declared attribution that matches nothing recorded on the resolved
+    // record cannot turn a reference into a verified outcome.
+    let memory_evidence: BTreeMap<String, (bool, Vec<String>)> = all_memories
+        .iter()
+        .map(|memory| {
+            (
+                memory.id.to_string(),
+                (
+                    memory.lesson_applicability.is_some(),
+                    memory_attribution(memory),
+                ),
+            )
+        })
+        .collect();
+    let mut attributions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for claim in &claims {
+        attributions.insert(format!("claim:{}", claim.id), claim_attribution(claim));
+    }
+    for memory in &all_memories {
+        attributions.insert(
+            format!("memory_item:{}", memory.id),
+            memory_attribution(memory),
+        );
+    }
+    for (_, _, belief) in &belief_candidates {
+        attributions.insert(
+            format!("belief:{}", belief.id),
+            vec![belief.holder_key.clone()],
+        );
+    }
+    let evidence = EvidenceSet {
+        claim_ids: claims.iter().map(|claim| claim.id.as_str()).collect(),
+        beliefs: &belief_evidence,
+        memory_items: memory_evidence,
+        attributions,
+        source_ids: &source_evidence,
+        episode_ids: &episode_evidence,
+    };
+    // Applicability runs only after authorization, and only against task context
+    // the caller actually declared. Every structured lesson considered appears in
+    // `lesson_decisions` with a typed reason, so an exclusion is never silent.
+    let task_facts: Vec<&str> = task_context
+        .as_ref()
+        .map(|context| context.facts.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let task_tool = task_context.as_ref().and_then(|context| {
+        context
+            .tool_name
+            .as_deref()
+            .map(|name| (name, context.tool_version.as_deref()))
+    });
+    let observed_failure = task_context
+        .as_ref()
+        .and_then(|context| context.observed_failure.as_deref());
+    let applicability_context = ApplicabilityContext {
+        task_cue: &query,
+        tool: task_tool,
+        facts: &task_facts,
+        observed_failure,
+    };
+    let mut lesson_decisions: Vec<LessonOfferDecision> = Vec::new();
+    let mut evidence_checks = 0usize;
+    let mut memory_candidates: Vec<(i32, Vec<String>, MemoryItem)> = Vec::new();
+    for memory in all_memories {
+        let memory_item_id = memory.id.to_string();
+        let Some(applicability) = memory.lesson_applicability.clone() else {
+            let (score, reasons) = memory_relevance_details(&memory, &query_tokens);
+            if score > 0 {
+                memory_candidates.push((score, reasons, memory));
+            }
+            continue;
+        };
+        if !memory_authorized {
+            // A structured lesson is a scope- and holder-bound knowledge claim.
+            // Without an authorized, holder-identified read there is nobody to
+            // offer it to, so the native fetch-all path offers none.
+            lesson_decisions.push(LessonOfferDecision {
+                memory_item_id,
+                offered: false,
+                included: false,
+                verdict: None,
+                blocked: Some(LessonBlocked::UnauthorizedRead),
+                outcome_evidence: None,
+            });
+            continue;
+        }
+        let verdict = applicability.assess(&applicability_context);
+        if verdict != ApplicabilityVerdict::Applicable {
+            lesson_decisions.push(LessonOfferDecision {
+                memory_item_id,
+                offered: false,
+                included: false,
+                verdict: Some(verdict),
+                blocked: None,
+                outcome_evidence: None,
+            });
+            continue;
+        }
+        let (check, blocked) = if evidence_checks >= MAX_OUTCOME_EVIDENCE_CHECKS {
+            (None, Some(LessonBlocked::VerificationBudgetExhausted))
+        } else {
+            evidence_checks += 1;
+            let check = verify_outcome_evidence(
+                applicability.outcome_evidence.as_ref(),
+                &evidence,
+                &memory_item_id,
+            );
+            let blocked = if check.verified() {
+                None
+            } else {
+                Some(LessonBlocked::OutcomeEvidenceUnverified {
+                    detail: check.unverified_reason.clone().unwrap_or_default(),
+                })
+            };
+            (Some(check), blocked)
+        };
+        let offered = blocked.is_none();
+        if offered {
+            let (score, mut reasons) = memory_relevance_details(&memory, &query_tokens);
+            reasons.push("structured-lesson-applicable".to_owned());
+            reasons.push("outcome-evidence-verified".to_owned());
+            // An applicable lesson with verified evidence is a candidate even
+            // with no lexical overlap: the predicate is the authority here and
+            // cue scoring is only a hint.
+            memory_candidates.push((score.max(1), reasons, memory));
+        }
+        lesson_decisions.push(LessonOfferDecision {
+            memory_item_id,
+            offered,
+            included: false,
+            verdict: Some(verdict),
+            blocked,
+            outcome_evidence: check,
+        });
+    }
     memory_candidates.sort_by(|(left_score, _, left), (right_score, _, right)| {
         right_score
             .cmp(left_score)
@@ -1947,6 +2393,51 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         .iter()
         .filter(|(_, _, belief)| belief.stale)
         .map(|(_, _, belief)| belief.id.to_string())
+        .collect::<Vec<_>>();
+    // Retired-value disclosure: an id alone cannot tell a reader WHICH value was
+    // retired, which is exactly the gap the fresh-context trial found. Every
+    // field below is copied from the record or from the claims that establish
+    // it: nothing is inferred, summarised or reformatted. Bounded per pack.
+    let retired_records = belief_candidates
+        .iter()
+        .map(|(_, _, belief)| belief)
+        .filter(|belief| belief.stale || belief.state != BeliefState::Active)
+        .take(MAX_RETIRED_RECORDS)
+        .map(|belief| {
+            let declared: String = belief
+                .current_value
+                .chars()
+                .take(MAX_RETIRED_VALUE_CHARS)
+                .collect();
+            let mut provenance: Vec<String> = Vec::new();
+            for claim_id in belief
+                .lineage
+                .supporting_claim_ids
+                .iter()
+                .chain(belief.lineage.contradictory_claim_ids.iter())
+            {
+                push_unique(&mut provenance, claim_id.clone());
+                if let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) {
+                    if let Some(source_id) = &claim.source_id {
+                        push_unique(&mut provenance, source_id.clone());
+                    }
+                    if let Some(episode_id) = &claim.episode_id {
+                        push_unique(&mut provenance, episode_id.clone());
+                    }
+                }
+            }
+            RetiredRecord {
+                id: belief.id.to_string(),
+                kind: "belief".to_owned(),
+                retired_value: declared,
+                truncated: belief.current_value.chars().count() > MAX_RETIRED_VALUE_CHARS,
+                state: format!("{:?}", belief.state).to_lowercase(),
+                stale: belief.stale,
+                detail: belief.stale_reason.clone(),
+                provenance,
+                retired_at: belief.known_to.or(belief.valid_to),
+            }
+        })
         .collect::<Vec<_>>();
 
     let mut selected_beliefs = Vec::new();
@@ -1980,6 +2471,54 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         }
     }
 
+    // Rung-2 closure (LK-MIMO Phase D): disclose what contradicts a selected
+    // belief, computed over the already-fetched input - no extra read, no
+    // model call. Three kinds: author-declared contradictory claims (lineage),
+    // an active sibling holding a different value for the same
+    // subject/predicate/scope, and a disputed sibling on the same key.
+    // Superseded siblings are ordinary history, not closure. Presentation is
+    // bounded like SECTION-1: MAX_CONTRADICTION_HITS entries, budget-exempt,
+    // with any omission disclosed in the rendered section.
+    let (closure_entries, closure_omitted) =
+        contradiction_closure(&identity_index, &claims, &selected_beliefs);
+    for entry in &closure_entries {
+        if let Some(reasons) = candidate_reasons.get_mut(&entry.belief_id) {
+            reasons.push(format!("{}:{}", entry.kind, entry.related_id));
+        }
+    }
+
+    // Rung-3 evidence bundles (LK-MIMO Phase D): attach each selected
+    // belief's supporting claims - value and provenance - directly beneath
+    // the belief line so a reader checks evidence instead of trusting the
+    // assertion. Resolved from the same already-fetched claims; no extra
+    // read, no model call. Presentation bounds follow the SECTION-1
+    // precedent; the pack-wide cut is disclosed, never silent.
+    let (evidence_bundle, evidence_cut) = supporting_evidence_bundles(&claims, &selected_beliefs);
+    for (belief_id, lines) in &evidence_bundle {
+        let rendered_count = lines
+            .iter()
+            .filter(|line| line.starts_with("claim "))
+            .count();
+        if rendered_count > 0
+            && let Some(reasons) = candidate_reasons.get_mut(belief_id)
+        {
+            reasons.push(format!("supporting-evidence:{rendered_count}"));
+        }
+    }
+
+    // `offered` is eligibility, decided before selection; `included` is what the
+    // reader actually receives. A lesson dropped by an item or token budget is
+    // reported as eligible-but-not-included rather than silently omitted or
+    // claimed as offered.
+    let included_lesson_ids: BTreeSet<String> = selected_memories
+        .iter()
+        .filter(|memory| memory.lesson_applicability.is_some())
+        .map(|memory| memory.id.to_string())
+        .collect();
+    for decision in &mut lesson_decisions {
+        decision.included = included_lesson_ids.contains(&decision.memory_item_id);
+    }
+
     let selected_ids = selected_beliefs
         .iter()
         .map(|belief| belief.id.to_string())
@@ -1998,6 +2537,12 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
             }
             if history_intent {
                 lanes.push("temporal-history".to_owned());
+            }
+            if !closure_entries.is_empty() {
+                lanes.push("contradiction-closure".to_owned());
+            }
+            if !evidence_bundle.is_empty() || evidence_cut > 0 {
+                lanes.push("evidence-bundle".to_owned());
             }
             lanes
         },
@@ -2071,8 +2616,19 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         &legacy_beliefs,
         &selected_memories,
         &omitted_stale_ids,
+        &evidence_bundle,
     );
-    insert_historical_beliefs(&mut generated_context, &historical_beliefs);
+    insert_historical_beliefs(
+        &mut generated_context,
+        &historical_beliefs,
+        &evidence_bundle,
+    );
+    insert_contradiction_closure(&mut generated_context, &closure_entries, closure_omitted);
+    if evidence_cut > 0 {
+        generated_context.push_str(&format!(
+            "\nEvidence bound reached: {evidence_cut} supporting claims not shown.\n"
+        ));
+    }
     if let Some(intent) = intent.as_deref().filter(|value| !value.trim().is_empty()) {
         generated_context.insert_str(0, &format!("Intent: {}\n\n", intent.trim()));
     }
@@ -2092,6 +2648,8 @@ fn compile_select(input: CompileSelectInput) -> CompileSelectOutput {
         legacy_beliefs,
         soft_memories: selected_memories,
         soft_memory_capped: false,
+        lesson_decisions,
+        retired_records,
         source_refs,
         episode_refs,
         sections: Vec::new(),
@@ -2353,6 +2911,204 @@ fn estimate_memory_tokens(memory: &MemoryItem) -> usize {
     ))
 }
 
+/// One bounded disclosure line: which selected belief is contradicted, by
+/// what, and where the contradicting record came from.
+struct ContradictionEntry {
+    belief_id: String,
+    kind: &'static str,
+    related_id: String,
+    detail: String,
+}
+
+/// Hard presentation bound on closure lines in one pack, following the
+/// SECTION-1 precedent: retrieval budgets stay hard; closure is a bounded
+/// disclosure, not a retrieval cost.
+const MAX_CONTRADICTION_HITS: usize = 8;
+
+/// Character bound for a contradicting value inside a closure line. A value
+/// past the bound is truncated with a visible marker, never silently dropped.
+const MAX_CONTRADICTION_VALUE_CHARS: usize = 160;
+
+fn bound_contradiction_value(value: &str) -> String {
+    let mut bounded: String = value.chars().take(MAX_CONTRADICTION_VALUE_CHARS).collect();
+    if bounded.chars().count() < value.chars().count() {
+        bounded.push('\u{2026}');
+    }
+    bounded
+}
+
+/// Rung-2 contradiction closure over the already-fetched compile input.
+///
+/// Pure and deterministic: selected-belief order, then lineage order, then
+/// input belief order. Three kinds: author-declared contradictory claims,
+/// an active sibling with a different value on the same canonical key
+/// (subject + predicate + scope hash), and a disputed sibling on that key.
+/// Different scopes never conflict - conditional knowledge stays conditional.
+/// Returns the bounded entries and how many the cap left undisclosed.
+fn contradiction_closure(
+    identity_index: &[(String, String, String, String, String, String, BeliefState)],
+    claims: &[Claim],
+    selected: &[Belief],
+) -> (Vec<ContradictionEntry>, usize) {
+    let mut entries: Vec<ContradictionEntry> = Vec::new();
+    for belief in selected {
+        let belief_id = belief.id.to_string();
+        for claim_id in &belief.lineage.contradictory_claim_ids {
+            let Some(claim) = claims.iter().find(|claim| claim.id.as_str() == claim_id) else {
+                continue;
+            };
+            entries.push(ContradictionEntry {
+                belief_id: belief_id.clone(),
+                kind: "lineage-contradiction",
+                related_id: claim_id.clone(),
+                detail: format!(
+                    "claim {claim_id}: \"{}\" (from {}, known {})",
+                    bound_contradiction_value(&claim.value),
+                    claim.originator_actor_id,
+                    claim.known_at.date_naive()
+                ),
+            });
+        }
+        for (subject, predicate, scope_hash, other_id, holder, value, state) in identity_index {
+            if subject != &belief.subject_key
+                || predicate != &belief.predicate_key
+                || scope_hash != &belief.scope_hash
+                || other_id == &belief_id
+            {
+                continue;
+            }
+            match state {
+                BeliefState::Active if value != &belief.current_value => {
+                    entries.push(ContradictionEntry {
+                        belief_id: belief_id.clone(),
+                        kind: "value-conflict",
+                        related_id: other_id.clone(),
+                        detail: format!(
+                            "belief {other_id} (holder {holder}): \"{}\"",
+                            bound_contradiction_value(value)
+                        ),
+                    });
+                }
+                BeliefState::Disputed => {
+                    entries.push(ContradictionEntry {
+                        belief_id: belief_id.clone(),
+                        kind: "disputed-sibling",
+                        related_id: other_id.clone(),
+                        detail: format!(
+                            "belief {other_id} (holder {holder}): \"{}\"",
+                            bound_contradiction_value(value)
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let omitted = entries.len().saturating_sub(MAX_CONTRADICTION_HITS);
+    entries.truncate(MAX_CONTRADICTION_HITS);
+    (entries, omitted)
+}
+
+/// Render the closure section directly before the stale-exclusion block,
+/// mirroring `insert_historical_beliefs`. An empty closure renders nothing,
+/// so a clean pack pays zero attention cost for this mechanism.
+fn insert_contradiction_closure(
+    rendered: &mut String,
+    entries: &[ContradictionEntry],
+    omitted: usize,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut section = String::from("## Contradictions & conflicts\n");
+    for entry in entries {
+        section.push_str(&format!(
+            "- [belief {}] {}: {}\n",
+            entry.belief_id, entry.kind, entry.detail
+        ));
+    }
+    if omitted > 0 {
+        section.push_str(&format!(
+            "- {omitted} further entries omitted (bound {MAX_CONTRADICTION_HITS}).\n"
+        ));
+    }
+    section.push('\n');
+    let marker = "## Stale exclusions\n";
+    if let Some(index) = rendered.find(marker) {
+        rendered.insert_str(index, &section);
+    } else {
+        rendered.push_str(&section);
+    }
+}
+
+/// Per-belief bound on rendered supporting-evidence lines (SECTION-1
+/// precedent: presentation bound; retrieval budgets stay hard).
+const MAX_EVIDENCE_PER_BELIEF: usize = 3;
+
+/// Pack-wide bound on rendered supporting-evidence lines. Past it, one
+/// trailing disclosure states exactly how many claims stayed hidden.
+const MAX_EVIDENCE_LINES: usize = 24;
+
+/// Rung-3 evidence bundles: for each selected belief, resolve its
+/// supporting claims from the already-fetched claim list and render value
+/// plus provenance beneath the belief line. Deterministic (selection order,
+/// then lineage order). Unresolvable claim ids are skipped, mirroring the
+/// native fetch-all path. Returns the per-belief lines (including a "+N"
+/// note when a belief has more support than the bound shows) and the count
+/// the pack-wide bound hid.
+fn supporting_evidence_bundles(
+    claims: &[Claim],
+    selected: &[Belief],
+) -> (BTreeMap<String, Vec<String>>, usize) {
+    let mut bundles: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for belief in selected {
+        let supporting: Vec<&Claim> = belief
+            .lineage
+            .supporting_claim_ids
+            .iter()
+            .filter_map(|id| claims.iter().find(|claim| claim.id.as_str() == id))
+            .collect();
+        if supporting.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        for claim in supporting.iter().take(MAX_EVIDENCE_PER_BELIEF) {
+            if used >= MAX_EVIDENCE_LINES {
+                break;
+            }
+            lines.push(format!(
+                "claim {}: \"{}\" (from {}, known {})",
+                claim.id,
+                bound_contradiction_value(&claim.value),
+                claim.originator_actor_id,
+                claim.known_at.date_naive()
+            ));
+            used += 1;
+        }
+        let unrendered = supporting.len() - lines.len();
+        if unrendered > 0 {
+            if used < MAX_EVIDENCE_LINES {
+                lines.push(format!(
+                    "(+{unrendered} further supporting claims not shown)"
+                ));
+                used += 1;
+            } else {
+                cut += unrendered;
+            }
+        }
+        if !lines.is_empty() {
+            bundles.insert(belief.id.to_string(), lines);
+        }
+    }
+    (bundles, cut)
+}
+
+// Eight positional slices by design: query, four holder sections, soft
+// memories, stale exclusions, evidence bundle. A parameter struct would
+// obscure which section is which without changing the semantics.
+#[allow(clippy::too_many_arguments)]
 fn render_context(
     query: &str,
     current_beliefs: &[Belief],
@@ -2361,13 +3117,14 @@ fn render_context(
     legacy_beliefs: &[Belief],
     soft_memories: &[MemoryItem],
     omitted_stale_ids: &[String],
+    evidence: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let mut rendered = format!("# Lantern Context\n\nQuery: {query}\n");
     rendered.push('\n');
-    render_belief_section(&mut rendered, "Matthew beliefs", current_beliefs);
-    render_belief_section(&mut rendered, "Lucy beliefs", lucy_beliefs);
-    render_belief_section(&mut rendered, "Shared beliefs", shared_beliefs);
-    render_belief_section(&mut rendered, "Legacy beliefs", legacy_beliefs);
+    render_belief_section(&mut rendered, "Matthew beliefs", current_beliefs, evidence);
+    render_belief_section(&mut rendered, "Lucy beliefs", lucy_beliefs, evidence);
+    render_belief_section(&mut rendered, "Shared beliefs", shared_beliefs, evidence);
+    render_belief_section(&mut rendered, "Legacy beliefs", legacy_beliefs, evidence);
     rendered.push_str("## Soft memories\n");
     if soft_memories.is_empty() {
         rendered.push_str("None selected.\n\n");
@@ -2393,9 +3150,13 @@ fn render_context(
     rendered
 }
 
-fn insert_historical_beliefs(rendered: &mut String, beliefs: &[Belief]) {
+fn insert_historical_beliefs(
+    rendered: &mut String,
+    beliefs: &[Belief],
+    evidence: &BTreeMap<String, Vec<String>>,
+) {
     let mut section = String::new();
-    render_belief_section(&mut section, "Historical beliefs", beliefs);
+    render_belief_section(&mut section, "Historical beliefs", beliefs, evidence);
     let marker = "## Stale exclusions\n";
     if let Some(index) = rendered.find(marker) {
         rendered.insert_str(index, &section);
@@ -2404,7 +3165,12 @@ fn insert_historical_beliefs(rendered: &mut String, beliefs: &[Belief]) {
     }
 }
 
-fn render_belief_section(rendered: &mut String, title: &str, beliefs: &[Belief]) {
+fn render_belief_section(
+    rendered: &mut String,
+    title: &str,
+    beliefs: &[Belief],
+    evidence: &BTreeMap<String, Vec<String>>,
+) {
     rendered.push_str("## ");
     rendered.push_str(title);
     rendered.push('\n');
@@ -2422,6 +3188,16 @@ fn render_belief_section(rendered: &mut String, title: &str, beliefs: &[Belief])
             belief.confidence,
             belief.scope
         ));
+        // Rung-3 bundle: evidence sits directly beneath the claim it
+        // supports, indented one level, so an assertion is never rendered
+        // without its provenance beside it.
+        if let Some(lines) = evidence.get(&belief.id.to_string()) {
+            for line in lines {
+                rendered.push_str("  - evidence ");
+                rendered.push_str(line);
+                rendered.push('\n');
+            }
+        }
     }
     rendered.push('\n');
 }
@@ -2566,6 +3342,8 @@ mod tests {
             beliefs,
             memories: Vec::new(),
             claims: Vec::new(),
+            memory_authorized: false,
+            task_context: None,
         })
     }
 

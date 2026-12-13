@@ -43,11 +43,29 @@ impl From<MemoryOperationError> for ApiError {
 #[derive(Clone)]
 pub struct MemoryService {
     repo: Arc<dyn MemoryRepository>,
+    /// Native caller identity, when the service was wired with one. The older memory
+    /// lane has no scope concept, so identity here means "who may call at all", not
+    /// "which tenant".
+    identity: Option<crate::identity::IdentityService>,
 }
 
 impl MemoryService {
     pub fn new(repo: Arc<dyn MemoryRepository>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            identity: None,
+        }
+    }
+
+    /// Wire caller identity into this service.
+    pub fn with_identity(mut self, identity: crate::identity::IdentityService) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// The identity service, if this service was wired with one.
+    pub fn identity(&self) -> Option<&crate::identity::IdentityService> {
+        self.identity.as_ref()
     }
 
     pub async fn remember(&self, request: RememberRequest) -> Result<Memory, MemoryOperationError> {

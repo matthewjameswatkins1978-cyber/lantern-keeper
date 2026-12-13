@@ -23,6 +23,7 @@ fn error_response(
 
 pub async fn remember(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<RememberRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.memory_service else {
@@ -31,6 +32,11 @@ pub async fn remember(
             MemoryOperationError::Unavailable,
         );
     };
+    // The older memory lane carries no scope, so there is no tenancy to authorize —
+    // but in Require mode an unauthenticated caller still must not write.
+    if let Err(failure) = crate::identity::guard_write(service.identity(), &headers, None).await {
+        return failure.response();
+    }
     match service.remember(request).await {
         Ok(memory) => (
             StatusCode::CREATED,
@@ -42,6 +48,7 @@ pub async fn remember(
 
 pub async fn recall(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<RecallRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.memory_service else {
@@ -50,6 +57,9 @@ pub async fn recall(
             MemoryOperationError::Unavailable,
         );
     };
+    if let Err(failure) = crate::identity::guard_read(service.identity(), &headers, None).await {
+        return failure.response();
+    }
     match service
         .recall(
             request.project_id,
@@ -66,6 +76,7 @@ pub async fn recall(
 
 pub async fn context(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ContextRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.memory_service else {
@@ -74,6 +85,9 @@ pub async fn context(
             MemoryOperationError::Unavailable,
         );
     };
+    if let Err(failure) = crate::identity::guard_read(service.identity(), &headers, None).await {
+        return failure.response();
+    }
     match service.context(request.project_id, request.query).await {
         Ok(response) => (StatusCode::OK, Json(serde_json::json!(response))),
         Err(error) => error_response(error_status(&error), error),
@@ -83,6 +97,7 @@ pub async fn context(
 pub async fn supersede(
     Path(memory_id): Path<String>,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(service) = state.memory_service else {
         return error_response(
@@ -90,6 +105,9 @@ pub async fn supersede(
             MemoryOperationError::Unavailable,
         );
     };
+    if let Err(failure) = crate::identity::guard_write(service.identity(), &headers, None).await {
+        return failure.response();
+    }
     match service.supersede(&memory_id).await {
         Ok(response) => (StatusCode::OK, Json(serde_json::json!(response))),
         Err(error) => error_response(error_status(&error), error),

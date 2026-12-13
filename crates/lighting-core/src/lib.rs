@@ -10,21 +10,33 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod acquisition;
 pub mod adaptive_lesson;
 pub mod authority;
 pub mod bounded;
 pub mod bridge_intent;
 pub mod dreamer;
 pub mod epistemic;
+pub mod evidence_compatibility;
+pub mod identity;
+pub mod invalidation;
+pub mod knockknock;
 pub mod ledger;
 pub mod lexical;
+pub mod mcp_contract;
 pub mod memory;
 pub mod memory_path;
 pub mod receipt;
+pub mod resumption;
 pub mod source;
 pub mod source_outline;
 pub mod write_envelope;
 
+pub use acquisition::{
+    AcquisitionError, AcquisitionReport, AcquisitionRequest, AssessmentStatus, DecisionKind, Field,
+    Gate, Gates, MAX_JOINT_EVALS, MAX_OBSERVATIONS, MAX_PROBE_OUTCOMES, Observation,
+    PartialContext, PricedObservation, ProbeOutcome, Recommendation, recommend_observation,
+};
 pub use adaptive_lesson::{
     ApplicabilityContext, ApplicabilityVerdict, LessonApplicability, LessonApplicabilityError,
     NeedsReviewReason, NotApplicableReason, OutcomeEvidence, ToolRequirement,
@@ -47,12 +59,25 @@ pub use epistemic::{
     Actor, Belief, BeliefLineage, BeliefRevision, BeliefState, Claim, ContextPack, ContextSection,
     ContextTrace, CorrectionIdempotencyRecord, CorrectionWriteBatch, CorrectionWriteOutcome,
     DimensionDefinition, EpistemicError, EpistemicRepository, EpistemicRepositoryError, Frame,
-    FrameAction, GraphRelation, MemoryItem, MemoryItemKind, MemoryItemSearch, NewBelief, NewClaim,
-    NewGraphRelation, NewMemoryItem, PredicateDefinition, PredicateDefinitionStatus,
-    PredicateStatus, Proposal, ReconciliationAction, ReconciliationDecision, RelationKind, Scope,
-    ScopedMemoryAccess, ScopedMemoryItems, ScopedMemoryQuery, Stance, Trace, TrustClass,
-    memory_item_authorized, normalize_registry_key, normalize_scope, propagate_stale_beliefs,
-    reconcile_claim, scope_hash, scopes_overlap,
+    FrameAction, GraphRelation, LessonBlocked, LessonOfferDecision, MAX_RETIRED_RECORDS,
+    MAX_RETIRED_VALUE_CHARS, MemoryItem, MemoryItemKind, MemoryItemSearch, NewBelief, NewClaim,
+    NewGraphRelation, NewMemoryItem, OutcomeEvidenceCheck, PredicateDefinition,
+    PredicateDefinitionStatus, PredicateStatus, Proposal, ReconciliationAction,
+    ReconciliationDecision, RelationKind, RetiredRecord, Scope, ScopedMemoryAccess,
+    ScopedMemoryItems, ScopedMemoryQuery, Stance, Trace, TrustClass, memory_item_authorized,
+    normalize_registry_key, normalize_scope, propagate_stale_beliefs, reconcile_claim, scope_hash,
+    scopes_overlap,
+};
+pub use evidence_compatibility::{
+    Change, ChangeHistory, CompatibilityCondition, CompatibilityError, CompatibilityReport,
+    CompatibilityRequest, Conflict, CurrentConflict, CurrentFacet, Dependency, EvidencePosition,
+    EvidenceRecord, FactSupport, ImpossibleReason, JointLevel, MAX_COMBINED_FACTS,
+    MAX_EVIDENCE_RECORDS, MAX_HISTORY_EVENTS, MAX_HISTORY_REVISIONS, OverallClaim, RequiredFact,
+    SemanticKey, UnknownReason, Window, assess_combination,
+};
+pub use invalidation::{
+    ChangeBatch, Edit, GroupAnswer, QueryStamp, Row, apply_edits, full_recompute, materialize,
+    refresh, reuse,
 };
 pub use ledger::{
     LedgerEvent, LedgerEventError, LedgerEventRepository, LedgerIngestResult,
@@ -68,6 +93,11 @@ pub use memory_path::{
     ProjectLinkKind, ProjectName, ProjectStatus, SourceRange, SourceRangeError, StoreMarkerResult,
 };
 pub use receipt::{ExecutionReceipt, ReceiptChain, ReceiptDecision, ReceiptError, ReceiptOutcome};
+pub use resumption::{
+    AnswerStatus, ContinuationRequest, Disposition, EvidenceRequest, Lane, LaneQualifiedId,
+    OrientedRecord, PreservedRecord, RecordKind, RequestTarget, ResumptionCondition,
+    ResumptionReport, StateGap, StateStatus, assess_resumption,
+};
 pub use source::{
     NewSource, Source, SourceContent, SourceError, SourceFingerprint, SourceId, SourceKind,
     SourceRepository, SourceRepositoryError, SourceTitle, StoreSourceResult, find_all_matches,
