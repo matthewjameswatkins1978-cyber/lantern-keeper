@@ -1264,6 +1264,12 @@ async fn resumption_rate_reflects_latest_truth() -> Result<(), Box<dyn std::erro
 
     let mut correct = 0usize;
     let mut trials = 0usize;
+    let mut unchanged_correct = 0usize;
+    let mut unchanged_trials = 0usize;
+
+    // Kinds matter for a rate: a scenario where nothing was corrected should not be excluded, or the
+    // rate silently measures only the interesting half. Six topics, each run twice - once with a
+    // correction while the agent was away, once with the value unchanged.
     for (slot, topic) in topics.iter().enumerate() {
         let h = harness(&format!("resumption-rate-{topic}")).await?;
         let predicate = format!("{topic}-state");
@@ -1336,7 +1342,44 @@ async fn resumption_rate_reflects_latest_truth() -> Result<(), Box<dyn std::erro
         }
     }
 
+    // Unchanged-value half: same topic, single active belief, no supersession. The agent should see
+    // the current value and there should be no historical section claiming a correction happened.
+    for (slot, topic) in topics.iter().enumerate() {
+        let h = harness(&format!("resumption-unchanged-{topic}")).await?;
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &format!("{topic}-state"),
+                &format!("{topic}-current-value"),
+                project.clone(),
+                at + chrono::Duration::seconds(slot as i64),
+            ))
+            .await?;
+        let request = ContextCompileRequest {
+            query: format!("what is the {topic} state"),
+            task_context: None,
+            actor: Some("r3m-resumption".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 64_000,
+        };
+        let rendered = serde_json::to_string(&h.service.compile_context_scoped(request).await?)?;
+        let (current_section, _historical) = match rendered.find("## Historical beliefs") {
+            Some(position) => (&rendered[..position], &rendered[position..]),
+            None => (rendered.as_str(), ""),
+        };
+        unchanged_trials += 1;
+        if current_section.contains(&format!("{topic}-current-value")) {
+            unchanged_correct += 1;
+        }
+    }
+
     eprintln!("r3m-resumption-rate trials={trials} correct={correct}");
+    eprintln!(
+        "r3m-resumption-rate-unchanged trials={unchanged_trials} correct={unchanged_correct}"
+    );
 
     assert_eq!(
         correct, trials,

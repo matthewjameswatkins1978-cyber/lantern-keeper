@@ -169,8 +169,14 @@ Isolation, by contrast, held in every run at every budget: `cross_scope_leaks=0`
 for a topic whose value was corrected while it was away):
 
 ```text
-r3m-resumption-rate trials=6 correct=6
+r3m-resumption-rate trials=6 correct=6            (value corrected while the agent was away)
+r3m-resumption-rate-unchanged trials=6 correct=6  (value unchanged: no phantom correction)
 ```
+
+The second half exists because a rate that only counts the interesting case measures the interesting
+case, not resumption. In the unchanged scenarios there is no superseded value at all, so the agent
+must see the current value and must not be shown a historical section implying a correction that never
+happened.
 
 Every scenario showed the CURRENT value in the current section, with the superseded value confined to
 a separate "Historical beliefs" section — verified positionally, not by absence.
