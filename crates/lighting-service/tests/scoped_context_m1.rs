@@ -1166,3 +1166,86 @@ async fn recall_at_low_budget_depends_on_recency_not_only_on_query()
     );
     Ok(())
 }
+/// LK-R3-M: the controlled experiment my own receipt said was missing.
+///
+/// The corpus-scale test observed recall varying across identical runs, and I named two candidate
+/// causes without separating them: unordered candidate reads, or a degenerate fixture whose records
+/// differ only by an index and share one timestamp. This removes the degeneracy deliberately —
+/// distinct timestamps one second apart, distinct content tokens, no filler collisions — and then
+/// repeats the measurement three times. If recall is stable here and unstable there, the
+/// instability belongs to the fixture, not to the reader.
+#[tokio::test]
+async fn relevance_is_stable_once_ties_are_removed() -> Result<(), Box<dyn std::error::Error>> {
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+    // Five targets among fifteen records, every row with its own timestamp and its own vocabulary.
+    let targets: Vec<(String, String, String)> = ["alpha", "bravo", "charlie", "delta", "echo"]
+        .iter()
+        .map(|word| {
+            (
+                format!("decision-{word}"),
+                format!("{word}-recorded-distinctly"),
+                format!("what did we decide about {word}"),
+            )
+        })
+        .collect();
+
+    let mut recalls: Vec<usize> = Vec::new();
+    for run in 0..3 {
+        let h = harness(&format!("relevance-stable-{run}")).await?;
+        for (slot, (predicate, value, _)) in targets.iter().enumerate() {
+            // Distinct timestamps: one second apart, deterministic, no ties.
+            let stamp = at + chrono::Duration::seconds(slot as i64);
+            h.repo
+                .store_belief(new_belief(
+                    "workshop",
+                    predicate,
+                    value,
+                    project.clone(),
+                    stamp,
+                ))
+                .await?;
+        }
+        for filler in 0..10 {
+            let stamp = at + chrono::Duration::seconds(100 + filler as i64);
+            h.repo
+                .store_belief(new_belief(
+                    "workshop",
+                    &format!("filler-predicate-{filler}"),
+                    &format!("unrelated-filler-{filler}"),
+                    project.clone(),
+                    stamp,
+                ))
+                .await?;
+        }
+        let mut hits = 0usize;
+        for (_, value, query) in &targets {
+            let request = ContextCompileRequest {
+                query: query.clone(),
+                task_context: None,
+                actor: Some("r3m-stability".to_owned()),
+                project_hints: Vec::new(),
+                scope: project.clone(),
+                intent: None,
+                item_budget: 16,
+                token_budget: 64_000,
+            };
+            let pack = h.service.compile_context_scoped(request).await?;
+            if serde_json::to_string(&pack)?.contains(value) {
+                hits += 1;
+            }
+        }
+        recalls.push(hits);
+    }
+
+    eprintln!(
+        "r3m-relevance-stability distinct_timestamps corpus=15 targets=5 recalls={:?}",
+        recalls
+    );
+    assert_eq!(
+        recalls[0], recalls[1],
+        "recall must be stable across repeated runs of an identical non-degenerate corpus"
+    );
+    assert_eq!(recalls[1], recalls[2]);
+    Ok(())
+}

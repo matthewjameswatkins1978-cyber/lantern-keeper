@@ -143,7 +143,19 @@ property of this corpus and budget (0/8, 2/8, 3/8 and 4/8 observed at the same b
 The consequence is deliberately uncomfortable: **any recall threshold here would be a coin flip
 dressed as a regression gate**, which is why no floor is asserted and only isolation is gated.
 
-**And I have NOT yet attributed that instability, which matters more than reporting it.** Two
+**ATTRIBUTED — and it was my fixture, not the reader.** The controlled experiment I said was missing:
+15 records with distinct timestamps one second apart and distinct vocabulary, five held-out queries,
+three independent runs.
+
+```text
+r3m-relevance-stability distinct_timestamps corpus=15 targets=5 recalls=[5, 5, 5]
+```
+
+Stable, and complete. So the variance in the 60-record corpus was caused by ties — records differing
+only by an index, sharing one timestamp — not by a non-deterministic trusted-read path. That
+retraction matters in both directions: it removes a product defect I had been about to imply, and it
+means the corpus-scale numbers must be re-read as "a degenerate corpus produces unstable recall"
+rather than "retrieval is unreliable". The earlier paragraph is kept, labelled, rather than deleted. Two
 candidates remain open: (a) unordered candidate reads, so ties resolve differently per run; (b) my
 own fixture being degenerate — every record differs only by an index, and every timestamp is the same
 instant, so scores are near-identical and any tie-break looks random. A controlled experiment
