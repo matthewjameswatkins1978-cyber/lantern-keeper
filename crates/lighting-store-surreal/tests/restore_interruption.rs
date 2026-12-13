@@ -176,7 +176,37 @@ async fn an_interrupted_restore_resumes_and_never_loses_an_exported_record()
         TOTAL_RECORDS - partial,
         "the resumed restore must create exactly the records that were missing"
     );
+    // FOURTH RESUMATION ARM (LK-R3-M task 2): interruption composed into the comparison.
+    //
+    // Counts alone do not establish that an interrupted-and-resumed restore produces the same
+    // memory as an uninterrupted one - a store can hold the right number of records with different
+    // content. This compares the snapshot content hash of the resumed store against a clean restore
+    // of the same export.
+    let resumed_export = scratch("resumed-export");
+    let resumed_summary = store.export_to(&resumed_export).await?;
     let _ = store.shutdown().await;
+
+    let clean_store_path = scratch("clean-store");
+    let clean_store = open_migrated(&clean_store_path).await?;
+    clean_store.restore_from(&export_dir).await?;
+    let clean_export = scratch("clean-export");
+    let clean_summary = clean_store.export_to(&clean_export).await?;
+    let _ = clean_store.shutdown().await;
+
+    eprintln!(
+        "drill: interrupted+resumed export_hash={} clean export_hash={}",
+        &resumed_summary.export_hash[..12.min(resumed_summary.export_hash.len())],
+        &clean_summary.export_hash[..12.min(clean_summary.export_hash.len())]
+    );
+    assert_eq!(
+        resumed_summary.export_hash, clean_summary.export_hash,
+        "an interrupted-and-resumed restore must produce the same content as a clean restore"
+    );
+    assert_eq!(resumed_summary.record_counts, clean_summary.record_counts);
+    let _ = std::fs::remove_dir_all(resumed_export);
+    let _ = std::fs::remove_dir_all(clean_export);
+    let _ = std::fs::remove_dir_all(clean_store_path);
+
     // Count only after the writing handle is closed: SurrealKV takes an exclusive
     // lock on its directory, so a second handle while one is open is a lock error,
     // not a data problem.

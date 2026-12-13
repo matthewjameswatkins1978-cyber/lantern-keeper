@@ -19,11 +19,28 @@
 //!   they refuse globally, so a future schema cannot silently widen the
 //!   surface this consumer trusts.
 //! - Rows are built only from tables whose payload carries semantic keys.
-//!   `epistemic_claim` is content-shaped but has no settled Row semantics
-//!   (stance/polarity to `BeliefState` is a cognitive-semantics decision,
-//!   not a persistence one), so it refuses globally rather than being
-//!   dropped: fail closed, named, reopenable by a decision rather than a
-//!   hunch.
+//!   `epistemic_claim` is content-shaped but is NOT in this consumer's input
+//!   space: a `Row` is `(record_id, key, value, state: BeliefState)` and the
+//!   bridge builds rows exclusively from `belief`. A claim change therefore
+//!   cannot alter any answer `materialize`/`reuse` can produce, which is the
+//!   same argument that keeps `memory_item` outside this consumer.
+//!
+//!   This replaced a global refusal, and the replacement is narrow on
+//!   purpose. The earlier refusal was right while "may a claim become a Row?"
+//!   was undecided; it became over-broad once the answer was "for this
+//!   consumer, never", because a claim-only diff made every cached belief
+//!   answer unusable for no measured reason. The distinguishing question is
+//!   not `is this epistemically interesting?` but `can it change a Row this
+//!   consumer materializes?`, and only `belief` can.
+//!
+//!   The conservative half is preserved and load-bearing: a consumer that DOES
+//!   map claims to Rows (stance/polarity to `BeliefState` is a cognitive
+//!   decision, not a persistence one) must reclassify `epistemic_claim` as
+//!   `Content` for itself, exactly as a soft-memory facade must reclassify
+//!   `memory_item`. `TableClass::UnmappedContent` stays in the enum for that
+//!   case and for any future content table whose significance is genuinely
+//!   unsettled -- see `no_current_table_is_unmapped`, which fails if the class
+//!   is quietly retired.
 //!
 //! Payloads come from the snapshots themselves via
 //! [`crate::export::record_in_snapshot`]; the persistence layer deliberately
@@ -69,7 +86,9 @@ pub enum TableClass {
 pub fn classify(table: &str) -> Option<TableClass> {
     match table {
         "belief" => Some(TableClass::Content),
-        "epistemic_claim" => Some(TableClass::UnmappedContent),
+        // Outside this consumer's input space, not unmapped: Rows come only from `belief`, so a
+        // claim change cannot alter an answer here. A claim-as-Row consumer must reclassify it.
+        "epistemic_claim" => Some(TableClass::NonEpistemic),
         "authority_grant"
         | "authority_revocation"
         | "access_principal"

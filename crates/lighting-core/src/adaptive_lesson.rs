@@ -76,6 +76,15 @@ pub struct LessonApplicability {
     /// this predicate does not itself verify the handle.
     #[serde(default)]
     pub outcome_evidence: Option<OutcomeEvidence>,
+    /// The circumstances this lesson's outcome was verified under.
+    ///
+    /// Absent means the lesson predates circumstance recording and makes no drift claim - unknown,
+    /// not 'unchanged'. Present means: if a recorded fact is no longer declared, the situation has
+    /// changed and the lesson is not offered on the strength of evidence produced elsewhere. This
+    /// can only downgrade Applicable to NeedsReview; it never promotes and never asserts a fact is
+    /// false, only that it is no longer stated.
+    #[serde(default)]
+    pub verified_under: Option<VerifiedUnder>,
     /// Monotonic revision of this lesson.
     pub revision: u32,
     /// Set when a corrected successor replaces this lesson.
@@ -91,6 +100,15 @@ pub struct OutcomeEvidence {
     pub attributed_to: String,
     /// Source id or receipt handle where the outcome is recorded.
     pub evidence_handle: String,
+}
+
+/// The circumstances a lesson's outcome was verified under.
+///
+/// Facts only: tool and version already have their own field with their own refusal reasons, and
+/// duplicating them here would create two sources of truth for one question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedUnder {
+    pub facts: Vec<String>,
 }
 
 /// A lesson applies only to an exact tool name and, when pinned, version.
@@ -178,6 +196,14 @@ pub enum NeedsReviewReason {
     /// gate) is never `Applicable`. Preventive lessons may later use a
     /// typed trusted condition instead of an observed failure.
     RequiredFailureUndeclared,
+    /// A fact recorded when the lesson was verified is no longer declared by the task: the
+    /// circumstances have changed, so the lesson's evidence was produced elsewhere.
+    ///
+    /// A review verdict rather than a rejection: absence of a declaration is not proof the fact is
+    /// false - the task may have stopped declaring something it still satisfies. Offering the
+    /// lesson silently would be worse than asking, and rejecting it outright would discard a lesson
+    /// that may still hold.
+    EnvironmentFactGone { fact: String },
 }
 
 /// Why a [`LessonApplicability`] record is malformed.
@@ -273,6 +299,16 @@ impl LessonApplicability {
         }
         if self.exceptions.len() > MAX_LIST_ITEMS {
             return Err(LessonApplicabilityError::ExceedsBound("exceptions"));
+        }
+        if let Some(verified) = &self.verified_under {
+            if verified.facts.len() > MAX_LIST_ITEMS {
+                return Err(LessonApplicabilityError::ExceedsBound(
+                    "verified_under facts",
+                ));
+            }
+            for fact in &verified.facts {
+                check_bounded(fact, "verified_under fact", MAX_FACT_LEN)?;
+            }
         }
         for exception in &self.exceptions {
             check_bounded(exception, "exception", MAX_FACT_LEN)?;
@@ -464,6 +500,19 @@ impl LessonApplicability {
                     NeedsReviewReason::OutcomeEvidenceMissing,
                 );
             }
+            // Circumstance drift, evaluated LAST and only for a lesson that would otherwise be offered.
+            // Placed any earlier it would report an unrelated task as 'circumstances changed' when the
+            // real answer is 'this lesson does not match', which is a misleading reason rather than a
+            // conservative one - my own unrelated-task test caught exactly that.
+            if let Some(verified) = &self.verified_under {
+                for fact in &verified.facts {
+                    if !fact_present(context.facts, fact) {
+                        return ApplicabilityVerdict::NeedsReview(
+                            NeedsReviewReason::EnvironmentFactGone { fact: fact.clone() },
+                        );
+                    }
+                }
+            }
             return ApplicabilityVerdict::Applicable;
         }
         if matched_cues.is_empty() {
@@ -485,6 +534,8 @@ mod tests {
 
     fn doctor_lesson() -> LessonApplicability {
         LessonApplicability {
+            verified_under: None,
+
             trigger_cues: vec![
                 "lantern".into(),
                 "doctor".into(),
@@ -618,6 +669,67 @@ mod tests {
         assert!(matches!(
             verdict,
             ApplicabilityVerdict::NeedsReview(NeedsReviewReason::PartialCueMatch { .. })
+        ));
+    }
+
+    #[test]
+    fn circumstance_drift_downgrades_a_formerly_applicable_lesson() {
+        // A lesson learned in one situation must not be offered as settled when the situation that
+        // produced its evidence no longer holds.
+        let mut lesson = doctor_lesson();
+        lesson.verified_under = Some(VerifiedUnder {
+            facts: vec!["path-flag-present".into()],
+        });
+        let ctx = ApplicabilityContext {
+            task_cue: "lantern doctor fails: path argument missing for embedded store",
+            tool: Some(("lantern", Some("3.3.0"))),
+            facts: &["embedded-store"],
+            observed_failure: Some(FAILURE_CODE),
+        };
+        assert_eq!(
+            lesson.assess(&ctx),
+            ApplicabilityVerdict::NeedsReview(NeedsReviewReason::EnvironmentFactGone {
+                fact: "path-flag-present".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_lesson_verified_under_current_circumstances_keeps_its_verdict() {
+        // The control: drift checking must not change the verdict when nothing drifted, or it is a
+        // tax on every correct lesson instead of a guard against a stale one.
+        let mut verified = doctor_lesson();
+        verified.verified_under = Some(VerifiedUnder {
+            facts: vec!["path-flag-present".into()],
+        });
+        let facts = &["embedded-store", "path-flag-present"];
+        let ctx = ApplicabilityContext {
+            task_cue: "lantern doctor fails: path argument missing for embedded store",
+            tool: Some(("lantern", Some("3.3.0"))),
+            facts,
+            observed_failure: Some(FAILURE_CODE),
+        };
+        assert_eq!(verified.assess(&ctx), doctor_lesson().assess(&ctx));
+    }
+
+    #[test]
+    fn drift_never_promotes_and_never_masks_the_real_reason() {
+        // Two properties in one case: drift cannot create Applicable, and an unrelated task must
+        // report NoCueMatch rather than 'circumstances changed' - a misleading reason is not a
+        // conservative one.
+        let mut lesson = doctor_lesson();
+        lesson.verified_under = Some(VerifiedUnder {
+            facts: vec!["path-flag-present".into()],
+        });
+        let ctx = ApplicabilityContext {
+            task_cue: "unrelated task about something else entirely",
+            tool: Some(("lantern", Some("3.3.0"))),
+            facts: &["embedded-store"],
+            observed_failure: Some(FAILURE_CODE),
+        };
+        assert!(matches!(
+            lesson.assess(&ctx),
+            ApplicabilityVerdict::NotApplicable(NotApplicableReason::NoCueMatch)
         ));
     }
 
@@ -963,6 +1075,10 @@ mod tests {
 
         fn verdict_label(verdict: &ApplicabilityVerdict) -> String {
             match verdict {
+                ApplicabilityVerdict::NeedsReview(NeedsReviewReason::EnvironmentFactGone {
+                    ..
+                }) => "NeedsReview(EnvironmentFactGone)".into(),
+
                 ApplicabilityVerdict::Applicable => "Applicable".into(),
                 ApplicabilityVerdict::NotApplicable(NotApplicableReason::NoCueMatch) => {
                     "NotApplicable(NoCueMatch)".into()
