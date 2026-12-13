@@ -65,7 +65,10 @@ Commit `aff2efd`. Tests: `adaptive_lesson` **19/19** (was 16).
 | `claim_only_change_reuses_without_rematerialisation` (new) | 1 passed — no refusal, zero belief edits, cached answers identical to full recompute |
 | `lanternbench` (+ `ew6_resumption_fixture`) | 4 + 1 passed |
 
-Memory efficiency, measured through the existing harness rather than a new one:
+Memory efficiency, measured through the existing harness rather than a new one. **These are baseline
+measurements of current behaviour, not evidence that I improved it** — I did not change compilation
+or ranking, and claiming the 86% figure as my improvement would be exactly the kind of borrowed
+evidence this document exists to avoid:
 
 ```text
 measure: baseline_tokens=1875 envelope_tokens=252 saved=1623 (86%)
@@ -89,6 +92,18 @@ ew6-heldout scoped_envelope     tokens=382  ratio=4.96 verified_items=4
 Read plainly: the frozen handover is **4.96× larger** and, after the world changed, still
 **asserts two retired values as current** — it fails on truth, not on size. The bounded envelope is
 smaller *and* reports the two stale items explicitly instead of asserting them.
+
+## The quantified before/after for what I did change
+
+| Change | Before | After |
+|---|---|---|
+| A diff naming only a claim | Reuse refused **globally**: 100% of cached answers discarded and recomputed | No refusal, zero belief edits, cached answers identical to full recompute — **0% discarded** |
+| A lesson whose verified circumstances no longer hold | Silently offered as `Applicable` on the strength of evidence produced elsewhere | `NeedsReview(EnvironmentFactGone)` naming the gone fact, never offered as settled |
+
+The first row is a real measured transition: it is the difference between "every cached answer must
+be rebuilt" and "no cached answer needs rebuilding", asserted by
+`claim_only_change_reuses_without_rematerialisation`. The second row is a capability that did not
+exist, not a speed-up, and it is stated as such.
 
 ## What did not improve, and what it cost
 
