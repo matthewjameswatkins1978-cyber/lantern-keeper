@@ -423,6 +423,61 @@ fn no_current_table_is_unmapped() {
 }
 
 #[tokio::test]
+async fn claim_only_change_reuses_without_rematerialisation() {
+    // Task 3 measured rather than argued: a diff that names only a claim must not refuse, must
+    // produce no belief edits, and must leave cached answers reusable WITHOUT recomputation.
+    //
+    // The claim rows are named in the diff rather than written to a store: the claim write API is
+    // not part of this fixture, and a store-produced pair would add nothing to what is under test,
+    // which is the classification (claims are outside the Row input space). Saying that plainly is
+    // better than implying a stronger fixture than exists.
+    let changes = synthetic_change_set(
+        BTreeMap::from([(
+            "epistemic_claim".to_owned(),
+            vec!["epistemic_claim:c1".to_owned()],
+        )]),
+        false,
+    );
+    let stamp = stamp(&changes.from);
+    let outcome = bridge(
+        &changes,
+        Path::new("/nonexistent-claim-only-from"),
+        Path::new("/nonexistent-claim-only-to"),
+        &stamp,
+    )
+    .await
+    .expect("a claim-only diff is not an error");
+    assert!(outcome.refusals.is_empty(), "{:?}", outcome.refusals);
+    assert!(
+        outcome.batches.is_empty(),
+        "no belief edits may be produced, got {:?}",
+        outcome.batches
+    );
+
+    // Zero batches means zero rematerialisation: the consumer's cached answers are still admissible
+    // and identical to full recomputation over the (unchanged) rows. Before this change the same
+    // diff refused globally, so every cached answer had to be thrown away and rebuilt.
+    let key = SemanticKey::new("p", "goal").expect("key");
+    let query = vec![key.clone()];
+    let base = vec![row_of(&belief("g1", "p", "goal", "ship it"))];
+    let cached: BTreeMap<SemanticKey, GroupAnswer> = query
+        .iter()
+        .map(|known| (known.clone(), materialize(&base, known)))
+        .collect();
+
+    let empty = lighting_core::ChangeBatch {
+        contract: stamp.clone(),
+        from: stamp.snapshot.clone(),
+        complete: true,
+        edits: Vec::new(),
+    };
+    let reused = reuse(&stamp, &empty, &base, &cached, &query).expect("empty delta is admissible");
+    assert_eq!(reused, cached, "cached answers survive a claim-only change");
+    let oracle = full_recompute(&base, &empty, &query).expect("oracle computes");
+    assert_eq!(reused, oracle, "reuse still equals the strong oracle");
+}
+
+#[tokio::test]
 async fn authority_change_refuses_even_with_identical_content() {
     let changes = synthetic_change_set(
         BTreeMap::from([(
