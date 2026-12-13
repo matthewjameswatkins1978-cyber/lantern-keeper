@@ -212,6 +212,20 @@ impl SurrealJoinRepository {
             return Err(JoinStoreError::IdempotencyConflict);
         }
 
+        // A terminal decision must not occupy the identity slot forever. The unique index means
+        // "at most one OPEN identity", not "one identity ever": a denied or expired knock granted
+        // nothing, so locking that verified subject out permanently would be the worst of both
+        // outcomes. Closed rows keep their history and release the slot by taking a suffixed key.
+        let mut response = self
+            .store
+            .query(
+                "UPDATE join_request SET identity_key = identity_key + '#closed:' + request
+                 WHERE identity_key = $identity_key AND (state = 'denied' OR state = 'expired');",
+            )
+            .bind(("identity_key", request.identity_key.clone()))
+            .await
+            .map_err(query)?;
+        self.refuse(&mut response, "release closed identity slot")?;
         let grants_json = serde_json::to_string(&request.requested_grants)
             .map_err(|error| JoinStoreError::Query(error.to_string()))?;
         let mut response = self
@@ -459,6 +473,73 @@ impl SurrealJoinRepository {
         }
     }
 
+    /// Deny (or cancel) a pending join. One statement, because the decision is one row: no
+    /// principal, no credential and no grant are involved, so there is nothing to be atomic with.
+    ///
+    /// The identity key takes its closed suffix in the SAME update that records the refusal, so the
+    /// uniqueness slot is released at the moment of decision. Mimo's K02 guard is the reason the
+    /// suffix is confined to denied/expired rows: an APPROVED row must keep its pure identity key,
+    /// because grants change under the same identity and binding (R -> RW -> R -> regrant) and
+    /// suffixed approved rows would break identity continuity exactly where the spec tests it.
+    pub async fn deny(
+        &self,
+        request_id: &str,
+        expected_revision: i64,
+        actor: &str,
+        reason: &str,
+        now_secs: i64,
+    ) -> Result<JoinOutcome, JoinStoreError> {
+        let Some((_, join)) = self.request(request_id).await? else {
+            return Err(JoinStoreError::NotFound {
+                request: request_id.to_owned(),
+            });
+        };
+        if join.state != JoinState::Pending {
+            return Err(JoinStoreError::Domain(KnockknockError::NotPending {
+                state: join.state,
+            }));
+        }
+        if join.revision != expected_revision {
+            return Err(JoinStoreError::Conflict {
+                expected: expected_revision,
+                actual: Some(join.revision),
+            });
+        }
+        let mut response = self
+            .store
+            .query(
+                "UPDATE join_request SET state = 'denied', revision = $next, decided_by = $actor,
+                 decided_at = $now, decision_reason = $reason,
+                 identity_key = identity_key + '#closed:' + request
+                 WHERE request = $request AND revision = $expected AND state = 'pending';",
+            )
+            .bind(("request", request_id.to_owned()))
+            .bind(("expected", expected_revision))
+            .bind(("next", expected_revision + 1))
+            .bind(("actor", actor.to_owned()))
+            .bind(("reason", reason.to_owned()))
+            .bind(("now", now_secs))
+            .await
+            .map_err(query)?;
+        self.refuse(&mut response, "deny join")?;
+        let updated: Vec<Object> = response.take(0).map_err(query)?;
+        if updated.is_empty() {
+            // Lost the race with another decision: report the live revision rather than claiming a
+            // denial that did not commit.
+            let actual = self
+                .request(request_id)
+                .await?
+                .map(|(_, join)| join.revision);
+            return Err(JoinStoreError::Conflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        Ok(JoinOutcome::Applied {
+            state: JoinState::Denied,
+            revision: expected_revision + 1,
+        })
+    }
     async fn receipt(
         &self,
         idempotency_key: &str,

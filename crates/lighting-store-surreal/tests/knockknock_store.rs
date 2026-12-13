@@ -345,3 +345,69 @@ async fn timestamps_round_trip_as_seconds() {
         "the fixture must not be expired relative to wall clock"
     );
 }
+
+#[tokio::test]
+async fn a_denied_knock_releases_the_identity_slot_for_a_fresh_knock() {
+    let (join, _identity) = repository().await;
+    join.open(&request("req-first", "agent:muse"), "intent:first")
+        .await
+        .expect("opens");
+
+    let outcome = join
+        .deny(
+            "req-first",
+            0,
+            "principal:lucy",
+            "not now",
+            Utc::now().timestamp(),
+        )
+        .await
+        .expect("denies");
+    assert!(matches!(
+        outcome,
+        lighting_core::knockknock::JoinOutcome::Applied {
+            state: JoinState::Denied,
+            revision: 1
+        }
+    ));
+
+    // The whole point: a decision that granted nothing must not lock the verified agent out
+    // permanently. A second knock is a new request, and it is allowed.
+    let second = join
+        .open(&request("req-second", "agent:muse"), "intent:second")
+        .await;
+    assert!(
+        second.is_ok(),
+        "a denied agent must be able to knock again, got {second:?}"
+    );
+
+    // History is preserved: the closed row still exists, with a suffixed identity key.
+    let (_, closed) = join
+        .request("req-first")
+        .await
+        .expect("reads")
+        .expect("closed row survives");
+    assert_eq!(closed.state, JoinState::Denied);
+    assert!(
+        closed.identity_key.contains("#closed:req-first"),
+        "closed row must carry the release suffix, got {}",
+        closed.identity_key
+    );
+}
+
+#[tokio::test]
+async fn two_open_knocks_for_one_verified_identity_are_still_refused() {
+    let (join, _identity) = repository().await;
+    join.open(&request("req-open-a", "agent:muse"), "intent:a")
+        .await
+        .expect("opens");
+    // No decision yet, so the slot is still occupied: a second simultaneous knock is a duplicate
+    // identity, not a new request. This is the property the suffix must NOT weaken.
+    let duplicate = join
+        .open(&request("req-open-b", "agent:muse"), "intent:b")
+        .await;
+    assert!(
+        matches!(duplicate, Err(JoinStoreError::DuplicateIdentity { .. })),
+        "expected a duplicate refusal, got {duplicate:?}"
+    );
+}
