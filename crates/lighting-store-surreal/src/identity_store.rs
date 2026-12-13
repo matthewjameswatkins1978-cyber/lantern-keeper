@@ -55,7 +55,7 @@ DEFINE INDEX IF NOT EXISTS access_grant_principal ON access_grant FIELDS princip
 UPSERT __lighting_schema:bootstrap CONTENT {
     project: "Lantern Keeper",
     service: "Lighting",
-    schema_version: 13,
+    schema_version: 14,
     updated_at: time::now()
 };
 "#;
