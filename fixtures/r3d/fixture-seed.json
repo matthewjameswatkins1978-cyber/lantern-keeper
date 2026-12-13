@@ -1,0 +1,34 @@
+{
+  "excluded_tables": [
+    "belief_revision",
+    "memory",
+    "memory_relation",
+    "receipt",
+    "bounded_receipt",
+    "bounded_cas",
+    "trace",
+    "bridge_intent"
+  ],
+  "extra_claim": false,
+  "format": "lantern-fixture-seed/v0",
+  "id_shapes": {
+    "access_credential": "fingerprint of r3d-secret-0000",
+    "access_grant": "derived from access_principal + scope",
+    "access_principal": "r3d-principal-0000",
+    "belief": "r3d-belief-0000",
+    "epistemic_claim": "r3d-claim-0000",
+    "memory_item": "r3d-memory-item-0000"
+  },
+  "record_count": 12,
+  "revised_belief_index": null,
+  "tables": [
+    "access_credential",
+    "access_grant",
+    "access_principal",
+    "belief",
+    "epistemic_claim",
+    "memory_item"
+  ],
+  "timestamp_base": "2026-01-01T00:00:00Z",
+  "timestamp_stride_s": 1
+}
