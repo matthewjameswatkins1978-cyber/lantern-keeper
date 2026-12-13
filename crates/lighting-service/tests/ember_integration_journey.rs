@@ -17,8 +17,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode, header};
 use chrono::Utc;
-use lighting_core::epistemic::Belief;
 use lighting_core::EpistemicRepository;
+use lighting_core::epistemic::Belief;
 use lighting_core::evidence_compatibility::{EvidencePosition, EvidenceRecord, SemanticKey};
 use lighting_core::identity::{
     Access, AccessPrincipal, Caller, Credential, CredentialState, PrincipalState, ScopeGrant,
@@ -31,15 +31,19 @@ use lighting_core::{PrincipalId, RequiredFact, Scope};
 use lighting_service::epistemic_ops::EpistemicService;
 use lighting_service::{AppState, build_router, identity::IdentityMode};
 use lighting_store_surreal::{
-    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealMemoryPathRepository,
-    SurrealMemoryRepository, SurrealSourceRepository, SurrealStore, diff_snapshots,
+    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository,
+    SurrealMemoryPathRepository, SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
+    diff_snapshots,
 };
 use serde_json::Value;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 fn scratch(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("lantern-ember-journey-{label}-{}", Uuid::new_v4().simple()))
+    std::env::temp_dir().join(format!(
+        "lantern-ember-journey-{label}-{}",
+        Uuid::new_v4().simple()
+    ))
 }
 
 fn embedded_config(path: PathBuf) -> StoreConfig {
@@ -68,14 +72,24 @@ async fn open_store(label: &str) -> Result<(SurrealStore, PathBuf), Box<dyn std:
     let path = scratch(label);
     let store = SurrealStore::connect(&embedded_config(path.clone())).await?;
     store.initialise_schema().await?;
-    SurrealSourceRepository::new(store.clone()).migrate().await?;
-    SurrealMemoryPathRepository::new(store.clone()).migrate().await?;
-    SurrealMemoryRepository::new(store.clone()).migrate().await?;
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
     lighting_store_surreal::SurrealLedgerRepository::new(store.clone())
         .migrate()
         .await?;
-    SurrealIdentityRepository::new(store.clone()).migrate().await?;
-    SurrealEpistemicRepository::new(store.clone()).migrate().await?;
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
     Ok((store, path))
 }
 
@@ -86,6 +100,7 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
     let principal = PrincipalId::new("alice")?;
     identity
         .upsert_principal(&AccessPrincipal {
+            role: lighting_core::identity::PrincipalRole::Ordinary,
             id: principal.clone(),
             state: PrincipalState::Active,
             revision: 1,
@@ -287,8 +302,14 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     assert_eq!(status, StatusCode::OK, "S2 compile: {body}");
     let pack_json = body.to_string();
-    assert!(pack_json.contains("green"), "S2: own belief retrievable in scope: {pack_json}");
-    assert!(pack_json.contains("Journey native lesson"), "S2: own memory retrievable in scope");
+    assert!(
+        pack_json.contains("green"),
+        "S2: own belief retrievable in scope: {pack_json}"
+    );
+    assert!(
+        pack_json.contains("Journey native lesson"),
+        "S2: own memory retrievable in scope"
+    );
 
     // --- 3. form or revise knowledge ---------------------------------------
     let correction = |target: &str, text: &str, value: &str, key: &str| {
@@ -305,7 +326,12 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         &original,
         "POST",
         "/api/v1/corrections",
-        Some(correction(&belief_id, "journey revision one", "blue", "journey-K1")),
+        Some(correction(
+            &belief_id,
+            "journey revision one",
+            "blue",
+            "journey-K1",
+        )),
         Some(ALICE),
     )
     .await;
@@ -316,26 +342,60 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         .as_str()
         .expect("replacement belief id")
         .to_owned();
-    assert_ne!(live_id, belief_id, "S3: revision produced a new live projection");
+    assert_ne!(
+        live_id, belief_id,
+        "S3: revision produced a new live projection"
+    );
     assert_eq!(
-        body["correction"]["reconciliation"]["belief"]["current_value"],
-        "blue",
+        body["correction"]["reconciliation"]["belief"]["current_value"], "blue",
         "S3: revised projection carries the new value"
     );
-    let (status, old) = call(&original, "GET", &format!("/api/v1/beliefs/{belief_id}"), None, Some(ALICE)).await;
+    let (status, old) = call(
+        &original,
+        "GET",
+        &format!("/api/v1/beliefs/{belief_id}"),
+        None,
+        Some(ALICE),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "S3 get original: {old}");
-    assert_eq!(old["belief"]["state"], "superseded", "S3: original preserved as superseded history");
-    assert_eq!(old["belief"]["current_value"], "green", "S3: historical value intact");
-    let (status, history) =
-        call(&original, "GET", &format!("/api/v1/beliefs/{belief_id}/history"), None, Some(ALICE)).await;
+    assert_eq!(
+        old["belief"]["state"], "superseded",
+        "S3: original preserved as superseded history"
+    );
+    assert_eq!(
+        old["belief"]["current_value"], "green",
+        "S3: historical value intact"
+    );
+    let (status, history) = call(
+        &original,
+        "GET",
+        &format!("/api/v1/beliefs/{belief_id}/history"),
+        None,
+        Some(ALICE),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "S3 history: {history}");
     assert!(
-        history["revisions"].as_array().map(|r| !r.is_empty()).unwrap_or(false),
+        history["revisions"]
+            .as_array()
+            .map(|r| !r.is_empty())
+            .unwrap_or(false),
         "S3: historical retrieval non-empty: {history}"
     );
-    let (status, live) = call(&original, "GET", &format!("/api/v1/beliefs/{live_id}"), None, Some(ALICE)).await;
+    let (status, live) = call(
+        &original,
+        "GET",
+        &format!("/api/v1/beliefs/{live_id}"),
+        None,
+        Some(ALICE),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "S3 get live: {live}");
-    assert_eq!(live["belief"]["current_value"], "blue", "S3: live projection revised");
+    assert_eq!(
+        live["belief"]["current_value"], "blue",
+        "S3: live projection revised"
+    );
 
     // --- 4. preserve an unresolved objective -------------------------------
     // The objective still asserts the ORIGINAL value and no frontier is
@@ -345,14 +405,20 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         .get_belief(&lighting_core::BeliefId::new(live_id.clone())?)
         .await?
         .expect("live belief");
-    assert_eq!(belief_now.current_value, "blue", "S4: live value after first revision");
+    assert_eq!(
+        belief_now.current_value, "blue",
+        "S4: live value after first revision"
+    );
     let unresolved = pack(
         vec![fact("ember-journey", "green")],
         vec![oriented(evidence_from(&belief_now, "R1"))],
         None,
     );
     let report = assess_resumption(&unresolved).expect("S4 assess");
-    assert!(!report.answer_known(), "S4: objective unresolved — old value no longer holds");
+    assert!(
+        !report.answer_known(),
+        "S4: objective unresolved — old value no longer holds"
+    );
     assert!(!report.state_sufficient(), "S4: no frontier declared");
     assert!(
         report.evidence_required.iter().any(|request| matches!(
@@ -362,14 +428,22 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         "S4: frontier request present: {:?}",
         report.evidence_required
     );
-    eprintln!("S4 answer={:?} gaps={:?}", report.current_answer, report.resumable_state);
+    eprintln!(
+        "S4 answer={:?} gaps={:?}",
+        report.current_answer, report.resumable_state
+    );
 
     // --- 5. change a material assumption -----------------------------------
     let (status, body) = call(
         &original,
         "POST",
         "/api/v1/corrections",
-        Some(correction(&live_id, "journey assumption change", "red", "journey-K2")),
+        Some(correction(
+            &live_id,
+            "journey assumption change",
+            "red",
+            "journey-K2",
+        )),
         Some(ALICE),
     )
     .await;
@@ -379,8 +453,7 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         .expect("second replacement belief id")
         .to_owned();
     assert_eq!(
-        body["correction"]["reconciliation"]["belief"]["current_value"],
-        "red",
+        body["correction"]["reconciliation"]["belief"]["current_value"], "red",
         "S5: assumption change applied"
     );
 
@@ -396,8 +469,16 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         Some("R2"),
     );
     let resumed_report = assess_resumption(&resumed).expect("S6 assess");
-    assert!(resumed_report.answer_known(), "S6: resumed answer established: {:?}", resumed_report.current_answer);
-    assert!(resumed_report.state_sufficient(), "S6: resumed state sufficient: {:?}", resumed_report.resumable_state);
+    assert!(
+        resumed_report.answer_known(),
+        "S6: resumed answer established: {:?}",
+        resumed_report.current_answer
+    );
+    assert!(
+        resumed_report.state_sufficient(),
+        "S6: resumed state sufficient: {:?}",
+        resumed_report.resumable_state
+    );
 
     // --- 7. what remains valid vs what requires revalidation ----------------
     // Same current answer, but a STALE witness for the key is carried and a
@@ -430,11 +511,21 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         Some("R2"),
     );
     let split_report = assess_resumption(&split).expect("S7 assess");
-    eprintln!("S7 answer_known={} state={:?} preserve={:?} required={:?}",
-        split_report.answer_known(), split_report.resumable_state,
-        split_report.preserve, split_report.evidence_required);
-    assert!(split_report.answer_known(), "S7: current answer still valid");
-    assert!(!split_report.state_sufficient(), "S7: stale witness forces revalidation");
+    eprintln!(
+        "S7 answer_known={} state={:?} preserve={:?} required={:?}",
+        split_report.answer_known(),
+        split_report.resumable_state,
+        split_report.preserve,
+        split_report.evidence_required
+    );
+    assert!(
+        split_report.answer_known(),
+        "S7: current answer still valid"
+    );
+    assert!(
+        !split_report.state_sufficient(),
+        "S7: stale witness forces revalidation"
+    );
     assert!(
         matches!(
             &split_report.resumable_state,
@@ -452,8 +543,15 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         "S7: refresh request targets exactly the stale record: {:?}",
         split_report.evidence_required
     );
-    assert_eq!(split_report.preserve.len(), 1, "S7: rejected alternative preserved");
-    assert_eq!(split_report.preserve[0].source_pointer.as_deref(), Some("journey:pointer"));
+    assert_eq!(
+        split_report.preserve.len(),
+        1,
+        "S7: rejected alternative preserved"
+    );
+    assert_eq!(
+        split_report.preserve[0].source_pointer.as_deref(),
+        Some("journey:pointer")
+    );
 
     // --- 8. export, restore, repeat ----------------------------------------
     let export_dir = scratch("export");
@@ -489,7 +587,10 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         format!("{after_wrong:?}") == format!("{before_wrong:?}"),
         "S8 DECISION drift on ungranted scope: before={before_wrong:?} after={after_wrong:?}"
     );
-    assert!(after_ok.is_ok() && after_wrong.is_err(), "S8: decisions preserved");
+    assert!(
+        after_ok.is_ok() && after_wrong.is_err(),
+        "S8: decisions preserved"
+    );
 
     // The restored system is byte-comparable at the snapshot level.
     let restored_export = scratch("restored-export");
@@ -561,8 +662,15 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
     let body: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(status, StatusCode::OK, "S8 routed read on restored store: {body}");
-    assert!(body.to_string().contains("red"), "S8: restored store serves the revised value");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "S8 routed read on restored store: {body}"
+    );
+    assert!(
+        body.to_string().contains("red"),
+        "S8: restored store serves the revised value"
+    );
 
     // --- 8b. converted-row provenance leg ----------------------------------
     // Restore D1-converted rows into the SAME restored store and assert the
@@ -575,7 +683,10 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         Some("journey"),
     )
     .await?;
-    assert_eq!(converted_outcome.report.rows_refused, 0, "converted fixture refuses nothing");
+    assert_eq!(
+        converted_outcome.report.rows_refused, 0,
+        "converted fixture refuses nothing"
+    );
     let after = restored_store.restore_from(&converted_dir).await?;
     assert!(after.verified, "converted rows restore verified");
 
@@ -583,7 +694,10 @@ async fn ember_eight_step_journey() -> Result<(), Box<dyn std::error::Error>> {
         .get_claim(&lighting_core::ClaimId::new("claim_journey".to_owned())?)
         .await?
         .expect("converted claim readable");
-    assert_eq!(converted_claim.extractor, "d1-import", "provenance marker: claim");
+    assert_eq!(
+        converted_claim.extractor, "d1-import",
+        "provenance marker: claim"
+    );
     let converted_belief = restored_repo
         .get_belief(&lighting_core::BeliefId::new("belief_journey".to_owned())?)
         .await?

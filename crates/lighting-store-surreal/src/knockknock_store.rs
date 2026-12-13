@@ -371,8 +371,12 @@ impl SurrealJoinRepository {
         );
         // 3. Principal.
         statements.push(
+            // Role is written explicitly and is always Ordinary here: a join admits an ordinary
+            // agent. Steward, owner, enroller and broker roles are never created by approval, so a
+            // steward cannot mint peers through the join surface.
             "UPSERT type::record('access_principal', $principal_record) CONTENT {
-                principal: $principal, state: 'active', revision: 0, updated_at: $now_datetime
+                principal: $principal, state: 'active', role: 'ordinary', revision: 0,
+                updated_at: $now_datetime
              }"
             .to_owned(),
         );
@@ -450,6 +454,20 @@ impl SurrealJoinRepository {
                 outcome: "APPLIED".to_owned(),
                 effective_verified: true,
             }),
+            Err(JoinStoreError::StatementRejected { detail, .. })
+                if detail.contains("write conflict") || detail.contains("Transaction conflict") =>
+            {
+                // The engine refused the commit because a concurrent writer committed first.
+                // Report the live revision so the caller rereads rather than guessing.
+                let actual = self
+                    .request(plan.request_id)
+                    .await?
+                    .map(|(_, join)| join.revision);
+                Err(JoinStoreError::Conflict {
+                    expected: plan.expected_revision,
+                    actual,
+                })
+            }
             Err(JoinStoreError::StatementRejected { detail, .. })
                 if detail.contains("join_cas_unique") =>
             {

@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use lighting_core::identity::{
-    Access, AccessPrincipal, Caller, Credential, CredentialState, IdentityError, PrincipalState,
-    ScopeGrant, authorize, credential_fingerprint, resolve_caller,
+    Access, AccessPrincipal, Caller, Credential, CredentialState, IdentityError, PrincipalRole,
+    PrincipalState, ScopeGrant, authorize, credential_fingerprint, resolve_caller,
 };
 use lighting_core::{PrincipalId, Scope};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ const SCHEMA_MIGRATION_V13: &str = r#"
 DEFINE TABLE IF NOT EXISTS access_principal SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS principal ON access_principal TYPE string;
 DEFINE FIELD IF NOT EXISTS state ON access_principal TYPE string;
+DEFINE FIELD IF NOT EXISTS role ON access_principal TYPE string;
 DEFINE FIELD IF NOT EXISTS revision ON access_principal TYPE int;
 DEFINE FIELD IF NOT EXISTS updated_at ON access_principal TYPE datetime;
 DEFINE INDEX IF NOT EXISTS access_principal_unique ON access_principal FIELDS principal UNIQUE;
@@ -169,6 +170,7 @@ impl SurrealIdentityRepository {
                 "UPSERT type::record('access_principal', $id) CONTENT {
                     principal: $principal,
                     state: $state,
+                    role: $role,
                     revision: $revision,
                     updated_at: $updated_at
                  };",
@@ -176,6 +178,7 @@ impl SurrealIdentityRepository {
             .bind(("id", id))
             .bind(("principal", principal.id.to_string()))
             .bind(("state", principal.state.as_str().to_owned()))
+            .bind(("role", principal.role.as_str().to_owned()))
             .bind(("revision", principal.revision as i64))
             .bind(("updated_at", principal.updated_at))
             .await
@@ -379,9 +382,16 @@ fn decode_principal(row: &Object) -> Result<AccessPrincipal, SurrealIdentityErro
     let state = text_field(row, "state")
         .and_then(|value| PrincipalState::parse(&value))
         .ok_or(SurrealIdentityError::Decode)?;
+    // A missing or unrecognised role REFUSES. Coercing it to Ordinary would be a quiet demotion
+    // and coercing it to Steward would be a privilege grant, and either would pass a test that
+    // only checks the principal loads. This is the same rule as schema drift: refuse by name.
+    let role = text_field(row, "role")
+        .and_then(|value| PrincipalRole::parse(&value))
+        .ok_or(SurrealIdentityError::Decode)?;
     Ok(AccessPrincipal {
         id: PrincipalId::new(id).map_err(|_| SurrealIdentityError::Decode)?,
         state,
+        role,
         revision: int_field(row, "revision").unwrap_or(0).max(0) as u64,
         updated_at: datetime_field(row, "updated_at").unwrap_or_else(Utc::now),
     })

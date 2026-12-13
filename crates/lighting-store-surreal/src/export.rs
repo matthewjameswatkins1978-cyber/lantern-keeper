@@ -100,6 +100,27 @@ pub const MISSING_SAMPLE_LIMIT: usize = 20;
 pub const RESTORE_BATCH_RECORDS: usize = 100;
 
 /// One record read back from an export directory.
+/// Refuse an access principal that carries no role, by name, before any write.
+///
+/// Kept as its own function so the rule can be tested directly rather than only through a
+/// hand-crafted export directory: the refusal is the security property, and a rule that can only
+/// be exercised by fabricating a file format is a rule nobody will pin.
+fn require_principal_roles(table: &str, records: &[&ExportRecord]) -> Result<(), ExportError> {
+    if table != "access_principal" {
+        return Ok(());
+    }
+    for record in records {
+        if record.record.get("role").is_none_or(Value::is_null) {
+            return Err(ExportError::InvalidManifest(format!(
+                "access principal {} carries no role; schema {} requires an explicit role, so this export must be imported with an operator-supplied role mapping rather than restored with an inferred one",
+                record.key,
+                crate::schema::NATIVE_SCHEMA_VERSION
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct ExportRecord {
     table: String,
     key: String,
@@ -243,6 +264,14 @@ impl SurrealStore {
         }
 
         for (table, records) in grouped {
+            // A principal without a role is refused BY NAME before any write, whatever schema
+            // version the export claims. Defaulting it would be the one thing this schema change
+            // must never do: Ordinary silently demotes a steward, Steward grants authority, and
+            // neither is visible in a passing restore. An older export therefore needs an
+            // operator-supplied role mapping, which is a deliberate action rather than an
+            // inferred one.
+            require_principal_roles(table, &records)?;
+
             tables.push(table.to_owned());
             let held = self.existing_keys(table).await?;
             let mut pending: Vec<&ExportRecord> = Vec::new();
@@ -338,8 +367,9 @@ impl SurrealStore {
         // Schema version is enforced here, before any write. An export from a
         // newer schema is refused rather than partially restored: the older
         // binary cannot know what the newer records mean, and a silent partial
-        // restore is worse than a refusal. Older exports are accepted -
-        // migrations have already run against the target.
+        // restore is worse than a refusal. Older exports are judged by what they
+        // actually CONTAIN rather than by their number: see the role check below,
+        // which refuses an access principal that carries no role.
         if let Some(export_version) = manifest.get("schema_version").and_then(Value::as_i64) {
             let native_version = crate::schema::NATIVE_SCHEMA_VERSION;
             if export_version > native_version {
@@ -837,4 +867,59 @@ pub async fn record_in_snapshot(
         .iter()
         .find(|record| record.table == table && record.key == key)
         .map(|record| record.record.clone()))
+}
+
+#[cfg(test)]
+mod principal_role_guard {
+    use super::*;
+    use serde_json::json;
+
+    fn record(key: &str, record: Value) -> ExportRecord {
+        ExportRecord {
+            table: "access_principal".to_owned(),
+            key: key.to_owned(),
+            record,
+        }
+    }
+
+    #[test]
+    fn a_principal_without_a_role_is_refused_by_name() {
+        let bare = record("principal:muse", json!({ "principal": "principal:muse" }));
+        let error = require_principal_roles("access_principal", &[&bare])
+            .expect_err("a roleless principal must be refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("principal:muse"),
+            "refusal must name the record, got: {text}"
+        );
+        assert!(
+            text.contains("operator-supplied role mapping"),
+            "refusal must say what the operator has to do, got: {text}"
+        );
+    }
+
+    #[test]
+    fn a_null_role_is_refused_like_a_missing_one() {
+        let null_role = record(
+            "principal:lucy",
+            json!({ "principal": "principal:lucy", "role": null }),
+        );
+        assert!(require_principal_roles("access_principal", &[&null_role]).is_err());
+    }
+
+    #[test]
+    fn a_principal_with_a_role_passes_and_other_tables_are_untouched() {
+        let with_role = record(
+            "principal:lucy",
+            json!({ "principal": "principal:lucy", "role": "steward" }),
+        );
+        assert!(require_principal_roles("access_principal", &[&with_role]).is_ok());
+
+        let memory = ExportRecord {
+            table: "memory_item".to_owned(),
+            key: "m1".to_owned(),
+            record: json!({ "content": "no role here" }),
+        };
+        assert!(require_principal_roles("memory_item", &[&memory]).is_ok());
+    }
 }

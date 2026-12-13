@@ -67,6 +67,7 @@ async fn enrol(
 ) -> Result<(), Box<dyn std::error::Error>> {
     repository
         .upsert_principal(&AccessPrincipal {
+            role: lighting_core::identity::PrincipalRole::Ordinary,
             id: principal_id(name),
             state: PrincipalState::Active,
             revision: 1,
@@ -239,6 +240,7 @@ async fn suspended_principal_is_refused_with_a_live_credential()
 
     repository
         .upsert_principal(&AccessPrincipal {
+            role: lighting_core::identity::PrincipalRole::Ordinary,
             id: principal_id("alice"),
             state: PrincipalState::Suspended,
             revision: 2,

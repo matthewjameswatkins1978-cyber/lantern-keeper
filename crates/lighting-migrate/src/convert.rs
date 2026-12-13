@@ -942,9 +942,30 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
                 "updated_at".to_owned(),
                 required_timestamp(row, "updated_at")?.into(),
             );
-            if row.values.contains_key("workshop_steward") {
-                warnings.push("workshop_steward_dropped");
-            }
+            // Role is IMPORTED, not dropped. Hosted carries `workshop_steward` as a column on
+            // access_principal, so the authoritative legacy model is already principal-scoped:
+            // mapping it here matches that model instead of inventing a native-only convention.
+            // A row without the flag is an ordinary principal, which is a statement about the
+            // hosted row, not a default chosen for convenience.
+            let is_steward = match row.values.get("workshop_steward") {
+                None | Some(D1Value::Null) => false,
+                Some(D1Value::Integer(value)) => *value != 0,
+                Some(D1Value::Text(value)) => match value.trim() {
+                    "0" | "false" | "" => false,
+                    "1" | "true" => true,
+                    // A flag we cannot read is REFUSED, not guessed: importing it as Ordinary
+                    // would silently demote a steward, and as Steward would grant authority the
+                    // hosted row may not carry. Refusal is counted; a guess is not.
+                    _ => return Err("workshop_steward_unreadable".to_owned()),
+                },
+                Some(D1Value::Real(value)) => *value != 0.0,
+            };
+            object.insert(
+                "role".to_owned(),
+                lighting_core::identity::PrincipalRole::from_hosted_steward_flag(is_steward)
+                    .as_str()
+                    .into(),
+            );
             if row.values.contains_key("cas_nonce") {
                 warnings.push("cas_nonce_dropped");
             }

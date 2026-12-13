@@ -21,8 +21,8 @@ use lighting_core::{PrincipalId, Scope};
 use lighting_service::epistemic_ops::EpistemicService;
 use lighting_service::{AppState, build_router, identity::IdentityMode};
 use lighting_store_surreal::{
-    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealMemoryPathRepository,
-    SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
+    StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository,
+    SurrealMemoryPathRepository, SurrealMemoryRepository, SurrealSourceRepository, SurrealStore,
 };
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -65,11 +65,26 @@ struct PrincipalSpec {
     secret: &'static str,
 }
 
-const ALICE: PrincipalSpec = PrincipalSpec { name: "alice", secret: "ember-alice-secret" };
-const BOB: PrincipalSpec = PrincipalSpec { name: "bob", secret: "ember-bob-secret" };
-const DAVE: PrincipalSpec = PrincipalSpec { name: "dave", secret: "ember-dave-secret" };
-const ERIN: PrincipalSpec = PrincipalSpec { name: "erin", secret: "ember-erin-secret" };
-const FRANK: PrincipalSpec = PrincipalSpec { name: "frank", secret: "ember-frank-secret" };
+const ALICE: PrincipalSpec = PrincipalSpec {
+    name: "alice",
+    secret: "ember-alice-secret",
+};
+const BOB: PrincipalSpec = PrincipalSpec {
+    name: "bob",
+    secret: "ember-bob-secret",
+};
+const DAVE: PrincipalSpec = PrincipalSpec {
+    name: "dave",
+    secret: "ember-dave-secret",
+};
+const ERIN: PrincipalSpec = PrincipalSpec {
+    name: "erin",
+    secret: "ember-erin-secret",
+};
+const FRANK: PrincipalSpec = PrincipalSpec {
+    name: "frank",
+    secret: "ember-frank-secret",
+};
 
 struct Harness {
     app: axum::Router,
@@ -92,6 +107,7 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
         let principal = PrincipalId::new(spec.name)?;
         identity
             .upsert_principal(&AccessPrincipal {
+                role: lighting_core::identity::PrincipalRole::Ordinary,
                 id: principal.clone(),
                 state: PrincipalState::Active,
                 revision: 1,
@@ -123,10 +139,7 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
             .await?;
     }
 
-    let identity_service = lighting_service::identity::IdentityService::new(
-        identity.clone(),
-        mode,
-    );
+    let identity_service = lighting_service::identity::IdentityService::new(identity.clone(), mode);
 
     SurrealMemoryRepository::new(store.clone())
         .migrate()
@@ -138,8 +151,12 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
 
     // new_with_evidence so correction's text-evidence path (source + memory
     // path repos) is configured the way production wires it.
-    SurrealSourceRepository::new(store.clone()).migrate().await?;
-    SurrealMemoryPathRepository::new(store.clone()).migrate().await?;
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
     let epistemic = EpistemicService::new_with_evidence(
         Arc::new(SurrealEpistemicRepository::new(store.clone())),
         Arc::new(SurrealSourceRepository::new(store.clone())),
@@ -269,8 +286,14 @@ async fn b1_router_gate_refuses_every_mutating_route_with_invalid_body()
     let (status, body) = call(&harness, "POST", "/api/v1/claims", None, Some("Basic xyz")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(code(&body), "malformed_authorization");
-    let (status, body) =
-        call(&harness, "POST", "/api/v1/claims", None, Some("Bearer wrong-secret")).await;
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/claims",
+        None,
+        Some("Bearer wrong-secret"),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(code(&body), "credential_unknown");
     // Unscoped GET reads are unscoped by design and stay open in Require mode.
@@ -284,8 +307,7 @@ async fn b1_router_gate_refuses_every_mutating_route_with_invalid_body()
 /// Authenticated-but-ungranted is a 403, not a 401 — and a read-only grant
 /// passes reads while failing writes on the same routes.
 #[tokio::test]
-async fn b2_grant_exactness_read_only_vs_write()
--> Result<(), Box<dyn std::error::Error>> {
+async fn b2_grant_exactness_read_only_vs_write() -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("grant-exactness", IdentityMode::Require).await?;
 
     // erin: valid credential, no grants at all.
@@ -336,7 +358,11 @@ async fn b2_grant_exactness_read_only_vs_write()
         Some(&bearer(DAVE.secret)),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "read grant must admit reads: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "read grant must admit reads: {body}"
+    );
     // ...and not an ungranted scope.
     let (status, body) = call(
         &harness,
@@ -358,8 +384,7 @@ async fn b2_grant_exactness_read_only_vs_write()
 
 /// Revocation takes effect on the very next request, for that credential only.
 #[tokio::test]
-async fn b3_revocation_stops_that_credential_only()
--> Result<(), Box<dyn std::error::Error>> {
+async fn b3_revocation_stops_that_credential_only() -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("revocation", IdentityMode::Require).await?;
 
     let (status, _) = call(
@@ -370,7 +395,11 @@ async fn b3_revocation_stops_that_credential_only()
         Some(&bearer(ALICE.secret)),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "alice writes before revocation");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "alice writes before revocation"
+    );
 
     let fingerprint = credential_fingerprint(ALICE.secret)?;
     assert!(
@@ -408,8 +437,7 @@ async fn b3_revocation_stops_that_credential_only()
 /// receipt, a changed payload conflicts, and a different principal with the
 /// same client key must NOT receive the first principal's receipt.
 #[tokio::test]
-async fn b4_idempotency_is_principal_partitioned()
--> Result<(), Box<dyn std::error::Error>> {
+async fn b4_idempotency_is_principal_partitioned() -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("idempotency", IdentityMode::Require).await?;
 
     let (status, body) = call(
@@ -421,10 +449,7 @@ async fn b4_idempotency_is_principal_partitioned()
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "belief setup: {body}");
-    let belief_id = body["belief"]["id"]
-        .as_str()
-        .expect("belief id")
-        .to_owned();
+    let belief_id = body["belief"]["id"].as_str().expect("belief id").to_owned();
 
     let correction = |text: &str| {
         serde_json::json!({
@@ -458,7 +483,10 @@ async fn b4_idempotency_is_principal_partitioned()
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "replay: {replay}");
-    assert_eq!(replay["claim"]["id"], first_claim, "replay must return the stored receipt");
+    assert_eq!(
+        replay["claim"]["id"], first_claim,
+        "replay must return the stored receipt"
+    );
 
     // Same principal, same key, CHANGED payload -> conflict, nothing applied.
     let (status, body) = call(
@@ -503,16 +531,24 @@ async fn b4_idempotency_is_principal_partitioned()
 async fn b5_off_mode_still_resolves_a_presented_credential()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("off-mode", IdentityMode::Off).await?;
-    let (status, body) =
-        call(&harness, "POST", "/api/v1/claims", Some(claim_body()), Some("Bearer wrong-secret"))
-            .await;
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/claims",
+        Some(claim_body()),
+        Some("Bearer wrong-secret"),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_eq!(code(&body), "credential_unknown");
 
     // No credential at all keeps the legacy permissive behaviour.
-    let (status, _) =
-        call(&harness, "POST", "/api/v1/claims", Some(claim_body()), None).await;
-    assert_eq!(status, StatusCode::CREATED, "Off mode stays permissive without a credential");
+    let (status, _) = call(&harness, "POST", "/api/v1/claims", Some(claim_body()), None).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "Off mode stays permissive without a credential"
+    );
 
     let _ = std::fs::remove_dir_all(&harness._path);
     Ok(())
@@ -522,8 +558,7 @@ async fn b5_off_mode_still_resolves_a_presented_credential()
 /// unbound soft-memory row (the migrated-row shape) or a foreign-scope belief,
 /// while still surfacing the caller's own in-scope belief (positive control).
 #[tokio::test]
-async fn b6_context_compile_indirect_reachability()
--> Result<(), Box<dyn std::error::Error>> {
+async fn b6_context_compile_indirect_reachability() -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("a1b-compile", IdentityMode::Require).await?;
 
     // Positive control: alice's own lantern-scope belief.
@@ -534,7 +569,12 @@ async fn b6_context_compile_indirect_reachability()
         &harness,
         "POST",
         "/api/v1/beliefs",
-        Some(belief_body("matthew", "ember-own-marker", "EMBER-OWN-MARKER", &lantern())),
+        Some(belief_body(
+            "matthew",
+            "ember-own-marker",
+            "EMBER-OWN-MARKER",
+            &lantern(),
+        )),
         Some(&bearer(ALICE.secret)),
     )
     .await;
@@ -545,7 +585,12 @@ async fn b6_context_compile_indirect_reachability()
         &harness,
         "POST",
         "/api/v1/beliefs",
-        Some(belief_body("matthew", "ember-foreign-marker", "EMBER-FOREIGN-MARKER", &other())),
+        Some(belief_body(
+            "matthew",
+            "ember-foreign-marker",
+            "EMBER-FOREIGN-MARKER",
+            &other(),
+        )),
         Some(&bearer(FRANK.secret)),
     )
     .await;
@@ -610,27 +655,36 @@ async fn b6_context_compile_indirect_reachability()
 /// `require` with an unwired identity service looks enforced and does nothing
 /// (the defect class DeepSeek shipped and then fixed in production wiring).
 #[tokio::test]
-async fn b7_version_reports_enforcement_facts()
--> Result<(), Box<dyn std::error::Error>> {
+async fn b7_version_reports_enforcement_facts() -> Result<(), Box<dyn std::error::Error>> {
     let require = harness("version-require", IdentityMode::Require).await?;
     let (status, body) = call(&require, "GET", "/api/v1/version", None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["auth_mode"], "require", "{body}");
-    assert_eq!(body["identity_wired"], true, "require mode must be wired: {body}");
+    assert_eq!(
+        body["identity_wired"], true,
+        "require mode must be wired: {body}"
+    );
     assert!(
         body["native_schema_version"].is_number(),
         "native schema version reported alongside enforcement: {body}"
     );
     // The reported facts agree with behaviour: anonymous mutating call refused.
     let (status, _) = call(&require, "POST", "/api/v1/claims", Some(claim_body()), None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "reported require must actually enforce");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "reported require must actually enforce"
+    );
     let _ = std::fs::remove_dir_all(&require._path);
 
     let off = harness("version-off", IdentityMode::Off).await?;
     let (status, body) = call(&off, "GET", "/api/v1/version", None, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["auth_mode"], "off", "{body}");
-    assert_eq!(body["identity_wired"], true, "Off mode still wires identity for presented credentials: {body}");
+    assert_eq!(
+        body["identity_wired"], true,
+        "Off mode still wires identity for presented credentials: {body}"
+    );
     let _ = std::fs::remove_dir_all(&off._path);
     Ok(())
 }
