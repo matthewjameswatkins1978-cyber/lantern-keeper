@@ -207,13 +207,19 @@ exist, not a speed-up, and it is stated as such.
 
 ## What did not improve, and what it cost
 
-- **Task 4 (memory efficiency: retrieval relevance, context consumption, unnecessary reads) has not
-  started.** No number is claimed for it.
-- **Task 3 is now measured at the consumer level, but not with store-written claim rows.** A diff
-  naming only a claim yields no refusal, no belief edits, and cached answers identical to full
-  recomputation (`claim_only_change_reuses_without_rematerialisation`). What is still missing is a
-  fixture that writes real claim records into two snapshots — the claim write API is outside this
-  fixture, and I have said so in the test rather than implying a stronger fixture than exists.
+- **Task 4 started and measured; its cross-scope half is deliberately refused.** Relevance is measured
+  at smoke and corpus scale with the tie policy stated, and the claim-churn result is an efficiency
+  result (100% of cached answers recomputed -> 0%). What is NOT done is bounded cross-scope discovery,
+  because every route either widened readable scope or disclosed the EXISTENCE of records a holder
+  cannot read. That needs an authority decision this lane does not own.
+- **Task 3 correction, because my earlier text was wrong.** I wrote that a real claim-churn fixture was
+  impossible "because the claim write API is outside this fixture". That was false:
+  `EpistemicRepository::store_claim` exists (`epistemic_store.rs:203`). I had grepped for one method
+  name, not found it, and turned a blind spot into a stated limitation. `claim_churn_snapshots.rs` now
+  writes real claim rows into two real exports and asserts: the `epistemic_claim` entries are
+  non-empty, the `belief` entries are empty across added/changed/removed, the bridge refuses nothing,
+  and it produces zero belief edits. The synthetic-diff test is kept, with its own comment, because it
+  tests the classification in isolation - but it is no longer the only evidence.
 - **Task 2 has all four arms measured, with the fourth composed rather than parallel.** Interruption is
   now part of the comparison: the existing kill drill asserts that an interrupted-and-resumed restore
   produces the **same snapshot content hash** as a clean restore of the same export
