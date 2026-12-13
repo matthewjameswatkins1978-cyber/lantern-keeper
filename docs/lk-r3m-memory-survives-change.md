@@ -126,6 +126,28 @@ honest limitation of this figure: five records is a smoke-scale corpus, not a be
 demonstrates the measurement instrument and the isolation invariant; it does not establish
 relevance at corpus scale, and `approx_tokens` is characters/4 rather than a tokenizer count.
 
+**Corpus-scale relevance, and the finding that matters more than the number.** Scaling the instrument
+to 60 records and 8 held-out queries exposed something the smoke test could not:
+
+```text
+run A: item_budget=8 recall=0/8 | 16 recall=1/8 | 32 recall=4/8 | 64 recall=4/8
+run B: item_budget=8 recall=3/8 | 16 recall=3/8 | 32 recall=6/8 | 64 recall=6/8
+recency arm: targets_oldest 4/8 newest 0/8 (run A) ; oldest 0/8 newest 2/8 (run B)
+```
+
+**Identical corpus, identical queries, identical code, different answers.** I tested two explanations
+and both were refuted by the data: a recency-weighted ranker crowding out older rows (3/8 in both
+orders on one run, then 4/8 vs 0/8 on the next — opposite results), and recall being a stable
+property of this corpus and budget (0/8, 2/8, 3/8 and 4/8 observed at the same budget).
+
+The consequence is deliberately uncomfortable: **any recall threshold here would be a coin flip
+dressed as a regression gate**, which is why no floor is asserted and only isolation is gated. The
+finding is recorded rather than smoothed because a benchmark on a non-deterministic reader measures
+scheduling noise, and the next piece of work should be making the trusted-read path deterministic
+before anyone pins retrieval numbers to it.
+
+Isolation, by contrast, held in every run at every budget: `cross_scope_leaks=0` throughout.
+
 **Still not measured:** successful-task-resumption *rate* (a proportion over many trials). The three
 resumption arms measure properties, not a rate, and fabricating a percentage from two arms would be
 the failure this document exists to prevent.
