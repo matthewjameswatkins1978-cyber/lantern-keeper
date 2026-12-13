@@ -124,3 +124,68 @@ $env:LIGHTING_SURREAL_ENDPOINT = 'ws://127.0.0.1:8010'
 
 Raw logs: `%TEMP%\r3d-qual-embedded.log`, `%TEMP%\r3d-qual-remote.log`,
 `%TEMP%\r3d-restore-interruption*.log`.
+
+## Closure addendum (2026-12-13, after the qualification run above)
+
+**Fixture generator (commit `fe99754677dab80c9ce95d641348eace8f6f2199`).**
+`crates/lighting-store-surreal/tests/r3d_fixture_manifest.rs` — 2/2 green on
+first run. Regeneration gate: the same seed into three fresh stores produced
+three identical `export_hash` values (`9d4aae3c...2aa9f`). Before/after pair
+from two seeds into two fresh stores: before `9d4aae3c...2aa9f`, after
+`c3cec3e7...0b5f12`; changed tables derived line-level from the pair alone =
+`["belief", "epistemic_claim"]`; counts exactly 12 in all six named tables;
+`belief_revision` / `memory` / `memory_relation` all 0. Seeds committed at
+`fixtures/r3d/`. Every timestamp is seed-pinned (no wall-clock anywhere on
+the generation path), ids are overridden after construction because the
+constructors assign `Uuid::new_v4()` and the store persists the struct id in
+both the row and the payload, and the before/after sides are never a mutated
+store.
+
+**Seam check (independent, run by LK-R3-M).** Seven applicable checks PASS
+via `crates/lighting-store-surreal/tests/external_fixture_seam.rs` on
+integration `c911f2802d8412950665f842e0c7197a968e6351` (pair supplied by
+environment): both sides present and parsed; hashes recomputed through the
+repository's own reader (before `9d4aae3cd8c6`, after `c3cec3e7887d`);
+claimed == recomputed; schema contract Some(13)/Some(13) against NATIVE 14;
+delta derivable with `truncated=false`; touched tables exactly the two
+expected; instrument stability across the three regenerations.
+
+**Schema-bookkeeping finding (found at handoff, fixed in the peer's lane).**
+`NATIVE_SCHEMA_VERSION = 14` (schema.rs:7, bumped by `fa5620f`) while
+identity's `SCHEMA_MIGRATION_V13` still stamped the bootstrap record with the
+literal 13 — no code path wrote 14, so *every* authentic `export_to`
+recorded 13 (the 14s in tests are hand-written manifests). Verified
+line-by-line by LK-R3-M, who confirmed it was a defect in his own commit and
+fixed it on integration (identity now stamps `NATIVE_SCHEMA_VERSION`;
+identity_boundary 7, export_restore 5, knockknock_store 11,
+native_identity_routes 15 green afterwards). NOT fixed, recorded as a product
+finding: migrates stamp the shared bootstrap independently, so a later
+migrate can regress the value — the durable fix is a monotone bootstrap
+write (max of current and new) owned by the store lane.
+
+**Tree attribution for the schema numbers.** The 13/13 belongs to THIS
+branch (`fe99754`-era identity stamping), not to integration: after the
+peer's fix, a regeneration in the combined tree records 14 in the manifest,
+where this branch records 13. `export_hash` is computed over record content
+and the manifest embeds that hash, so the hash structurally cannot cover the
+manifest, and the bootstrap record is not export content — the 13→14 field
+change leaves the pair hashes unaffected. The export directories still
+differ at the manifest layer, so a regenerated pair in any new tree gets a
+fresh run of the eight checks rather than assumed continuity: this branch's
+pair is the one verified at `fe99754`, and a new pair is a new verification.
+
+**Release-mode interruption drill (peer's fixed drill, this host).**
+Defaults 20000 records / 2000 ms: left 1900 of 20000, resumed created 18100
+skipped 1900 verified true, `export_hash 989bf465a321` on both sides, 2/2.
+Override 5000 / 1500 ms: left 1100, created 3900 skipped 1100 verified,
+`d53820a8a27d` on both sides, 2/2. Neither diagnostic fired — startup sits
+inside the window on this host and 20000 keeps headroom against its speed.
+
+**Integration state at closure.** PR #57 is MERGED: its head `5749813` is
+this branch's base and now in master. The combined candidate PR #59 (base
+master, head `c911f28` on `lk/r3m-integration`) carries this lane's receipt
+(`55922a1`) plus the peer's memory lane, the pre-registered seam-check doc,
+the executable seam test and the bootstrap fix; this branch additionally
+carries the generator commit `fe99754`, not yet in integration. Remaining
+gates: merge decisions (Lucy), PR #59 vs #58 supersession (peer's call to
+Lucy), and the monotone-bootstrap product finding.
