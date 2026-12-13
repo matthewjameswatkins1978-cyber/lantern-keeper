@@ -62,6 +62,20 @@ Commit `aff2efd`. Tests: `adaptive_lesson` **19/19** (was 16).
 | `ew6_applicability_wiring` | 1 passed |
 | `adaptive_lesson_transfer` | 3 passed |
 | workspace `cargo check --all-targets` | clean |
+| `claim_only_change_reuses_without_rematerialisation` (new) | 1 passed — no refusal, zero belief edits, cached answers identical to full recompute |
+| `lanternbench` (+ `ew6_resumption_fixture`) | 4 + 1 passed |
+
+Memory efficiency, measured through the existing harness rather than a new one:
+
+```text
+measure: baseline_tokens=1875 envelope_tokens=252 saved=1623 (86%)
+         verified_items=6 suppressed=36 next=1 sections=2 stale_ids=1
+```
+
+Read plainly: the compiled context is **86% smaller** than the baseline pack (252 vs 1875 tokens)
+while carrying 6 verified items and suppressing **36** that were not worth the context, and still
+naming the 1 stale id. Efficiency here is not achieved by dropping knowledge: the suppressed items
+are counted, and the stale one is disclosed rather than omitted silently.
 
 Resumption-versus-handover, reusing the existing `ew6_heldout_resumption` harness rather than
 writing a second benchmark:
@@ -80,9 +94,13 @@ smaller *and* reports the two stale items explicitly instead of asserting them.
 
 - **Task 4 (memory efficiency: retrieval relevance, context consumption, unnecessary reads) has not
   started.** No number is claimed for it.
-- **Task 3's second half is not measured end-to-end.** Claim churn no longer refuses, but I have not
-  measured a cache-reuse scenario through the bridge with a real claim-only diff at the service
-  level; the evidence is classification-level plus one bridge test.
+- **Task 3 is now measured at the consumer level, but not with store-written claim rows.** A diff
+  naming only a claim yields no refusal, no belief edits, and cached answers identical to full
+  recomputation (`claim_only_change_reuses_without_rematerialisation`). What is still missing is a
+  fixture that writes real claim records into two snapshots — the claim write API is outside this
+  fixture, and I have said so in the test rather than implying a stronger fixture than exists.
+- **Task 2 has one arm, not four.** Frozen handover versus bounded resumption is measured. Model
+  replacement and migration between persistence environments are not, and the mission asks for both.
 - **Cost of the changes:** one new optional field on `LessonApplicability` (7 construction sites
   updated), one new enum variant, and a reclassification. No schema change, no persistence change,
   no authority change. `UnmappedContent` is now unused by any table, which is a fact worth noticing
