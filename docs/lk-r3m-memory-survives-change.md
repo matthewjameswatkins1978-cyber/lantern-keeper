@@ -151,7 +151,13 @@ exist, not a speed-up, and it is stated as such.
   recomputation (`claim_only_change_reuses_without_rematerialisation`). What is still missing is a
   fixture that writes real claim records into two snapshots — the claim write API is outside this
   fixture, and I have said so in the test rather than implying a stronger fixture than exists.
-- **Task 2 has three arms, not four.** Measured: frozen handover versus bounded resumption (above);
+- **Task 2 has all four arms measured, with the fourth composed rather than parallel.** Interruption is
+  now part of the comparison: the existing kill drill asserts that an interrupted-and-resumed restore
+  produces the **same snapshot content hash** as a clean restore of the same export
+  (`drill: interrupted+resumed export_hash=692a52c99fbe clean export_hash=692a52c99fbe`, record counts
+  equal). Counts alone would not have been enough — a store can hold the right number of records with
+  different content — so the claim is content equality, not record-count equality. The three earlier
+  arms remain as described: Measured: frozen handover versus bounded resumption (above);
   migration between persistence environments
   (`resumption_migration_arm::a_restored_store_materialises_to_the_same_answers`, 1/1 — export → restore
   into a fresh store → identical materialised answers, with scope and belief state asserted to survive
