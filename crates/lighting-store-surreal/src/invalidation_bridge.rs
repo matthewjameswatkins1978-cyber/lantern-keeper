@@ -28,6 +28,14 @@
 //! Payloads come from the snapshots themselves via
 //! [`crate::export::record_in_snapshot`]; the persistence layer deliberately
 //! does not decode domain semantics, so belief decoding lives here.
+//!
+//! `Row` carries no stale flag, so a stale-flip with unchanged value and
+//! state arrives as a `before == after` edit. That edit must never be
+//! deduplicated as "no change": its existence is what marks the key dirty
+//! and forces rematerialisation (Ember read-only review of 16778d5,
+//! observation 1). The NonEpistemic framing for `memory_item` holds only
+//! for this Row-materialize consumer — a soft-memory-lane facade is a
+//! different consumer and must reclassify for itself (observation 2).
 
 use std::path::Path;
 
