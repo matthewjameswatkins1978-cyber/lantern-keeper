@@ -39,7 +39,6 @@
 
 use crate::Scope;
 use crate::identity::{IdentityError, PrincipalState, ScopeGrant};
-use std::collections::BTreeMap;
 
 /// Default pending TTL: 24 hours. A short-lived invitation/exchange proof is a separate,
 /// single-use artefact and does not extend this.
