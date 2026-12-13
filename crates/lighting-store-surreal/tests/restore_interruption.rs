@@ -33,10 +33,14 @@ use uuid::Uuid;
 const CHILD_MARKER: &str = "LK_RESTORE_CHILD";
 const EXPORT_MARKER: &str = "LK_RESTORE_EXPORT";
 const STORE_MARKER: &str = "LK_RESTORE_STORE";
-const TOTAL_RECORDS: usize = 600;
+// Raised from 600 after a hosted fast-runner completed all 600 inside KILL_AFTER and the drill
+// failed with "this run proves nothing about interruption". That failure was correct: a drill that
+// only sometimes lands mid-restore is a check that sometimes proves nothing. 2000 records at the
+// measured ~2 ms/record means the kill lands mid-restore even on the fastest runner we have seen.
+const TOTAL_RECORDS: usize = 2000;
 /// Long enough that a debug-build restore of 600 trace rows is still running; the
 /// assertion in step 4 fails loudly if it is not.
-const KILL_AFTER: Duration = Duration::from_millis(6_000);
+const KILL_AFTER: Duration = Duration::from_millis(4_000);
 
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
