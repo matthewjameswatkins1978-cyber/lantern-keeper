@@ -12,6 +12,7 @@ pub mod epistemic_store;
 pub mod export;
 pub mod identity_store;
 pub mod invalidation_bridge;
+pub mod knockknock_store;
 pub mod ledger_store;
 pub mod logical;
 pub mod memory_path_store;

@@ -68,6 +68,7 @@ async fn enrol(
     let principal = PrincipalId::new(name)?;
     repository
         .upsert_principal(&AccessPrincipal {
+            role: lighting_core::identity::PrincipalRole::Ordinary,
             id: principal.clone(),
             state: PrincipalState::Active,
             revision: 1,

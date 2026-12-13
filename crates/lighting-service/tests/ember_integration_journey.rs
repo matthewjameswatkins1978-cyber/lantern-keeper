@@ -100,6 +100,7 @@ async fn harness(label: &str, mode: IdentityMode) -> Result<Harness, Box<dyn std
     let principal = PrincipalId::new("alice")?;
     identity
         .upsert_principal(&AccessPrincipal {
+            role: lighting_core::identity::PrincipalRole::Ordinary,
             id: principal.clone(),
             state: PrincipalState::Active,
             revision: 1,

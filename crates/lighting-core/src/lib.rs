@@ -20,6 +20,7 @@ pub mod epistemic;
 pub mod evidence_compatibility;
 pub mod identity;
 pub mod invalidation;
+pub mod knockknock;
 pub mod ledger;
 pub mod lexical;
 pub mod mcp_contract;

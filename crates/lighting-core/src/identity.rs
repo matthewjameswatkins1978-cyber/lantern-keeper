@@ -64,13 +64,93 @@ impl PrincipalState {
 pub struct AccessPrincipal {
     pub id: PrincipalId,
     pub state: PrincipalState,
+    /// What kind of principal this is: the fact that says whether a caller may administer.
+    ///
+    /// Stored on the principal, never on a credential and never in a scope. A role on a credential
+    /// moves with rotation (so retiring a digest would silently change authority) and a role as a
+    /// scope is a string that could be granted by accident. Hosted `access_principal` already
+    /// carries `workshop_steward` as a column, so this matches the authoritative legacy model
+    /// rather than inventing a parallel one.
+    pub role: PrincipalRole,
     pub revision: u64,
     pub updated_at: DateTime<Utc>,
 }
 
 impl AccessPrincipal {
+    /// Construct a principal. `role` is required and has no default: a missing role must be
+    /// refused by the caller, because defaulting to `Ordinary` is a quiet demotion and defaulting
+    /// to `Steward` is a privilege grant, and neither is visible in a passing test.
+    pub fn new(id: PrincipalId, state: PrincipalState, role: PrincipalRole) -> Self {
+        Self {
+            id,
+            state,
+            role,
+            revision: 0,
+            updated_at: Utc::now(),
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.state == PrincipalState::Active
+    }
+
+    /// May this principal administer other principals' access?
+    ///
+    /// Only the owner and steward roles may. This is deliberately a role question and not a scope
+    /// question: an ordinary agent holding read-write on a scope must not be able to approve
+    /// another agent's access to that same scope, which is escalation by proxy.
+    pub fn may_administer(&self) -> bool {
+        matches!(self.role, PrincipalRole::Owner | PrincipalRole::Steward)
+    }
+}
+
+/// The kind of principal, as an authority fact rather than a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalRole {
+    /// Designates and revokes stewards, exceptional recovery, provider bootstrap.
+    Owner,
+    /// Approves ordinary identities and administers grants within owner-authorised scopes.
+    Steward,
+    /// Explicit project read/write only.
+    Ordinary,
+    /// Creates NEW ordinary identities within fixed scopes; never modifies existing ones.
+    Enroller,
+    /// Binds credentials to an approved identity; holds no independent grant authority.
+    Broker,
+}
+
+impl PrincipalRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Steward => "steward",
+            Self::Ordinary => "ordinary",
+            Self::Enroller => "enroller",
+            Self::Broker => "broker",
+        }
+    }
+
+    /// Strict parse. `None` for anything unrecognised, so a decoder can refuse rather than coerce.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "owner" => Some(Self::Owner),
+            "steward" => Some(Self::Steward),
+            "ordinary" => Some(Self::Ordinary),
+            "enroller" => Some(Self::Enroller),
+            "broker" => Some(Self::Broker),
+            _ => None,
+        }
+    }
+
+    /// The hosted `workshop_steward` flag maps to exactly one native role; everything else imports
+    /// as ordinary. Used by the converter, and stated here so the mapping has one home.
+    pub fn from_hosted_steward_flag(is_steward: bool) -> Self {
+        if is_steward {
+            Self::Steward
+        } else {
+            Self::Ordinary
+        }
     }
 }
 
@@ -310,6 +390,7 @@ mod tests {
 
     fn principal(id: &str) -> AccessPrincipal {
         AccessPrincipal {
+            role: PrincipalRole::Ordinary,
             id: PrincipalId::new(id).expect("principal id"),
             state: PrincipalState::Active,
             revision: 1,
@@ -485,6 +566,61 @@ mod tests {
         assert_ne!(
             scope_fingerprint(&first),
             scope_fingerprint(&scope(&[("workshop", "lantern")]))
+        );
+    }
+
+    #[test]
+    fn only_owner_and_steward_may_administer() {
+        // The authority question the join facade needs answered, as a truth table rather than a
+        // comment: an ordinary agent holding read-write on a scope must NOT be able to approve
+        // another agent's access to it, which is escalation by proxy.
+        let id = PrincipalId::new("principal:test").expect("id");
+        let cases = [
+            (PrincipalRole::Owner, true),
+            (PrincipalRole::Steward, true),
+            (PrincipalRole::Ordinary, false),
+            (PrincipalRole::Enroller, false),
+            (PrincipalRole::Broker, false),
+        ];
+        for (role, expected) in cases {
+            let principal = AccessPrincipal::new(id.clone(), PrincipalState::Active, role);
+            assert_eq!(
+                principal.may_administer(),
+                expected,
+                "role {} must{} administer",
+                role.as_str(),
+                if expected { "" } else { " not" }
+            );
+        }
+    }
+
+    #[test]
+    fn role_parsing_is_strict_and_round_trips() {
+        for role in [
+            PrincipalRole::Owner,
+            PrincipalRole::Steward,
+            PrincipalRole::Ordinary,
+            PrincipalRole::Enroller,
+            PrincipalRole::Broker,
+        ] {
+            assert_eq!(PrincipalRole::parse(role.as_str()), Some(role));
+        }
+        // Unrecognised text parses to None so a decoder can REFUSE rather than coerce. Defaulting
+        // to Ordinary would be a quiet demotion; defaulting to Steward a privilege grant.
+        assert_eq!(PrincipalRole::parse("admin"), None);
+        assert_eq!(PrincipalRole::parse(""), None);
+        assert_eq!(PrincipalRole::parse("Steward"), None);
+    }
+
+    #[test]
+    fn hosted_steward_flag_maps_to_exactly_one_role() {
+        assert_eq!(
+            PrincipalRole::from_hosted_steward_flag(true),
+            PrincipalRole::Steward
+        );
+        assert_eq!(
+            PrincipalRole::from_hosted_steward_flag(false),
+            PrincipalRole::Ordinary
         );
     }
 }
