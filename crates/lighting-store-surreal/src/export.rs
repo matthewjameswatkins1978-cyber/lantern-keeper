@@ -110,9 +110,19 @@ fn require_principal_roles(table: &str, records: &[&ExportRecord]) -> Result<(),
         return Ok(());
     }
     for record in records {
-        if record.record.get("role").is_none_or(Value::is_null) {
+        let role = record.record.get("role").and_then(Value::as_str);
+        // Presence is not enough: a row carrying `role: "superuser"` would restore cleanly and then
+        // refuse at decode, so restore would be fail-open for garbage while read is fail-closed
+        // (Ember R2). The guard parses, using the same strict parser the decoder uses, so an
+        // unreadable role is refused at the boundary where the operator can still act on it.
+        let parsed = role.and_then(lighting_core::identity::PrincipalRole::parse);
+        if parsed.is_none() {
+            let detail = match role {
+                Some(value) => format!("carries the unrecognised role {value:?}"),
+                None => "carries no role".to_owned(),
+            };
             return Err(ExportError::InvalidManifest(format!(
-                "access principal {} carries no role; schema {} requires an explicit role, so this export must be imported with an operator-supplied role mapping rather than restored with an inferred one",
+                "access principal {} {detail}; schema {} requires an explicit, recognised role (owner|steward|ordinary|enroller|broker), so this export must be imported with an operator-supplied role mapping rather than restored with an inferred one",
                 record.key,
                 crate::schema::NATIVE_SCHEMA_VERSION
             )));
@@ -905,6 +915,28 @@ mod principal_role_guard {
             json!({ "principal": "principal:lucy", "role": null }),
         );
         assert!(require_principal_roles("access_principal", &[&null_role]).is_err());
+    }
+
+    #[test]
+    fn an_unrecognised_role_is_refused_at_restore_not_only_at_decode() {
+        // Ember R2: presence-only checking restored `role: "superuser"` and then refused it at
+        // decode, so restore was fail-open for garbage while read was fail-closed. The guard now
+        // parses with the same strict parser the decoder uses.
+        let poisoned = record(
+            "principal:mallory",
+            json!({ "principal": "principal:mallory", "role": "superuser" }),
+        );
+        let error = require_principal_roles("access_principal", &[&poisoned])
+            .expect_err("an unparseable role must be refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("superuser"),
+            "refusal must quote the offending value, got: {text}"
+        );
+        assert!(
+            text.contains("operator-supplied role mapping"),
+            "refusal must say what the operator has to do, got: {text}"
+        );
     }
 
     #[test]
