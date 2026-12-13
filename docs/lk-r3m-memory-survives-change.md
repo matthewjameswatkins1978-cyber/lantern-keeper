@@ -141,10 +141,15 @@ orders on one run, then 4/8 vs 0/8 on the next — opposite results), and recall
 property of this corpus and budget (0/8, 2/8, 3/8 and 4/8 observed at the same budget).
 
 The consequence is deliberately uncomfortable: **any recall threshold here would be a coin flip
-dressed as a regression gate**, which is why no floor is asserted and only isolation is gated. The
-finding is recorded rather than smoothed because a benchmark on a non-deterministic reader measures
-scheduling noise, and the next piece of work should be making the trusted-read path deterministic
-before anyone pins retrieval numbers to it.
+dressed as a regression gate**, which is why no floor is asserted and only isolation is gated.
+
+**And I have NOT yet attributed that instability, which matters more than reporting it.** Two
+candidates remain open: (a) unordered candidate reads, so ties resolve differently per run; (b) my
+own fixture being degenerate — every record differs only by an index, and every timestamp is the same
+instant, so scores are near-identical and any tie-break looks random. A controlled experiment
+(distinct timestamps, explicitly ordered reads, one variable at a time) is what would separate them,
+and I have not run it. So the honest statement is "this instrument is not stable enough to gate on",
+not "the reader is non-deterministic" — the second is a product claim my evidence does not support.
 
 Isolation, by contrast, held in every run at every budget: `cross_scope_leaks=0` throughout.
 
