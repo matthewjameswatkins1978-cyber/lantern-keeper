@@ -114,8 +114,14 @@ exist, not a speed-up, and it is stated as such.
   recomputation (`claim_only_change_reuses_without_rematerialisation`). What is still missing is a
   fixture that writes real claim records into two snapshots — the claim write API is outside this
   fixture, and I have said so in the test rather than implying a stronger fixture than exists.
-- **Task 2 has one arm, not four.** Frozen handover versus bounded resumption is measured. Model
-  replacement and migration between persistence environments are not, and the mission asks for both.
+- **Task 2 has two arms, not four.** Frozen handover versus bounded resumption is measured (above), and
+  so is migration between persistence environments
+  (`resumption_migration_arm::a_restored_store_materialises_to_the_same_answers`, 1/1): export → restore
+  into a fresh store → identical materialised answers, with scope and belief state asserted to survive
+  the round trip and a superseded belief asserted absent from the materialised answer. **Model
+  replacement and unexpected interruption as separate arms remain unmeasured here** — interruption has
+  separate drills in the store lane (`abrupt_termination`, `restore_interruption`), but they are not
+  composed into this comparison.
 - **Cost of the changes:** one new optional field on `LessonApplicability` (7 construction sites
   updated), one new enum variant, and a reclassification. No schema change, no persistence change,
   no authority change. `UnmappedContent` is now unused by any table, which is a fact worth noticing
@@ -143,5 +149,7 @@ exist, not a speed-up, and it is stated as such.
 1. Task 4 measurement reusing existing harnesses (candidate: `lanternbench`, `ew6_resumption_fixture`)
    before writing anything new.
 2. End-to-end measurement of claim-churn reuse through the bridge at service level.
-3. Task 2 extension: model replacement and migration-between-persistence as additional arms of the
-   same held-out comparison, since the harness already seeds two isolated stores.
+3. Task 2 extension remaining: **model replacement** as an arm of the same comparison (the harness
+   already seeds two isolated stores, so a second holder/principal reading the same content is the
+   cheap version of this), and composing the existing interruption drills into the comparison rather
+   than leaving them in the store lane.
