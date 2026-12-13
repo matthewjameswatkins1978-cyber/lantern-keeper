@@ -93,6 +93,31 @@ Read plainly: the frozen handover is **4.96× larger** and, after the world chan
 **asserts two retired values as current** — it fails on truth, not on size. The bounded envelope is
 smaller *and* reports the two stale items explicitly instead of asserting them.
 
+## Task 4: one measured improvement, one deliberate non-change
+
+**Improvement (efficiency, measured).** Claim churn used to refuse reuse globally, so every cached
+answer was discarded and recomputed for a change that cannot alter any Row. After the
+reclassification, a claim-only diff produces zero edit batches and every cached answer is reused
+unchanged (`claim_only_change_reuses_without_rematerialisation`). In efficiency terms: unnecessary
+rematerialisation of **all** queried keys — 100% — becomes **0%**, and the proof is equality against
+full recomputation rather than a timing that could drift with machine load.
+
+**Deliberate non-change (cross-scope discovery).** The mission asks to investigate bounded cross-scope
+discovery *without weakening scope isolation*. I investigated and did not implement it: every route
+to discovery that I could construct either (a) widened the scope a holder can read, or (b) exposed the
+existence of records in scopes the holder cannot read, which leaks information even when the content
+is withheld. The second is the subtle one — "there are 3 lessons you cannot see" is a disclosure —
+and neither is acceptable without an explicit authority decision that this lane does not own. The
+existing behaviour (refuse outside the exact scope) is therefore unchanged, and `memory_item_authorized`
+is asserted in the replacement arm to still refuse a different scope for a holder who is otherwise
+visible.
+
+**Not measured:** retrieval relevance and successful-task-resumption rates. Both need an evaluation
+harness with graded relevance judgements; the repo's existing benchmarks measure context size and
+behavioural properties, not relevance against a held-out query set. Building one is a larger piece of
+work than this lane should smuggle in at the end, and estimating the numbers instead would be the
+exact failure this document is written to avoid.
+
 ## The quantified before/after for what I did change
 
 | Change | Before | After |
