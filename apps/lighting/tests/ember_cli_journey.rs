@@ -92,10 +92,17 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
             report_path.to_str().expect("path"),
         ],
     );
-    assert!(output.status.success(), "d1-convert: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "d1-convert: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let printed = stdout_json(&output);
     let report: Value = serde_json::from_str(&std::fs::read_to_string(&report_path)?)?;
-    assert_eq!(printed["conversion"], report, "printed report must equal the report file");
+    assert_eq!(
+        printed["conversion"], report,
+        "printed report must equal the report file"
+    );
     // mutation_receipt is declared incompatible, so the run is honestly incomplete.
     assert_eq!(printed["complete"], false, "{printed}");
     assert_eq!(report["rows_incompatible"], 1, "{report}");
@@ -119,12 +126,25 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
             strict_report.to_str().expect("path"),
         ],
     );
-    assert!(!output.status.success(), "--require-complete must fail on a lossy conversion");
-    assert!(strict_report.exists(), "report is written before the failure decision");
+    assert!(
+        !output.status.success(),
+        "--require-complete must fail on a lossy conversion"
+    );
+    assert!(
+        strict_report.exists(),
+        "report is written before the failure decision"
+    );
 
     // --- restore through the shipping binary -------------------------------
-    let output = run_cli(&store_b, &["restore", converted_dir.to_str().expect("path")]);
-    assert!(output.status.success(), "restore: {}", String::from_utf8_lossy(&output.stderr));
+    let output = run_cli(
+        &store_b,
+        &["restore", converted_dir.to_str().expect("path")],
+    );
+    assert!(
+        output.status.success(),
+        "restore: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let restored_summary = stdout_json(&output);
     assert_eq!(restored_summary["verified"], true, "{restored_summary}");
     let created = restored_summary["created"].as_u64().expect("created count");
@@ -132,7 +152,11 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
     // --- export from the restored store; hashes must survive the round trip -
     let reexport_dir = scratch("reexport");
     let output = run_cli(&store_b, &["export", reexport_dir.to_str().expect("path")]);
-    assert!(output.status.success(), "export: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "export: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let reexported_hash = stdout_json(&output)["export_hash"]
         .as_str()
         .expect("re-export hash")
@@ -157,15 +181,21 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
     let caller: Caller = identity
         .authenticate("journey-cli-secret")
         .await
-        .map_err(|error| format!("converted credential must authenticate after CLI restore: {error}"))?;
+        .map_err(|error| {
+            format!("converted credential must authenticate after CLI restore: {error}")
+        })?;
     assert_eq!(caller.principal, PrincipalId::new("alice")?);
     let grants = identity.grants_for(&caller.principal).await?;
-    let lantern: Scope = [("workshop".to_owned(), "lantern".to_owned())].into_iter().collect();
+    let lantern: Scope = [("workshop".to_owned(), "lantern".to_owned())]
+        .into_iter()
+        .collect();
     assert!(
         lighting_core::identity::authorize(&caller, &grants, &lantern, Access::Write).is_ok(),
         "converted grant must AUTHORIZE after CLI restore (decision, not row count)"
     );
-    let wrong: Scope = [("workshop".to_owned(), "other".to_owned())].into_iter().collect();
+    let wrong: Scope = [("workshop".to_owned(), "other".to_owned())]
+        .into_iter()
+        .collect();
     assert!(
         lighting_core::identity::authorize(&caller, &grants, &wrong, Access::Read).is_err(),
         "converted grant must not widen"
@@ -176,7 +206,10 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
     // Missing export directory: typed failure, non-zero.
     let missing = scratch("does-not-exist");
     let output = run_cli(&store_b, &["restore", missing.to_str().expect("path")]);
-    assert!(!output.status.success(), "restore of a missing directory must fail");
+    assert!(
+        !output.status.success(),
+        "restore of a missing directory must fail"
+    );
     // Torn export: hash mismatch refusal, non-zero, named in the error.
     let torn_dir = scratch("torn");
     std::fs::create_dir_all(&torn_dir)?;

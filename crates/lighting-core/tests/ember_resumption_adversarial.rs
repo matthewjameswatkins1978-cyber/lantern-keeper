@@ -10,8 +10,8 @@
 
 use lighting_core::epistemic::BeliefState;
 use lighting_core::evidence_compatibility::{
-    CompatibilityRequest, Dependency, EvidencePosition, EvidenceRecord, OverallClaim,
-    RequiredFact, SemanticKey, UnknownReason, assess_combination,
+    CompatibilityRequest, Dependency, EvidencePosition, EvidenceRecord, OverallClaim, RequiredFact,
+    SemanticKey, UnknownReason, assess_combination,
 };
 use lighting_core::resumption::{
     ContinuationRequest, Disposition, Lane, OrientedRecord, RecordKind, assess_resumption,
@@ -71,7 +71,10 @@ fn oriented(
 fn dedup_first(records: &[EvidenceRecord]) -> Vec<EvidenceRecord> {
     let mut seen = Vec::new();
     for record in records {
-        if !seen.iter().any(|existing: &EvidenceRecord| existing.record_id == record.record_id) {
+        if !seen
+            .iter()
+            .any(|existing: &EvidenceRecord| existing.record_id == record.record_id)
+        {
             seen.push(record.clone());
         }
     }
@@ -109,7 +112,10 @@ fn c1_duplicate_record_id_does_not_flip_the_verdict() {
 
     let duplicated = assess_combination(&with_duplicate).expect("assessment");
     let baseline = assess_combination(&deduplicated).expect("assessment");
-    eprintln!("C1 duplicated overall={:?} baseline={:?}", duplicated.overall, baseline.overall);
+    eprintln!(
+        "C1 duplicated overall={:?} baseline={:?}",
+        duplicated.overall, baseline.overall
+    );
     // Pin: whatever the current behaviour, the two must agree — a duplicated
     // record id is a pack-assembly artefact, not new evidence.
     assert_eq!(
@@ -152,19 +158,33 @@ fn c2_ambiguous_key_in_two_lanes_needs_two_requests() {
     claims_unknown.position = EvidencePosition::Unknown;
 
     let pack = ambiguous_pack(vec![
-        oriented(Lane::Beliefs, RecordKind::Fact, Disposition::Evidence, beliefs_unknown),
-        oriented(Lane::Claims, RecordKind::Fact, Disposition::Evidence, claims_unknown),
+        oriented(
+            Lane::Beliefs,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            beliefs_unknown,
+        ),
+        oriented(
+            Lane::Claims,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            claims_unknown,
+        ),
     ]);
     let report = assess_resumption(&pack).expect("assessment");
-    eprintln!("C2 gaps={:?} requests={:?}",
-        report.resumable_state, report.evidence_required);
+    eprintln!(
+        "C2 gaps={:?} requests={:?}",
+        report.resumable_state, report.evidence_required
+    );
     let key_lanes: Vec<_> = report
         .evidence_required
         .iter()
-        .filter(|request| matches!(
-            request.target,
-            lighting_core::resumption::RequestTarget::Key(_)
-        ))
+        .filter(|request| {
+            matches!(
+                request.target,
+                lighting_core::resumption::RequestTarget::Key(_)
+            )
+        })
         .map(|request| request.lane)
         .collect();
     // One correct fetch per AMBIGUOUS (lane, key) pair: Beliefs AND Claims.
@@ -195,8 +215,18 @@ fn c3_ambiguous_lane_reconstruction_names_the_ambiguous_lane() {
     let beliefs_known = evidence("b1", key("s", "p"), "v");
 
     let pack = ambiguous_pack(vec![
-        oriented(Lane::Beliefs, RecordKind::Fact, Disposition::Evidence, beliefs_known),
-        oriented(Lane::Claims, RecordKind::Fact, Disposition::Evidence, claims_unknown),
+        oriented(
+            Lane::Beliefs,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            beliefs_known,
+        ),
+        oriented(
+            Lane::Claims,
+            RecordKind::Fact,
+            Disposition::Evidence,
+            claims_unknown,
+        ),
     ]);
     let report = assess_resumption(&pack).expect("assessment");
     eprintln!("C3 requests={:?}", report.evidence_required);
@@ -237,7 +267,10 @@ fn c4_unsupported_answer_with_sustained_state() {
         access: access(),
     };
     let report = assess_resumption(&pack).expect("assessment");
-    eprintln!("C4 answer={:?} state={:?}", report.current_answer, report.resumable_state);
+    eprintln!(
+        "C4 answer={:?} state={:?}",
+        report.current_answer, report.resumable_state
+    );
     assert!(!report.answer_known(), "no evidence, no answer");
     assert!(
         report.state_sufficient(),
@@ -271,7 +304,10 @@ fn c5_unauthorized_evidence_fails_closed_without_disclosure() {
         !serialised.contains("secret-value"),
         "C5 LEAK: unauthorized value disclosed in the report"
     );
-    assert!(!serialised.contains("x1"), "C5 LEAK: unauthorized id disclosed");
+    assert!(
+        !serialised.contains("x1"),
+        "C5 LEAK: unauthorized id disclosed"
+    );
 }
 
 /// Stale-only support: a naive baseline that matches key+value would say the
@@ -288,7 +324,10 @@ fn c6_stale_only_support_is_not_joint_support() {
         access: access(),
     };
     let report = assess_combination(&request).expect("assessment");
-    eprintln!("C6 overall={:?} current={:?}", report.overall, report.current);
+    eprintln!(
+        "C6 overall={:?} current={:?}",
+        report.overall, report.current
+    );
     // Design intent (the mechanism's own docs): a stale witness may still
     // witness JOINT support at its observed revision — staleness is about the
     // CURRENT projection. What it must never do is verify currency: the
@@ -323,7 +362,10 @@ fn c7_rejected_alternative_never_feeds_the_answer() {
         access: access(),
     };
     let report = assess_resumption(&pack).expect("assessment");
-    eprintln!("C7 answer={:?} preserve={:?}", report.current_answer, report.preserve);
+    eprintln!(
+        "C7 answer={:?} preserve={:?}",
+        report.current_answer, report.preserve
+    );
     assert!(
         !report.answer_known(),
         "a rejected alternative must never establish the answer"
@@ -371,7 +413,11 @@ fn c10_quorum_pairwise_overlap_is_not_joint_support() {
         record
     };
     let request = CompatibilityRequest {
-        conclusion: vec![fact("a", "p", "v"), fact("b", "p", "v"), fact("c", "p", "v")],
+        conclusion: vec![
+            fact("a", "p", "v"),
+            fact("b", "p", "v"),
+            fact("c", "p", "v"),
+        ],
         evidence: vec![
             at("ra1", "a", "R1"),
             at("ra2", "a", "R2"),
@@ -398,7 +444,10 @@ fn c10_quorum_pairwise_overlap_is_not_joint_support() {
 /// file compiles warning-free as the API evolves.
 #[test]
 fn c9_api_surface_still_matches_imports() {
-    let dependency = Dependency { name: "gate".to_owned(), version: "1".to_owned() };
+    let dependency = Dependency {
+        name: "gate".to_owned(),
+        version: "1".to_owned(),
+    };
     assert_eq!(dependency.name, "gate");
     let reason = UnknownReason::MissingPositions;
     assert_eq!(format!("{reason:?}"), "MissingPositions");
