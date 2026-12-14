@@ -49,6 +49,9 @@ impl SurrealEpistemicRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealEpistemicError> {
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealEpistemicError::Query)?;
         let mut response = self
             .store
             .query(SCHEMA_MIGRATION_V9)
@@ -57,7 +60,10 @@ impl SurrealEpistemicRepository {
             .query(SCHEMA_MIGRATION_V12)
             .await
             .map_err(SurrealEpistemicError::Query)?;
-        refuse_statements(&mut response, "migrate")
+        refuse_statements(&mut response, "migrate")?;
+        crate::schema::stamp_schema_version(&self.store, 12)
+            .await
+            .map_err(SurrealEpistemicError::Query)
     }
 }
 
@@ -1228,12 +1234,7 @@ DEFINE FIELD IF NOT EXISTS payload ON dimension_definition TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON dimension_definition TYPE datetime;
 DEFINE INDEX IF NOT EXISTS dimension_definition_key ON dimension_definition FIELDS key UNIQUE;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 9,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
 
 const SCHEMA_MIGRATION_V10: &str = r#"
@@ -1244,12 +1245,7 @@ DEFINE INDEX IF NOT EXISTS belief_scope ON belief FIELDS scope;
 
 UPDATE belief SET scope = encoding::json::decode(payload).scope WHERE scope = NONE;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 10,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
 
 const SCHEMA_MIGRATION_V11: &str = r#"
@@ -1259,12 +1255,7 @@ DEFINE FIELD IF NOT EXISTS payload ON correction_idempotency TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON correction_idempotency TYPE datetime;
 DEFINE INDEX IF NOT EXISTS correction_idempotency_key ON correction_idempotency FIELDS key UNIQUE;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 11,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
 
 // Scoped soft memory: the projection fields that let a scoped read be bounded
@@ -1276,10 +1267,5 @@ DEFINE FIELD IF NOT EXISTS holder_actor_id ON memory_item TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS visible_to_holders ON memory_item TYPE array<string>;
 DEFINE INDEX IF NOT EXISTS memory_item_scope ON memory_item FIELDS scope_key;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 12,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

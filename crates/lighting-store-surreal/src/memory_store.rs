@@ -108,13 +108,18 @@ impl SurrealMemoryRepository {
     /// silently losing the ranked lane. Statement rejections surface here: a
     /// silently rejected index is indistinguishable from an empty corpus.
     pub async fn migrate(&self) -> Result<(), SurrealMemoryError> {
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealMemoryError::Query)?;
         let mut response = self
             .store
             .query(SCHEMA_MIGRATION_V4)
             .await
             .map_err(SurrealMemoryError::Query)?;
         refuse_statements(&mut response, "memory schema")?;
-        Ok(())
+        crate::schema::stamp_schema_version(&self.store, 5)
+            .await
+            .map_err(SurrealMemoryError::Query)
     }
 
     /// One scoped read. `projection` is the SELECT list and `tail` follows the
@@ -590,10 +595,5 @@ DEFINE ANALYZER IF NOT EXISTS lantern_ws TOKENIZERS blank,class FILTERS lowercas
 DEFINE FIELD IF NOT EXISTS searchable ON memory TYPE string;
 DEFINE INDEX IF NOT EXISTS memory_fts ON memory FIELDS searchable FULLTEXT ANALYZER lantern_ws BM25;
 UPDATE memory SET searchable = string::concat(content, ' ', kind) WHERE searchable IS NONE;
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 5,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

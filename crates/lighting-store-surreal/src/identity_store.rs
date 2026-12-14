@@ -52,12 +52,7 @@ DEFINE FIELD IF NOT EXISTS can_read ON access_grant TYPE bool;
 DEFINE FIELD IF NOT EXISTS can_write ON access_grant TYPE bool;
 DEFINE INDEX IF NOT EXISTS access_grant_principal ON access_grant FIELDS principal;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 14,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
 
 #[derive(Debug, Error)]
@@ -148,13 +143,18 @@ impl SurrealIdentityRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealIdentityError> {
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealIdentityError::Query)?;
         let mut response = self
             .store
             .query(SCHEMA_MIGRATION_V13)
             .await
             .map_err(SurrealIdentityError::Query)?;
         refuse_statements(&mut response, "identity migrate")?;
-        Ok(())
+        crate::schema::stamp_schema_version(&self.store, 14)
+            .await
+            .map_err(SurrealIdentityError::Query)
     }
 
     /// Create or replace a principal record. Control-plane only; nothing on the

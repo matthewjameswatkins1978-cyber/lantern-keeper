@@ -122,17 +122,28 @@ impl SurrealStore {
             .query("SELECT VALUE schema_version FROM __lighting_schema:bootstrap;")
             .await
             .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
-        let versions: Vec<i64> = response
+        // A bootstrap record without a `schema_version` selects NONE rather
+        // than an absent row, so read Option: a marker-less store reports
+        // None instead of a deserialization failure.
+        let versions: Vec<Option<i64>> = response
             .take(0)
             .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
-        Ok(versions.into_iter().next())
+        Ok(versions.into_iter().next().flatten())
     }
 
     pub async fn initialise_schema(&self) -> Result<(), StoreError> {
-        self.db
+        // The future-version guard runs before ANY mutation, including the
+        // bootstrap write: a store ahead of this build must not even be
+        // re-stamped by initialisation.
+        schema::guard_future_store(self)
+            .await
+            .map_err(|error| StoreError::Schema(Box::new(error)))?;
+        let mut response = self
+            .db
             .query(schema::BOOTSTRAP_QUERY)
             .await
-            .map(|_| ())
+            .map_err(|error| StoreError::Schema(Box::new(error)))?;
+        schema::require_no_statement_errors(&mut response)
             .map_err(|error| StoreError::Schema(Box::new(error)))
     }
 

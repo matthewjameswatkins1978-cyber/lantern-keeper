@@ -168,13 +168,35 @@ unresolved visibility split was observed repeatedly on `store-full`:
   loudly with a file lock (os error 33), so two processes were never
   reading different files at the same time.
 
-Honest status: mechanism NOT identified after sustained investigation.
-Recorded for SEPARATE TRIAGE — not claimed as a defect, not part of this
-gate. It does not weaken the gate evidence: the version regression is
-proven on-store by doctor (13 → 10) and by the trace, neither of which
-involves record visibility. The committed manifests' `record_count: 0` is
-therefore explained twice over: an empty store (results 1–2) and this
-unresolved split (the attempted result 3).
+RESOLVED 2026-12-14 (root cause found during the CLI evidence runs; the
+"unidentified" status above is retained as the honest record of where the
+investigation stood). The split was never a SurrealDB read defect — it was
+TWO DIFFERENT STORES addressed by TWO DIFFERENT MECHANISMS:
+
+- The CLI's HTTP commands (`health`, `source-add`, `source-show`) call
+  `default_service_url()`, which is HARDCODED to `http://127.0.0.1:4317`
+  (crates/lighting-cli/src/lib.rs:4265, with a unit test asserting exactly
+  that port at :4406) and does not read `LIGHTING_PORT`. Proof by probe:
+  `health` with `LIGHTING_PORT=9999` and nothing listening there returned
+  exit 0 / `ready: true`. A foreign `lighting` service (pid 22524, started
+  2026-12-12) has held 4317 continuously, with its own store.
+- So `source-add` wrote rows into the FOREIGN service's store, `source-show`
+  read them back from that same store (the "fresh serve reads it back"
+  hits were the foreign service answering — my own serves were irrelevant
+  to source-show), while `export`/`doctor` use `StoreConfig::from_env`
+  (LIGHTING_SURREAL_PATH/NAMESPACE/DATABASE) and read MY stores, which never
+  held those rows — the consistent misses. The alternating pattern was a
+  misattribution of cause; the lock evidence (os error 33) stays valid
+  because both of those processes were env'd to the same store.
+
+Consequences: the observation is not a defect claim against SurrealDB or the
+export path; the product-side question (should `default_service_url` honour
+`LIGHTING_PORT`, or fail loudly when the default is used against an env that
+says otherwise) belongs to the visibility lane and was reported there with
+the probe evidence; this gate's tests use only store-path commands
+(restore/export/doctor) and are unaffected. The gate evidence — doctor
+13 → 10, the trace timestamp, the matrix — never depended on record
+visibility and stands unchanged.
 
 Three hypotheses eliminated (the integration owner's, tested — readers
 inherit what was ruled out, not just what was found):
@@ -209,6 +231,59 @@ green locally, 1/1, 5.85s); service-write → fresh-serve `source-show` WORKS
 (two rows, two independent fresh processes); service-write → export-read
 FAILS (repeatedly, SELECT executes clean, returns empty). Mechanism remains
 unidentified after three hypotheses eliminated — hence separate triage.
+
+## Post-fix verification (2026-12-14) — the acceptance evidence
+
+Gates: `cargo fmt --all -- --check` exit 0; `cargo clippy --locked --workspace
+--all-targets --all-features -- -D warnings` clean (11m19s); store-crate
+suites green under `LIGHTING_SKIP_INTEGRATION_TESTS=1` (integration_surreal
+needs the docker remote lane and was not run — documented skip, not a pass);
+lighting crate 40 unit + ember_cli_journey 1/1 + r3d_restore_roundtrip 1/1;
+the seven native gate tests green.
+
+CLI evidence (all against scratch stores, exact commands in the receipts
+below; binary = target/release/lighting.exe from this branch):
+
+1. **Fresh store**: `lighting export` → manifest `schema_version: 12`
+   (post-fix partial maximum; the pre-fix run above recorded 10 on the same
+   path), then `lighting doctor` → `schema=12 state=partial status=PARTIAL`,
+   exit 0 — a partial store is reported distinctly and exits successfully.
+2. **Full store, marker preserved**: serve full chain (readiness taken from
+   the serve log's "Starting Lighting" marker — see the 4317 trap below),
+   doctor BEFORE export → `14/full/OK`; `lighting export` → manifest
+   `schema_version: 14`; doctor AFTER → `14/full/OK`. The ordinary export no
+   longer regresses a healthy store's marker (result 3 above, now closed).
+3. **Future store**: doctor on the planted-99 store → `99/future/WARNING`,
+   exit 1 — future-version state is distinguished and fails closed.
+4. **Newer manifest refused before mutation**: manifest edited to
+   `schema_version: 99`, `lighting restore` → exit 1 with the named
+   "newer than this build" refusal, and a subsequent doctor on the target
+   reports UNINITIALISED — no schema was written. (The refused CLI still
+   creates the kvs directory at connect — pre-existing connect behaviour;
+   no schema or data is touched, which is what the contract claims.)
+5. **Real CLI roundtrip** (`apps/lighting/tests/r3d_restore_roundtrip.rs`,
+   green 1/1): fenced export carrying 3 principals/3 credentials/3 grants/2
+   bridge intents → `lighting restore` → constraints and the credential
+   token UNIQUE index present IMMEDIATELY after restore, every authorization
+   decision byte-identical to the pre-export baseline (role/expiry/revocation
+   states included), bridge claim returns `Existing`, and the replay obeys
+   `created == 0 AND skipped == 11 AND verified == true`.
+
+Also landed and verified by the tests above: the restore path now runs the
+FULL canonical chain (bridge_intent + identity — identity V13 is the sole
+access-plane DDL owner, confirmed against authority V10), the input is
+verified by `verify_export_directory` (format + version + content hash +
+every record) BEFORE any target DDL, absent `schema_version` is refused
+fail-closed, and four `FIELDS id UNIQUE` indexes on SCHEMAFULL tables —
+statements that had failed silently in EVERY prior migration, exposed by the
+new statement-level checks — were removed with documentation (no store ever
+had those indexes; the primary key is already unique).
+
+The 4317 trap, recorded for future test authors: `health`-based readiness
+and any CLI HTTP command without `--service-url` talks to whichever service
+holds port 4317 (a foreign two-day-old `lighting` service on this host), NOT
+to the instance you just started — readiness must come from the serve log
+marker or an explicit `--service-url`.
 
 ## Non-claims
 

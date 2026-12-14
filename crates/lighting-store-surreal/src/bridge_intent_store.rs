@@ -42,10 +42,18 @@ impl SurrealBridgeIntentRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealBridgeIntentError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealBridgeIntentError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_BRIDGE_INTENT)
             .await
-            .map(|_| ())
+            .map_err(SurrealBridgeIntentError::Query)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealBridgeIntentError::Query)?;
+        crate::schema::stamp_schema_version(&self.store, 11)
+            .await
             .map_err(SurrealBridgeIntentError::Query)
     }
 }
@@ -286,12 +294,7 @@ DEFINE FIELD IF NOT EXISTS lantern_record_id ON bridge_intent TYPE option<string
 DEFINE FIELD IF NOT EXISTS result_digest ON bridge_intent TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS error ON bridge_intent TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS processed_at ON bridge_intent TYPE datetime;
-DEFINE INDEX IF NOT EXISTS bridge_intent_id ON bridge_intent FIELDS id UNIQUE;
+  -- removed: SurrealDB 4.0.1 cannot index `id` on a SCHEMAFULL table without a defined id field; this statement failed silently in every prior migration (exposed by the new statement-level check) and the primary key is already unique.
 DEFINE INDEX IF NOT EXISTS bridge_intent_intent_id ON bridge_intent FIELDS intent_id UNIQUE;
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 11,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

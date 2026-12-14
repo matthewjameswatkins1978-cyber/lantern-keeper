@@ -1,3 +1,5 @@
+use crate::SurrealStore;
+
 /// Highest native schema version this build writes and restores.
 ///
 /// A restore refuses an export whose manifest declares a newer version, because
@@ -8,10 +10,101 @@ pub const NATIVE_SCHEMA_VERSION: i64 = 14;
 
 pub const BOOTSTRAP_QUERY: &str = r#"
 DEFINE TABLE IF NOT EXISTS __lighting_schema SCHEMALESS;
-UPSERT __lighting_schema:bootstrap CONTENT {
+UPSERT __lighting_schema:bootstrap MERGE {
     project: "Lantern Keeper",
     service: "Lighting",
     version: 1,
+    updated_at: time::now()
+};
+"#;
+
+/// Refuses to migrate a store whose recorded schema version is ahead of this
+/// build's native version.
+///
+/// Runs BEFORE a migration's DDL so a future-version store is never mutated:
+/// the refusal surfaces as a statement error in the query response (the same
+/// transport-succeeds-but-statement-rejected shape the per-store
+/// `refuse_statements` guards handle), which `?` propagates as a transport
+/// error to the caller's existing typed `Migration`/`Query` variant. A store
+/// with no recorded version passes — there is nothing to protect yet.
+pub async fn guard_future_store(store: &SurrealStore) -> Result<(), surrealdb::Error> {
+    // A store with no `__lighting_schema` table yet has no marker to protect:
+    // the SELECT reports "does not exist" as a transport error (the same
+    // shape export's select_table tolerates), and that is a pass, not a
+    // failure. A future-version store always has the table, so this tolerance
+    // cannot weaken the refusal.
+    let mut response = match store
+        .query(GUARD_QUERY)
+        .bind(("native", NATIVE_SCHEMA_VERSION))
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if error.to_string().contains("does not exist") => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match response
+        .take_errors()
+        .into_iter()
+        .min_by_key(|(index, _)| *index)
+    {
+        Some((_, error)) if error.to_string().contains("does not exist") => Ok(()),
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Records that a migration with version `own` has been applied, monotonically.
+///
+/// The stored value becomes `max(stored, own)` — an earlier-numbered migration
+/// running after a later one can never regress the record (the gate's
+/// regression), and each migrate passes ITS OWN version so a partial path
+/// records the partial maximum rather than claiming a version whose DDL never
+/// ran (no false promotion). Versions come from the Rust call sites, not from
+/// SQL literals, so the next `NATIVE_SCHEMA_VERSION` bump cannot drift from
+/// what the stores stamp. Runs AFTER the migration's DDL.
+pub async fn stamp_schema_version(store: &SurrealStore, own: i64) -> Result<(), surrealdb::Error> {
+    let mut response = store.query(STAMP_QUERY).bind(("own", own)).await?;
+    if let Some((_, error)) = response
+        .take_errors()
+        .into_iter()
+        .min_by_key(|(index, _)| *index)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Refuses a response whose statements were rejected — `Query::await` reports
+/// transport failures only, so an `Ok` response is not evidence that a
+/// statement ran. A migration whose DDL was rejected must fail here, BEFORE
+/// the monotone stamp, so a failed migration can never advance the marker.
+pub fn require_no_statement_errors(
+    response: &mut surrealdb::IndexedResults,
+) -> Result<(), surrealdb::Error> {
+    if let Some((_, error)) = response
+        .take_errors()
+        .into_iter()
+        .min_by_key(|(index, _)| *index)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+const GUARD_QUERY: &str = r#"
+LET $stored = (SELECT VALUE schema_version FROM __lighting_schema:bootstrap)[0];
+IF $stored != NONE AND $stored > $native THEN
+    THROW 'schema gate: stored schema version is ahead of this build; refusing to migrate a future-version store';
+END;
+"#;
+
+const STAMP_QUERY: &str = r#"
+DEFINE TABLE IF NOT EXISTS __lighting_schema SCHEMALESS;
+LET $stored = (SELECT VALUE schema_version FROM __lighting_schema:bootstrap)[0];
+UPSERT __lighting_schema:bootstrap MERGE {
+    project: "Lantern Keeper",
+    service: "Lighting",
+    schema_version: math::max([$stored ?? 0, $own]),
     updated_at: time::now()
 };
 "#;

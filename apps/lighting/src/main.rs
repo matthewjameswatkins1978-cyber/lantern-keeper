@@ -28,11 +28,13 @@ mod trust_console;
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 4317;
 const EXPECTED_SURREALDB_VERSION: &str = "4.0.1";
-// The store records the schema version by migration, not from one constant:
-// each repository's migrate() upserts it, so the highest migration wins
-// (currently bridge_intent_store = 11 after authority/receipt = 10). Doctor must
-// expect that maximum, or every healthy modern store reports WARNING.
-const EXPECTED_SCHEMA_VERSION: i64 = 11;
+// Doctor accepts any store whose recorded schema version is not ahead of this
+// build's native version: a partial store (a CLI-path store at 10 or 12) is
+// healthy and migratable, so equality with one constant would report it as a
+// WARNING — the exact defect this replaced. A store AHEAD of the binary is
+// still refused below: the older binary cannot know what the newer schema
+// means. The migration stamps themselves live in
+// lighting_store_surreal::schema (monotone, one authority).
 
 /// Stack size for runtime worker threads.
 ///
@@ -910,6 +912,26 @@ async fn restore_data(input: std::path::PathBuf) -> anyhow::Result<()> {
     let store = SurrealStore::connect(&store_config)
         .await
         .context("failed to connect to the configured Lantern store")?;
+    // Verify the input export — format, schema version, content hash, and
+    // every record — BEFORE any target schema or DDL mutation, so a corrupt,
+    // truncated, or newer-than-native input fails without touching the
+    // target. Absent schema_version is refused fail-closed rather than
+    // assumed (the previous `if let Some` gate accepted version-less exports
+    // silently). This no-mutation claim is scoped to THIS input gate: later
+    // refusals inside restore_from (for example a role-less principal)
+    // guarantee no data is written but run after the DDL below.
+    let export_version = SurrealStore::verify_export_directory(&input)
+        .await
+        .context(
+            "export verification failed BEFORE any target schema or DDL mutation \
+             (bad format, newer schema, content-hash mismatch, or unreadable records)",
+        )?;
+    if export_version.is_none() {
+        bail!(
+            "refusing to restore: export manifest has no schema_version; refusing rather \
+             than assuming one (no target schema or data was modified)"
+        );
+    }
     store
         .initialise_schema()
         .await
@@ -942,6 +964,17 @@ async fn restore_data(input: std::path::PathBuf) -> anyhow::Result<()> {
         .migrate()
         .await
         .context("failed to initialise the receipt schema")?;
+    // A legitimate restore writes identity and bridge rows, so their schema
+    // must exist first: the restore path runs the FULL canonical chain, not
+    // the export path's subset (export must not mutate a healthy database).
+    lighting_store_surreal::SurrealBridgeIntentRepository::new(store.clone())
+        .migrate()
+        .await
+        .context("failed to initialise the bridge intent schema")?;
+    lighting_store_surreal::SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await
+        .context("failed to initialise the native identity schema")?;
     let summary = store
         .restore_from(&input)
         .await
@@ -1005,7 +1038,7 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         "endpoint": config.endpoint,
         "namespace": config.namespace,
         "database": config.database,
-        "schema_version_expected": EXPECTED_SCHEMA_VERSION,
+        "schema_version_expected": lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION,
         "database_connection": "not_checked",
         "health": "not_checked",
         "server_version": serde_json::Value::Null,
@@ -1092,10 +1125,22 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
     let server_matches = server_version
         .as_deref()
         .is_some_and(|version| version.contains(EXPECTED_SURREALDB_VERSION));
-    let schema_matches = schema_version == Some(EXPECTED_SCHEMA_VERSION);
+    let native = lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION;
+    let schema_state = match schema_version {
+        Some(version) if version > native => "future",
+        Some(version) if version == native => "full",
+        Some(_) => "partial",
+        None => "unknown",
+    };
+    report["schema_state"] = serde_json::Value::String(schema_state.to_owned());
+    let schema_supported = matches!(schema_state, "full" | "partial");
     report["status"] = serde_json::Value::String(
-        if server_matches && schema_matches {
+        if !server_matches {
+            "WARNING"
+        } else if schema_state == "full" {
             "OK"
+        } else if schema_supported {
+            "PARTIAL"
         } else {
             "WARNING"
         }
@@ -1103,7 +1148,9 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
     );
     print_doctor_report(json_output, &report)?;
 
-    if server_matches && schema_matches {
+    // Supported states (full, partial) exit successfully; a future-version or
+    // marker-less store is not this build's to interpret and fails closed.
+    if server_matches && schema_supported {
         Ok(())
     } else {
         bail!("Lighting doctor found an unsupported or incomplete development baseline")

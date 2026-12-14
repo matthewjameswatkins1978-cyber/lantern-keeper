@@ -45,15 +45,25 @@ impl SurrealMemoryPathRepository {
 
     /// Applies all schema migrations (V2 scaffolding + V3 native relations).
     pub async fn migrate(&self) -> Result<(), SurrealMemoryPathError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealMemoryPathError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_V2)
             .await
-            .map(|_| ())
             .map_err(SurrealMemoryPathError::Query)?;
-        self.store
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealMemoryPathError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_V3)
             .await
-            .map(|_| ())
+            .map_err(SurrealMemoryPathError::Query)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealMemoryPathError::Query)?;
+        crate::schema::stamp_schema_version(&self.store, 3)
+            .await
             .map_err(SurrealMemoryPathError::Query)
     }
 
@@ -755,12 +765,7 @@ DEFINE FIELD IF NOT EXISTS episode_id ON episode_marker TYPE string;
 DEFINE FIELD IF NOT EXISTS marker_id ON episode_marker TYPE string;
 DEFINE INDEX IF NOT EXISTS episode_marker_unique ON episode_marker FIELDS episode_id, marker_id UNIQUE;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 2,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
 
 /// V3: Native SurrealDB graph relation tables.
@@ -775,10 +780,5 @@ DEFINE INDEX IF NOT EXISTS episode_project_rel_unique ON episode_project_relatio
 DEFINE TABLE IF NOT EXISTS episode_marker_relation TYPE RELATION IN episode OUT marker ENFORCED SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS episode_marker_rel_unique ON episode_marker_relation FIELDS in, out UNIQUE;
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 3,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
