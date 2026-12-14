@@ -29,10 +29,18 @@ impl SurrealLedgerRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealLedgerError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealLedgerError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_V6)
             .await
-            .map(|_| ())
+            .map_err(SurrealLedgerError::Query)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealLedgerError::Query)?;
+        crate::schema::stamp_schema_version(&self.store, 6)
+            .await
             .map_err(SurrealLedgerError::Query)
     }
 }
@@ -277,10 +285,5 @@ DEFINE FIELD IF NOT EXISTS raw_payload ON ledger_event TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS metadata ON ledger_event TYPE string;
 DEFINE INDEX IF NOT EXISTS ledger_event_idempotency ON ledger_event FIELDS idempotency_key UNIQUE;
 DEFINE INDEX IF NOT EXISTS ledger_event_source_received ON ledger_event FIELDS source, received_at;
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 6,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

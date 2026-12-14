@@ -143,7 +143,10 @@ property of this corpus and budget (0/8, 2/8, 3/8 and 4/8 observed at the same b
 The consequence is deliberately uncomfortable: **any recall threshold here would be a coin flip
 dressed as a regression gate**, which is why no floor is asserted and only isolation is gated.
 
-**ATTRIBUTED — and it was my fixture, not the reader.** The controlled experiment I said was missing:
+**ATTRIBUTED IN PART — ties are implicated, but NOT proven solely a fixture defect** (corrected
+2026-12-14, LK-R3-ACCEPT-DELTA: tied cases remain a real limitation of this instrument; the
+distinct-timestamp experiment below does not separate the two candidates — a tie-free corpus is
+stable under either one). The controlled experiment I said was missing:
 15 records with distinct timestamps one second apart and distinct vocabulary, five held-out queries,
 three independent runs.
 
@@ -151,8 +154,8 @@ three independent runs.
 r3m-relevance-stability distinct_timestamps corpus=15 targets=5 recalls=[5, 5, 5]
 ```
 
-Stable, and complete. So the variance in the 60-record corpus was caused by ties — records differing
-only by an index, sharing one timestamp — not by a non-deterministic trusted-read path. That
+Stable, and complete. So ties are IMPLICATED in the 60-record corpus variance — records differing
+only by an index, sharing one timestamp — but this does NOT prove the instability was solely a fixture defect: a tie-free corpus is stable under BOTH candidates (fixture degeneracy and unordered-read tie-breaking), so the ordered-read variable was never isolated. Tied cases remain a real limitation of the instrument. That
 retraction matters in both directions: it removes a product defect I had been about to imply, and it
 means the corpus-scale numbers must be re-read as "a degenerate corpus produces unstable recall"
 rather than "retrieval is unreliable". The earlier paragraph is kept, labelled, rather than deleted. Two

@@ -362,6 +362,14 @@ impl SurrealStore {
         self.verify_records(directory, &contents).await
     }
 
+    /// Verifies an export directory — format, schema version, content hash,
+    /// and every record — without touching any store. Returns the manifest's
+    /// `schema_version` (`None` when the field is absent) so a caller can
+    /// refuse version-less input fail-closed BEFORE mutating a target.
+    pub async fn verify_export_directory(directory: &Path) -> Result<Option<u64>, ExportError> {
+        Ok(Self::read_export(directory).await?.schema_version)
+    }
+
     /// Read and content-verify an export directory without touching the store.
     async fn read_export(directory: &Path) -> Result<ExportContents, ExportError> {
         let manifest_path = directory.join("manifest.json");

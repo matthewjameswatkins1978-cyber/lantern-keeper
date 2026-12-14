@@ -55,10 +55,18 @@ impl SurrealSourceRepository {
 
     /// Applies the versioned schema migration needed by this repository.
     pub async fn migrate(&self) -> Result<(), SurrealSourceRepositoryError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealSourceRepositoryError::Migration)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_V1)
             .await
-            .map(|_| ())
+            .map_err(SurrealSourceRepositoryError::Migration)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealSourceRepositoryError::Migration)?;
+        crate::schema::stamp_schema_version(&self.store, 1)
+            .await
             .map_err(SurrealSourceRepositoryError::Migration)
     }
 
@@ -475,10 +483,5 @@ DEFINE FIELD IF NOT EXISTS previous_version_id ON source TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS source_fingerprint ON source FIELDS fingerprint UNIQUE;
 
 DEFINE TABLE IF NOT EXISTS __lighting_schema SCHEMALESS;
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 1,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

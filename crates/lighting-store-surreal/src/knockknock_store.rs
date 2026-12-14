@@ -166,6 +166,11 @@ impl SurrealJoinRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), JoinStoreError> {
+        // Gate the additive DDL too: a future-version store must be refused
+        // before ANY mutation, including CREATE TABLE IF NOT EXISTS.
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(query)?;
         let mut response = self.store.query(JOIN_SCHEMA).await.map_err(query)?;
         self.refuse(&mut response, "join migrate")
     }
