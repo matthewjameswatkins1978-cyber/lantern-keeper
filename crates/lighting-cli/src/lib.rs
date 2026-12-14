@@ -4262,8 +4262,19 @@ fn cmd_project_show(client: &HttpClient, project_id: &str, json: bool) -> anyhow
 // ---------------------------------------------------------------------------
 
 /// Builds the default service URL using the documented Lighting port.
+///
+/// LK-R3-EXPORT-VISIBILITY-001 (root cause, found with the schema-gate lane):
+/// this URL is what every HTTP CLI command addresses when `--service-url` is
+/// omitted, and it ignored `LIGHTING_PORT` while `serve` honours it — so CLI
+/// writes/readbacks could hit a FOREIGN service on 4317 while export/doctor
+/// read the env-configured store. The default now follows the same env var
+/// the server does; an unset variable keeps the documented port.
 pub fn default_service_url() -> String {
-    format!("http://127.0.0.1:{DEFAULT_SERVICE_PORT}")
+    let port = std::env::var("LIGHTING_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_SERVICE_PORT);
+    format!("http://127.0.0.1:{port}")
 }
 
 pub fn validate_service_url(url: &str) -> Result<String, String> {
@@ -4404,8 +4415,27 @@ mod tests {
 
     #[test]
     fn default_service_url_uses_documented_port() {
+        // The documented default holds when LIGHTING_PORT is unset.
+        // SAFETY: single-threaded test mutating its own process environment.
+        let previous = unsafe { std::env::var("LIGHTING_PORT").ok() };
+        unsafe { std::env::remove_var("LIGHTING_PORT") };
         let url = default_service_url();
+        if let Some(value) = previous {
+            unsafe { std::env::set_var("LIGHTING_PORT", value) };
+        }
         assert_eq!(url, "http://127.0.0.1:4317");
+    }
+
+    // LK-R3-EXPORT-VISIBILITY-001: the default must follow the SAME env var
+    // the server binds, so CLI HTTP commands and the store-path commands
+    // cannot silently address two different services.
+    #[test]
+    fn default_service_url_follows_lighting_port_env() {
+        // SAFETY: single-threaded test mutating its own process environment.
+        unsafe { std::env::set_var("LIGHTING_PORT", "4399") };
+        let url = default_service_url();
+        unsafe { std::env::remove_var("LIGHTING_PORT") };
+        assert_eq!(url, "http://127.0.0.1:4399");
     }
 
     // Retrieve-specific tests

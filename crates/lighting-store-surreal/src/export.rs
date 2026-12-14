@@ -19,6 +19,12 @@ use crate::logical::{EXPORT_FORMAT, EXPORT_GROUPS, LogicalRecord, write_logical_
 pub enum ExportError {
     #[error("export query failed: {0}")]
     Query(#[source] surrealdb::Error),
+    #[error(
+        "export table '{table}' does not exist although this export's migrate chain creates it — the store's schema catalog was lost in the reader's process or the table was dropped; refusing to write a silently-empty backup"
+    )]
+    MissingTable { table: String },
+    #[error("export migrate chain failed: {0}")]
+    MigrateChain(String),
     #[error("export filesystem operation failed: {0}")]
     Filesystem(#[source] std::io::Error),
     #[error("export manifest/record encoding failed: {0}")]
@@ -200,10 +206,57 @@ impl SurrealStore {
             .await
             .map_err(ExportError::Filesystem)?;
 
+        // LK-R3-EXPORT-VISIBILITY-001: run the subset migrate chain HERE, not
+        // only in the CLI entry point, so every caller sees the same catalog
+        // the export reads (production main.rs export_data ran it before this
+        // call; tests that used export_to as a read shortcut did not, and the
+        // missing-table guard below fired on them). The subset chain is the
+        // documented export/restore init chain — bridge_intent (11) and
+        // identity (14) stay out, so a fresh-store export still under-declares
+        // its version exactly as the schema gate records.
+        self.initialise_schema()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::source_store::SurrealSourceRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::memory_path_store::SurrealMemoryPathRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::memory_store::SurrealMemoryRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::ledger_store::SurrealLedgerRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::epistemic_store::SurrealEpistemicRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::authority_store::SurrealAuthorityRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+        crate::receipt_store::SurrealReceiptRepository::new(self.clone())
+            .migrate()
+            .await
+            .map_err(|e| ExportError::MigrateChain(e.to_string()))?;
+
         let mut records = Vec::new();
         for (_, table_names) in EXPORT_GROUPS {
             for table in table_names {
-                for record in select_table(self, table).await? {
+                // LK-R3-EXPORT-VISIBILITY-001: a table this export's own migrate
+                // chain just created cannot legitimately be missing — if it is,
+                // the store's schema catalog was lost (observed live: embedded
+                // surrealkv node-registry archival sweeps catalog AND row
+                // visibility after the writing process dies). Treating that as
+                // an empty table produced silent zero-record backups, exit 0.
+                let required = SUBSET_CHAIN_TABLES.contains(table);
+                for record in select_table(self, table, required).await? {
                     records.push(LogicalRecord {
                         table: (*table).to_owned(),
                         record: object_to_json(record),
@@ -713,18 +766,61 @@ fn object_to_json(object: surrealdb::types::Object) -> Value {
     )
 }
 
+/// Tables the export path's own migrate chain creates (source 1, memory_path
+/// 2..3, memory 5, ledger 6, epistemic 9..12, authority 10, receipt 10 — the
+/// export/restore init chain; bridge_intent 11 and identity 14 are NOT part
+/// of it, so their tables may legitimately be absent on a fresh store).
+const SUBSET_CHAIN_TABLES: [&str; 24] = [
+    "source",
+    "project",
+    "episode",
+    "marker",
+    "episode_project",
+    "episode_marker",
+    "episode_project_relation",
+    "episode_marker_relation",
+    "memory",
+    "ledger_event",
+    "epistemic_claim",
+    "belief",
+    "belief_revision",
+    "context_pack",
+    "memory_item",
+    "trace",
+    "proposal",
+    "memory_relation",
+    "predicate_definition",
+    "dimension_definition",
+    "correction_idempotency",
+    "authority_grant",
+    "authority_revocation",
+    "receipt",
+];
+
 async fn select_table(
     store: &SurrealStore,
     table: &str,
+    required: bool,
 ) -> Result<Vec<surrealdb::types::Object>, ExportError> {
+    let missing_table = |_error: surrealdb::Error| {
+        if required {
+            Err(ExportError::MissingTable {
+                table: table.to_owned(),
+            })
+        } else {
+            Ok(Vec::new())
+        }
+    };
     let mut result = match store.query(format!("SELECT * FROM {table}")).await {
         Ok(result) => result,
-        Err(error) if error.to_string().contains("does not exist") => return Ok(Vec::new()),
+        Err(error) if error.to_string().contains("does not exist") => {
+            return missing_table(error);
+        }
         Err(error) => return Err(ExportError::Query(error)),
     };
     match result.take(0) {
         Ok(records) => Ok(records),
-        Err(error) if error.to_string().contains("does not exist") => Ok(Vec::new()),
+        Err(error) if error.to_string().contains("does not exist") => missing_table(error),
         Err(error) => Err(ExportError::Query(error)),
     }
 }
