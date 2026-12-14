@@ -39,6 +39,7 @@ pub const EXPORT_GROUPS: [(&str, &[&str]); 5] = [
             "bridge_intent",
             "hosted_remember_replay",
             "hosted_history",
+            "hosted_source_alias",
             // The access plane. Without these a native backup loses every
             // credential and grant, and a migrated enrolment arrives inert.
             "access_principal",

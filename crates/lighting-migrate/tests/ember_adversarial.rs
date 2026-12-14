@@ -227,18 +227,18 @@ fn h3_incompatible_does_not_block_complete() {
         outcome.report.rows_converted,
         outcome.report.rows_read
     );
-    // History is archived. The synthetic legacy replay lacks canonical scope proof,
-    // and the synthetic alias and access replay still block full conversion.
+    // History is archived. The synthetic legacy replay and alias lack canonical scope proof,
+    // and the synthetic access replay still blocks full conversion.
     assert!(
         !outcome.is_complete(),
-        "incompatible families must block --require-complete"
+        "incompatible/refused families must block --require-complete"
     );
     assert_eq!(
-        outcome.report.rows_incompatible, 2,
+        outcome.report.rows_incompatible, 1,
         "{:?}",
         outcome.report.families
     );
-    assert_eq!(outcome.report.rows_refused, 1);
+    assert_eq!(outcome.report.rows_refused, 2);
     assert_eq!(outcome.report.rows_archived, 6);
     assert_eq!(outcome.report.rows_converted, 16);
 }

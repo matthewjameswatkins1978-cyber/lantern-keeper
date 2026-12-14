@@ -1591,7 +1591,7 @@ pub fn remember_payload_hash(envelope: &str, composite_key: &str, content_hash: 
     sha256_hex(&format!("{envelope}|{composite_key}|{content_hash}"))
 }
 
-pub use lighting_store_d1::idempotency_composite_key;
+pub use lighting_store_d1::{idempotency_composite_key, normalize_alias};
 
 pub fn deterministic_id(prefix: &str, composite_key: &str, payload_hash: &str) -> String {
     sha256_hex(&format!("{prefix}|{composite_key}|{payload_hash}"))

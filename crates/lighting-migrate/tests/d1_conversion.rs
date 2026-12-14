@@ -131,7 +131,10 @@ fn hosted_notes_preserve_exact_scope_and_replay_without_inventing_holders() {
         "INSERT INTO remember_idempotency (key,principal,scope_hash,idempotency_key,payload_hash,result_json,created_at)
          VALUES ('{key}','{principal}','{scope_hash}','{caller_key}','{payload_hash}','{result}','{at}');"
     );
-    let input = format!("{source_and_notes}\n{replay_sql}");
+    let source_alias_sql = format!(
+        "INSERT INTO source_alias (scope_hash,alias_norm,source_id,created_at) VALUES ('{scope_hash}','fictional alias','{source_id}','{at}');"
+    );
+    let input = format!("{source_and_notes}\n{replay_sql}\n{source_alias_sql}");
     let outcome = convert_d1_export(&parse_d1_export(&input).unwrap());
     assert!(outcome.is_complete(), "{:?}", outcome.report);
     for (record_id, actor) in [
@@ -253,16 +256,26 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         unprovable_replay.refused["noncanonical_hosted_scope_hash"],
         1
     );
-    for (d1_table, rows) in [("access_idempotency", 1), ("source_alias", 1)] {
-        let entry = family(&outcome, d1_table);
-        assert!(
-            matches!(entry.disposition, Disposition::Incompatible { .. }),
-            "{d1_table} must be declared incompatible, got {:?}",
-            entry.disposition
-        );
-        assert_eq!(entry.rows_read, rows);
-        assert_eq!(entry.rows_converted, 0);
-    }
+    let access_idem = family(&outcome, "access_idempotency");
+    assert!(
+        matches!(access_idem.disposition, Disposition::Incompatible { .. }),
+        "access_idempotency must be declared incompatible, got {:?}",
+        access_idem.disposition
+    );
+    assert_eq!(access_idem.rows_read, 1);
+    assert_eq!(access_idem.rows_converted, 0);
+
+    let alias_entry = family(&outcome, "source_alias");
+    assert_eq!(
+        alias_entry.disposition,
+        Disposition::Converted {
+            native_table: "hosted_source_alias".to_owned()
+        }
+    );
+    assert_eq!(alias_entry.rows_read, 1);
+    assert_eq!(alias_entry.rows_converted, 0);
+    assert_eq!(alias_entry.rows_archived, 1);
+    assert_eq!(alias_entry.refused["noncanonical_hosted_scope_hash"], 1);
 
     assert!(matches!(
         family(&outcome, "schema_meta").disposition,

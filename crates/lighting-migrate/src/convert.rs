@@ -152,6 +152,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 let result = match target {
                     "hosted_note" => convert_hosted_note(row, &sources),
                     "hosted_remember_replay" => convert_hosted_replay(row, &scoped_notes, &sources),
+                    "hosted_source_alias" => convert_hosted_source_alias(row, &sources),
                     _ => convert_row(target, row),
                 };
                 match result {
@@ -174,7 +175,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         family.rows_converted += 1;
                     }
                     Err(reason) => {
-                        if target == "hosted_remember_replay" {
+                        if matches!(target, "hosted_remember_replay" | "hosted_source_alias") {
                             records.push(archive_hosted_row(d1_table, row));
                             family.rows_archived += 1;
                         }
@@ -290,6 +291,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 .find(|family| match record.table.as_str() {
                     "hosted_note" => family.d1_table == "memory_item",
                     "hosted_remember_replay" => family.d1_table == "remember_idempotency",
+                    "hosted_source_alias" => family.d1_table == "source_alias",
                     "hosted_history" => {
                         record.record["family"].as_str() == Some(family.d1_table.as_str())
                     }
@@ -372,7 +374,7 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
              guard is a grant mutation, and inventing a receipt chain for it would \
              claim tamper evidence the hosted row never carried",
         ),
-        "source_alias" => incompatible("native has no source alias family"),
+        "source_alias" => converted("hosted_source_alias"),
         "schema_meta" => Some(Disposition::Informational {
             reason: "a schema marker, not a record family".to_owned(),
         }),
@@ -534,6 +536,40 @@ fn convert_hosted_replay(
     });
     Ok(hosted_record(
         "hosted_remember_replay",
+        &id,
+        object.as_object().expect("literal object").clone(),
+    ))
+}
+
+fn convert_hosted_source_alias(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let scope_hash = hosted_scope_hash(row)?;
+    let alias_norm = lighting_store_d1::normalize_alias(&required_text(row, "alias_norm")?);
+    if alias_norm.is_empty() {
+        return Err("hosted_source_alias_empty".to_owned());
+    }
+    let source_id = required_text(row, "source_id")?;
+    if !restore_safe(&source_id)
+        || !sources
+            .get(source_id.as_str())
+            .copied()
+            .flatten()
+            .is_some_and(|source_row| convert_row("source", source_row).is_ok())
+    {
+        return Err("hosted_source_alias_source_unresolved".to_owned());
+    }
+    let created_at = required_timestamp(row, "created_at")?;
+    let id = lantern_mcp_core::sha256_hex(&format!("{scope_hash}|{alias_norm}|{source_id}"));
+    let object = serde_json::json!({
+        "scope_hash": scope_hash,
+        "alias_norm": alias_norm,
+        "source_id": source_id,
+        "created_at": created_at,
+    });
+    Ok(hosted_record(
+        "hosted_source_alias",
         &id,
         object.as_object().expect("literal object").clone(),
     ))
@@ -1031,6 +1067,7 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
             "result_json",
             "created_at",
         ],
+        "hosted_source_alias" => &["scope_hash", "alias_norm", "source_id", "created_at"],
         _ => &[],
     }
 }

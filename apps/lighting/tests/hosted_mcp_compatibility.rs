@@ -255,17 +255,47 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
     let bob_fp = credential_fingerprint(BOB_TOKEN)?;
     let dot_fp = credential_fingerprint(DOT_TOKEN)?;
 
+    let belief_payload = json!({
+        "subject": "earth-target",
+        "predicate": "status",
+        "value": "provisional",
+        "current_value": "provisional",
+        "state": "sound",
+        "scope": { "project": "workshop" },
+        "holder": { "agent": "alice" }
+    })
+    .to_string()
+    .replace('\'', "''");
+    let archived_replay_key =
+        lantern_mcp_core::idempotency_composite_key("alice", &workshop_hash, "archived-legacy-k1");
+    let archived_replay_hash = "0".repeat(64);
+    let archived_replay_result = json!({
+        "receipt_id": "legacy-rcpt-0",
+        "source_id": source_id,
+        "memory_id": "legacy-mem-0",
+        "envelope_version": envelope,
+        "accepted_at": at,
+        "scope_hash": workshop_hash,
+        "replayed": false,
+    })
+    .to_string();
+
     let sql = format!(
         "INSERT INTO source (id,kind,title,content,fingerprint,created_at) VALUES \
          ('{source_id}','note','migrated-note','{note_body}','{note_hash}','{at}');\n\
          INSERT INTO memory_item (id,scope_hash,content,kind,salience,archived,payload,created_at,source_id,actor) VALUES \
          ('{memory_id}','{workshop_hash}','{note_body}','note',0.0,0,'{note_body}','{at}','{source_id}','alice');\n\
+         INSERT INTO source_alias (scope_hash,alias_norm,source_id,created_at) VALUES \
+         ('{workshop_hash}','workshop handbook','{source_id}','{at}');\n\
          INSERT INTO remember_idempotency (key,principal,scope_hash,idempotency_key,payload_hash,result_json,created_at) VALUES \
-         ('{composite_key}','alice','{workshop_hash}','{caller_key}','{payload_hash}','{result_json}','{at}');\n\
+         ('{composite_key}','alice','{workshop_hash}','{caller_key}','{payload_hash}','{result_json}','{at}'),\
+         ('{archived_replay_key}','alice','{workshop_hash}','archived-legacy-k1','{archived_replay_hash}','{archived_replay_result}','{at}');\n\
          INSERT INTO mutation_receipt (receipt_id,envelope_version,principal,scope_hash,payload_hash,staged,accepted_at) VALUES \
          ('legacy-rcpt-1','{envelope}','alice','{workshop_hash}','{payload_hash}',1,'{at}');\n\
+         INSERT INTO belief (id,scope_hash,scope,holder_key,subject_key,predicate_key,current_value,state,stale,stale_since,stale_reason,dependency_generation,updated_at,payload) VALUES \
+         ('belief-ws-1','{workshop_hash}','{{\"project\":\"workshop\"}}','holder-alice','earth-target','status','provisional','sound',0,NULL,NULL,1,'{at}','{belief_payload}');\n\
          INSERT INTO belief_revision (id,belief_id,from_updated_at,payload,created_at) VALUES \
-         ('rev-1','belief-1','{at}','{{\"state\":\"contested\"}}','{at}');\n\
+         ('rev-1','belief-ws-1','2026-12-13T00:00:00Z','{{\"actor\":\"alice\",\"note\":\"initial\"}}','{at}');\n\
          INSERT INTO access_principal (principal,workshop_steward,state,revision,updated_at,cas_nonce) VALUES \
          ('alice',0,'active',1,'{at}','n1'),\
          ('bob',0,'active',1,'{at}','n2'),\
@@ -359,6 +389,10 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
         .collect();
     for expected in [
         "lantern_status",
+        "lantern_search",
+        "lantern_context",
+        "lantern_why",
+        "lantern_correct",
         "lantern_remember",
         "lantern_get_source",
         "lantern_get_section",
@@ -423,6 +457,28 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
 
     // `dot` (scoped ONLY to `project:dot`) must be refused on `project:workshop`.
     for (tool, args) in [
+        (
+            "lantern_search",
+            json!({ "scope": { "project": "workshop" }, "query": "Plain-text" }),
+        ),
+        (
+            "lantern_context",
+            json!({ "scope": { "project": "workshop" }, "query": "Plain-text" }),
+        ),
+        (
+            "lantern_why",
+            json!({ "scope": { "project": "workshop" }, "belief_id": "belief-ws-1" }),
+        ),
+        (
+            "lantern_correct",
+            json!({
+                "scope": { "project": "workshop" },
+                "belief_id": "belief-ws-1",
+                "expected_revision": at,
+                "new_value": "tampered",
+                "idempotency_key": "dot-correct"
+            }),
+        ),
         (
             "lantern_list_notes",
             json!({ "scope": { "project": "workshop" } }),
@@ -534,6 +590,234 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
     assert_eq!(
         replay_conflict["error"]["data"]["typed"], "idempotency_conflict",
         "{replay_conflict}"
+    );
+
+    // Archived (unprovable) historical remember_idempotency key MUST refuse re-execution.
+    let (_, archived_replay_deny) = mcp_post(
+        &client,
+        hosted_port,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_remember",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "content": "should never execute",
+                    "idempotency_key": "archived-legacy-k1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        archived_replay_deny["error"]["data"]["typed"], "idempotency_conflict",
+        "archived remember_idempotency key must fail closed: {archived_replay_deny}"
+    );
+
+    // `lantern_search`: ordinary note, explicit alias lane, and migrated belief.
+    let (_, search_note) = mcp_post(
+        &client,
+        hosted_port,
+        Some(BOB_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_search",
+                "arguments": { "scope": { "project": "workshop" }, "query": "Plain-text ordinary note" }
+            }
+        }),
+    )
+    .await?;
+    let search_note_payload = parse_tool_payload(&search_note);
+    assert!(
+        search_note_payload["count"].as_u64().unwrap_or(0) >= 1,
+        "search must find migrated ordinary note: {search_note_payload}"
+    );
+    assert_eq!(search_note_payload["results"][0]["kind"], "note");
+
+    let (_, search_alias) = mcp_post(
+        &client,
+        hosted_port,
+        Some(BOB_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_search",
+                "arguments": { "scope": { "project": "workshop" }, "query": "workshop handbook" }
+            }
+        }),
+    )
+    .await?;
+    let search_alias_payload = parse_tool_payload(&search_alias);
+    assert_eq!(
+        search_alias_payload["lanes"],
+        json!(["source-alias"]),
+        "{search_alias_payload}"
+    );
+    assert_eq!(search_alias_payload["results"][0]["source_id"], source_id);
+
+    // `lantern_context`: returns budgeted pack across notes + beliefs.
+    let (_, ctx_resp) = mcp_post(
+        &client,
+        hosted_port,
+        Some(BOB_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_context",
+                "arguments": { "scope": { "project": "workshop" }, "query": "earth-target provisional" }
+            }
+        }),
+    )
+    .await?;
+    let ctx_payload = parse_tool_payload(&ctx_resp);
+    assert!(
+        ctx_payload["count"].as_u64().unwrap_or(0) >= 1,
+        "context must return migrated belief: {ctx_payload}"
+    );
+    assert_eq!(ctx_payload["items"][0]["kind"], "belief");
+    assert_eq!(ctx_payload["items"][0]["belief_id"], "belief-ws-1");
+
+    // `lantern_why`: returns belief detail + archived belief_revision lineage.
+    let (_, why_resp) = mcp_post(
+        &client,
+        hosted_port,
+        Some(BOB_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 94,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_why",
+                "arguments": { "scope": { "project": "workshop" }, "belief_id": "belief-ws-1" }
+            }
+        }),
+    )
+    .await?;
+    let why_payload = parse_tool_payload(&why_resp);
+    assert_eq!(why_payload["belief"]["belief_id"], "belief-ws-1");
+    assert_eq!(why_payload["belief"]["current_value"], "provisional");
+    assert_eq!(
+        why_payload["lineage"].as_array().map(|v| v.len()),
+        Some(1),
+        "why must surface archived belief_revision lineage: {why_payload}"
+    );
+    let expected_rev = why_payload["next_correction_target"]["expected_revision"]
+        .as_str()
+        .expect("expected_revision")
+        .to_owned();
+
+    // `bob` (read-only) must be refused on `lantern_correct`.
+    let (_, bob_correct) = mcp_post(
+        &client,
+        hosted_port,
+        Some(BOB_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 95,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_correct",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "belief_id": "belief-ws-1",
+                    "expected_revision": expected_rev,
+                    "new_value": "bob-blocked",
+                    "idempotency_key": "bob-correct-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&bob_correct)["typed"], "forbidden");
+
+    // `alice` (read+write) corrects belief, replays identically, and stale revision conflicts.
+    let (_, alice_correct) = mcp_post(
+        &client,
+        hosted_port,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 96,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_correct",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "belief_id": "belief-ws-1",
+                    "expected_revision": expected_rev,
+                    "new_value": "qualified",
+                    "idempotency_key": "alice-correct-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    let correct_payload = parse_tool_payload(&alice_correct);
+    assert_eq!(correct_payload["replayed"], false, "{correct_payload}");
+    assert_eq!(correct_payload["value"], "qualified");
+
+    let (_, alice_correct_replay) = mcp_post(
+        &client,
+        hosted_port,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 97,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_correct",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "belief_id": "belief-ws-1",
+                    "expected_revision": expected_rev,
+                    "new_value": "qualified",
+                    "idempotency_key": "alice-correct-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    let correct_replay_payload = parse_tool_payload(&alice_correct_replay);
+    assert_eq!(correct_replay_payload["replayed"], true);
+    assert_eq!(
+        correct_replay_payload["receipt_id"],
+        correct_payload["receipt_id"]
+    );
+
+    let (_, stale_conflict) = mcp_post(
+        &client,
+        hosted_port,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_correct",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "belief_id": "belief-ws-1",
+                    "expected_revision": expected_rev,
+                    "new_value": "stale-race",
+                    "idempotency_key": "alice-correct-2"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        stale_conflict["error"]["data"]["typed"], "revision_conflict",
+        "{stale_conflict}"
     );
 
     // `alice` writes a new note, reads it back, and replays it.
@@ -667,7 +951,8 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
     let exp_a_json = parse_cli_json(&exp_a_out.stdout)?;
     assert_eq!(exp_a_json["record_counts"]["hosted_note"], 3);
     assert_eq!(exp_a_json["record_counts"]["hosted_remember_replay"], 3);
-    assert_eq!(exp_a_json["record_counts"]["hosted_history"], 2);
+    assert_eq!(exp_a_json["record_counts"]["hosted_source_alias"], 1);
+    assert_eq!(exp_a_json["record_counts"]["hosted_history"], 4);
 
     let rest_b_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
         .current_dir(&cwd)

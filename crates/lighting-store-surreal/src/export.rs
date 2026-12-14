@@ -279,7 +279,7 @@ impl SurrealStore {
         if grouped.keys().any(|table| {
             matches!(
                 *table,
-                "hosted_note" | "hosted_remember_replay" | "hosted_history"
+                "hosted_note" | "hosted_remember_replay" | "hosted_history" | "hosted_source_alias"
             )
         }) {
             crate::hosted_notes::HostedNoteStore::new(self.clone())
@@ -705,6 +705,7 @@ fn is_export_table(table: &str) -> bool {
             | "hosted_note"
             | "hosted_remember_replay"
             | "hosted_history"
+            | "hosted_source_alias"
             | "memory"
     )
 }
