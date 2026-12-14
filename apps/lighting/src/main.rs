@@ -1126,12 +1126,18 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         .as_deref()
         .is_some_and(|version| version.contains(EXPECTED_SURREALDB_VERSION));
     let native = lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION;
+    let missing_canonical_tables = store.missing_canonical_tables().await?;
+    let canonical_complete = missing_canonical_tables.is_empty();
     let schema_state = match schema_version {
         Some(version) if version > native => "future",
-        Some(version) if version == native => "full",
+        Some(version) if version == native && canonical_complete => "full",
         Some(_) => "partial",
         None => "unknown",
     };
+    report["canonical_schema_complete"] = serde_json::Value::Bool(canonical_complete);
+    if !canonical_complete {
+        report["missing_canonical_tables"] = serde_json::json!(missing_canonical_tables);
+    }
     report["schema_state"] = serde_json::Value::String(schema_state.to_owned());
     let schema_supported = matches!(schema_state, "full" | "partial");
     report["status"] = serde_json::Value::String(

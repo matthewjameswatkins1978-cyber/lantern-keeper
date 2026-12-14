@@ -67,7 +67,7 @@ every migrate stamps its own number onto the same bootstrap record, so the store
 migrate ran last rather than the highest. Every authentic export therefore records 13; the 14s seen in
 tests are hand-written (`restore_interruption` passes `Some(NATIVE_SCHEMA_VERSION)`).
 
-Fixed here: the identity bootstrap now stamps `NATIVE_SCHEMA_VERSION` instead of a literal 13.
+Refreshed 2026-12-14 (LK-R3-ACCEPT-DELTA): the 'Fixed here / NOT fixed here' text following this note did NOT survive review — at `e51feb3` identity actually wrote literal `14` via `UPSERT CONTENT`, not `NATIVE_SCHEMA_VERSION` (Lucy's acceptance review, PR59 comment 7690729895). BOTH problems are now fixed by the schema-gate lane: every version-stamping migrate goes through the monotone authority `stamp_schema_version(store, own)` (own version bound at the Rust call site, `math::max` against the stored value, statement-checked DDL in between), and `NATIVE_SCHEMA_VERSION` is the single constant the guard, doctor and export comparison read. SQL `CONTENT` version literals are retired; the ordering hazard is closed. The historical paragraph below is retained, superseded by this note.
 NOT fixed here, reported instead: the ordering problem — a later migrate stamping a lower number would
 regress the value — so the durable fix is a monotone bootstrap write owned by the store lane rather
 than thirteen independent literals.

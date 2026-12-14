@@ -131,6 +131,37 @@ impl SurrealStore {
         Ok(versions.into_iter().next().flatten())
     }
 
+    /// Returns any canonical tables from [`schema::CANONICAL_TABLES`] that are
+    /// not yet defined in this database, inspected directly via `INFO FOR DB`.
+    ///
+    /// An empty vector distinguishes full canonical initialization from a
+    /// partial store whose highest applied label happens to equal
+    /// [`schema::NATIVE_SCHEMA_VERSION`], without maintaining a second ledger.
+    pub async fn missing_canonical_tables(&self) -> Result<Vec<&'static str>, StoreError> {
+        let mut response = self
+            .db
+            .query("INFO FOR DB;")
+            .await
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let info: Vec<serde_json::Value> = response
+            .take(0)
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let defined = info
+            .first()
+            .and_then(|db| db.get("tables"))
+            .and_then(|tables| tables.as_object());
+        Ok(schema::CANONICAL_TABLES
+            .iter()
+            .copied()
+            .filter(|table| !defined.is_some_and(|tables| tables.contains_key(*table)))
+            .collect())
+    }
+
+    /// True only when every table in [`schema::CANONICAL_TABLES`] is defined.
+    pub async fn canonical_schema_complete(&self) -> Result<bool, StoreError> {
+        Ok(self.missing_canonical_tables().await?.is_empty())
+    }
+
     pub async fn initialise_schema(&self) -> Result<(), StoreError> {
         // The future-version guard runs before ANY mutation, including the
         // bootstrap write: a store ahead of this build must not even be

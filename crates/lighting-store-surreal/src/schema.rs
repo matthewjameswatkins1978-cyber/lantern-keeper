@@ -8,6 +8,54 @@ use crate::SurrealStore;
 /// have already run on the target.
 pub const NATIVE_SCHEMA_VERSION: i64 = 14;
 
+/// Canonical tables required for a store to be considered fully initialized.
+///
+/// The `schema_version` field on `__lighting_schema:bootstrap` records the
+/// highest applied migration label, NOT proof that every earlier canonical
+/// migration ran. Checking this table set against `INFO FOR DB` distinguishes
+/// full canonical initialization from a direct high-version partial migration
+/// (such as running `SurrealIdentityRepository::migrate()` alone) without
+/// introducing a second migration ledger.
+pub const CANONICAL_TABLES: &[&str] = &[
+    // source_store
+    "source",
+    // memory_path_store
+    "project",
+    "episode",
+    "marker",
+    "episode_project",
+    "episode_marker",
+    "episode_project_relation",
+    "episode_marker_relation",
+    // memory_store
+    "memory",
+    // ledger_store
+    "ledger_event",
+    // epistemic_store
+    "epistemic_claim",
+    "belief",
+    "belief_revision",
+    "context_pack",
+    "memory_item",
+    "trace",
+    "proposal",
+    "memory_relation",
+    "predicate_definition",
+    "dimension_definition",
+    "correction_idempotency",
+    // authority_store
+    "authority_grant",
+    "authority_revocation",
+    // receipt_store
+    "receipt",
+    // bridge_intent_store
+    "bridge_intent",
+    // identity_store
+    "access_principal",
+    "access_credential",
+    "access_grant",
+];
+
 pub const BOOTSTRAP_QUERY: &str = r#"
 DEFINE TABLE IF NOT EXISTS __lighting_schema SCHEMALESS;
 UPSERT __lighting_schema:bootstrap MERGE {

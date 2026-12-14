@@ -400,3 +400,124 @@ async fn cli_restore_roundtrips_access_and_bridge_rows() -> Result<(), Box<dyn s
     let _ = std::fs::remove_dir_all(&cwd);
     Ok(())
 }
+
+/// Direct high-version migration (`SurrealIdentityRepository::migrate()` alone)
+/// stamps `NATIVE_SCHEMA_VERSION` (14) as the highest applied label, but MUST
+/// NOT cause `lighting doctor --json` to report `schema_state: "full"` or
+/// `status: "OK"` while earlier canonical tables are absent. Once the remaining
+/// canonical migrations run (reordered), doctor transitions to `full` / `OK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_distinguishes_direct_high_version_partial_from_full_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store_path = scratch("doctor-partial-high");
+    let cwd = scratch("doctor-cwd");
+    std::fs::create_dir_all(&cwd)?;
+
+    // 1. Run ONLY initialise_schema + identity migrate (stamps 14, leaves core tables absent).
+    let store = SurrealStore::connect(&embedded_config(store_path.clone(), "doctor_gate")).await?;
+    store.initialise_schema().await?;
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    store.shutdown().await?;
+
+    let partial_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_restore_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "doctor_gate")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(
+        partial_out.status.success(),
+        "doctor on a partial store must exit 0: {}",
+        String::from_utf8_lossy(&partial_out.stderr)
+    );
+    let partial_stdout = String::from_utf8_lossy(&partial_out.stdout);
+    let partial_report: serde_json::Value = serde_json::from_str(
+        &partial_stdout[partial_stdout.find('{').ok_or("no JSON")?
+            ..=partial_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert_eq!(
+        partial_report["schema_version"].as_i64(),
+        Some(lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION),
+        "highest applied label is still recorded: {partial_report}"
+    );
+    assert_eq!(
+        partial_report["canonical_schema_complete"].as_bool(),
+        Some(false),
+        "direct identity-only migrate must NOT mark canonical schema complete: {partial_report}"
+    );
+    assert_eq!(
+        partial_report["schema_state"].as_str(),
+        Some("partial"),
+        "doctor must report schema_state=partial, never full: {partial_report}"
+    );
+    assert_eq!(
+        partial_report["status"].as_str(),
+        Some("PARTIAL"),
+        "doctor must report status=PARTIAL, never OK: {partial_report}"
+    );
+
+    // 2. Complete the remaining canonical migrations (reordered) and re-check doctor.
+    let store = SurrealStore::connect(&embedded_config(store_path.clone(), "doctor_gate")).await?;
+    lighting_store_surreal::SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealAuthorityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealReceiptRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealBridgeIntentRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    store.shutdown().await?;
+
+    let full_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_restore_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "doctor_gate")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(
+        full_out.status.success(),
+        "doctor on a full store must exit 0: {}",
+        String::from_utf8_lossy(&full_out.stderr)
+    );
+    let full_stdout = String::from_utf8_lossy(&full_out.stdout);
+    let full_report: serde_json::Value = serde_json::from_str(
+        &full_stdout
+            [full_stdout.find('{').ok_or("no JSON")?..=full_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert_eq!(
+        full_report["schema_version"].as_i64(),
+        Some(lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION)
+    );
+    assert_eq!(
+        full_report["canonical_schema_complete"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(full_report["schema_state"].as_str(), Some("full"));
+    assert_eq!(full_report["status"].as_str(), Some("OK"));
+
+    let _ = std::fs::remove_dir_all(&store_path);
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}

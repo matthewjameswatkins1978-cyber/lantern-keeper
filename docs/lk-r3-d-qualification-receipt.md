@@ -158,7 +158,7 @@ recorded 13 (the 14s in tests are hand-written manifests). Verified
 line-by-line by LK-R3-M, who confirmed it was a defect in his own commit and
 fixed it on integration (identity now stamps `NATIVE_SCHEMA_VERSION`;
 identity_boundary 7, export_restore 5, knockknock_store 11,
-native_identity_routes 15 green afterwards). NOT fixed, recorded as a product
+native_identity_routes 15 green afterwards). REFRESH NOTE (2026-12-14, LK-R3-ACCEPT-DELTA): the 'stamps `NATIVE_SCHEMA_VERSION`' wording above did not survive review — at `e51feb3` identity wrote literal `14` via `UPSERT CONTENT` (Lucy's acceptance review). The product finding recorded below is now RESOLVED by the schema-gate lane: all nine version-stamping migrates go through the monotone authority `stamp_schema_version(store, own)` (max of stored and own, statement-checked DDL in between, guard before any mutation), so a later migrate can no longer regress the value; the two additive-DDL stores (bounded, knockknock) write no version and are guarded instead; `NATIVE_SCHEMA_VERSION` is the single constant the guard, doctor and export comparison read. Historical text retained below for the record.
 finding: migrates stamp the shared bootstrap independently, so a later
 migrate can regress the value — the durable fix is a monotone bootstrap
 write (max of current and new) owned by the store lane.

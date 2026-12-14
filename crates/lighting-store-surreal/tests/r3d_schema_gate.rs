@@ -18,10 +18,10 @@ use std::path::PathBuf;
 
 use lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION;
 use lighting_store_surreal::{
-    StoreConfig, SurrealAuthorityRepository, SurrealBridgeIntentRepository,
-    SurrealEpistemicRepository, SurrealIdentityRepository, SurrealLedgerRepository,
-    SurrealMemoryPathRepository, SurrealMemoryRepository, SurrealReceiptRepository,
-    SurrealSourceRepository, SurrealStore,
+    StoreConfig, SurrealAuthorityRepository, SurrealBoundedRepository,
+    SurrealBridgeIntentRepository, SurrealEpistemicRepository, SurrealIdentityRepository,
+    SurrealLedgerRepository, SurrealMemoryPathRepository, SurrealMemoryRepository,
+    SurrealReceiptRepository, SurrealSourceRepository, SurrealStore,
 };
 use uuid::Uuid;
 
@@ -201,6 +201,36 @@ async fn future_version_store_is_refused_with_nothing_mutated()
         Some(false),
         "the migration's DDL must not have run on a refused store (INFO FOR DB lists no source table)"
     );
+
+    // The additive-DDL repositories are gated by the same guard: their
+    // CREATE TABLE IF NOT EXISTS must not run on a refused store either.
+    SurrealBoundedRepository::new(store.clone())
+        .migrate()
+        .await
+        .expect_err("bounded migrate on a future-version store must be refused");
+    lighting_store_surreal::knockknock_store::SurrealJoinRepository::new(store.clone())
+        .migrate()
+        .await
+        .expect_err("join migrate on a future-version store must be refused");
+    let mut info = SurrealSourceRepository::new(store.clone())
+        .raw_query("INFO FOR DB")
+        .await?;
+    let tables = info
+        .take(0)
+        .map(|values: Vec<serde_json::Value>| values)
+        .unwrap_or_default();
+    let additive_absent = tables.first().and_then(|db| {
+        db.get("tables")
+            .and_then(|tables| tables.as_object())
+            .map(|tables| {
+                !tables.contains_key("bounded_receipt") && !tables.contains_key("join_request")
+            })
+    });
+    assert_eq!(
+        additive_absent,
+        Some(true),
+        "neither bounded_receipt nor join_request may exist after a refused migrate"
+    );
     Ok(())
 }
 
@@ -329,6 +359,120 @@ async fn failed_migration_ddl_cannot_advance_the_marker() -> Result<(), Box<dyn 
         stored_version(&store).await,
         None,
         "a failed migration must not advance the marker"
+    );
+    Ok(())
+}
+
+/// (g) REORDERED and REPEATED migration converge without downgrade AND never
+/// label an incomplete schema complete: running identity first records the
+/// highest applied label (14), but `canonical_schema_complete()` MUST remain
+/// false until every canonical migration has actually run. Every later
+/// lower-numbered stamp leaves the marker untouched, and once all canonical
+/// migrations finish the schema becomes complete. Re-running bootstrap and
+/// earlier migrations afterwards is a clean no-op.
+#[tokio::test]
+async fn reordered_and_repeated_migration_converge_without_downgrade()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = open_store("reordered").await?;
+
+    // Identity (the native maximum) runs FIRST: on a fresh store its stamp
+    // records the highest applied label, NOT proof of full canonical schema.
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    assert_eq!(stored_version(&store).await, Some(NATIVE_SCHEMA_VERSION));
+    assert!(
+        !store.canonical_schema_complete().await?,
+        "direct high-version migration alone must NOT report canonical_schema_complete"
+    );
+    let missing = store.missing_canonical_tables().await?;
+    assert!(
+        missing.contains(&"source") && missing.contains(&"memory"),
+        "missing canonical tables must name unmigrated core tables, got {missing:?}"
+    );
+
+    // Every later, lower-numbered stamp must leave the marker untouched, and
+    // the schema stays incomplete until the last missing canonical migration runs.
+    SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    assert_eq!(
+        stored_version(&store).await,
+        Some(NATIVE_SCHEMA_VERSION),
+        "a lower-numbered stamp must not downgrade the marker (reordered run)"
+    );
+    assert!(
+        !store.canonical_schema_complete().await?,
+        "partially reordered store must still report incomplete"
+    );
+    SurrealAuthorityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealReceiptRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealBridgeIntentRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+    assert!(
+        !store.canonical_schema_complete().await?,
+        "store missing only `source` must still report incomplete"
+    );
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    assert_eq!(
+        stored_version(&store).await,
+        Some(NATIVE_SCHEMA_VERSION),
+        "the marker must hold the maximum through every lower stamp"
+    );
+    assert!(
+        store.canonical_schema_complete().await?,
+        "once every canonical migration has run (even out of order), canonical schema is complete"
+    );
+
+    // Repeated bootstrap + earlier migration + full chain over the reordered
+    // store are clean no-ops — no error, marker unchanged, still complete.
+    store.initialise_schema().await?;
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    run_full_chain(&store).await?;
+    assert_eq!(stored_version(&store).await, Some(NATIVE_SCHEMA_VERSION));
+    assert!(store.canonical_schema_complete().await?);
+    Ok(())
+}
+
+/// (h) The export manifest carries the store's marker version, from the same
+/// monotone authority as the stamps (acceptance review: export manifest
+/// version regression — previously CLI evidence only).
+#[tokio::test]
+async fn export_manifest_carries_the_store_marker_version() -> Result<(), Box<dyn std::error::Error>>
+{
+    let store = open_store("export-manifest").await?;
+    run_full_chain(&store).await?;
+    assert_eq!(stored_version(&store).await, Some(NATIVE_SCHEMA_VERSION));
+
+    let out = scratch("export-manifest-out");
+    let _ = std::fs::remove_dir_all(&out);
+    store.export_to(&out).await?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("manifest.json"))?)?;
+    assert_eq!(
+        manifest
+            .get("schema_version")
+            .and_then(|value| value.as_i64()),
+        Some(NATIVE_SCHEMA_VERSION),
+        "the manifest must carry the store's marker version"
     );
     Ok(())
 }
