@@ -337,11 +337,13 @@ async fn cli_restore_roundtrips_access_and_bridge_rows() -> Result<(), Box<dyn s
     );
 
     // ---- G. replay: additive-idempotent -----------------------------------
-    // The embedded store is single-process: release every handle on the
-    // target before the replay opens it from the CLI.
+    // The embedded store is single-process: drop the clones, then shut the
+    // connection down explicitly. Relying on drop alone left the LOCK held
+    // on Linux CI (the replay failed with "already locked"), so the crate's
+    // own shutdown() is the deterministic cross-platform release.
     drop(identity_target);
     drop(bridge_target);
-    drop(target);
+    target.shutdown().await?;
     let second = Command::new(env!("CARGO_BIN_EXE_lighting"))
         .current_dir(&cwd)
         .env("LIGHTING_STORAGE", "embedded-surrealkv")
@@ -391,7 +393,7 @@ async fn cli_restore_roundtrips_access_and_bridge_rows() -> Result<(), Box<dyn s
         decision(&identity_again, CAROL_SECRET, &lantern, Access::Read).await,
     ];
     assert_eq!(baseline, replayed_again);
-    drop(target_again);
+    target_again.shutdown().await?;
     let _ = std::fs::remove_dir_all(&source_path);
     let _ = std::fs::remove_dir_all(&export_path);
     let _ = std::fs::remove_dir_all(&target_path);
