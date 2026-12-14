@@ -659,3 +659,169 @@ fn equivalent(field: &str, expected: &Value, actual: &Value) -> bool {
     }
     expected == actual
 }
+
+#[tokio::test]
+async fn native_unmapped_claim_packed_graph_relation_and_active_belief_convert_verbatim()
+-> Result<(), Box<dyn std::error::Error>> {
+    let claim_payload = serde_json::json!({
+        "id": "claim-native-unmapped-1",
+        "episode_id": null,
+        "source_id": "src-1",
+        "evidence_span": null,
+        "subject_key": "legacy:note.md",
+        "predicate_key": null,
+        "predicate_candidate": "rule",
+        "predicate_status": "unmapped",
+        "value": "Never store secrets.",
+        "scope": {},
+        "scope_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "polarity": true,
+        "originator_actor_id": "basic-memory",
+        "speaker_actor_id": "basic-memory",
+        "transmitter_actor_id": "basic-memory",
+        "holder_actor_id": "legacy:shared",
+        "stance": "unobserved",
+        "framing_path": [],
+        "confidence": 0.35,
+        "known_at": "2026-11-26T21:56:43.647894700Z",
+        "valid_from": null,
+        "valid_to": null,
+        "extractor": "basic-memory-import",
+        "extractor_version": "1",
+        "created_at": "2026-11-26T21:56:43.647894700Z",
+        "dedupe_key": "legacy:note.md||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|Never store secrets."
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let relation_payload = serde_json::json!({
+        "id": "rel-native-packed-1",
+        "in_id": "src-1",
+        "out_id": "basic-memory:Target",
+        "relation_type": "replaces",
+        "origin": "basic-memory-cloud",
+        "confidence": 1.0,
+        "resolved": false,
+        "created_at": "2026-11-26T21:54:41.496553600Z",
+        "dedupe_key": "src-1|replaces|basic-memory:Target"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let bad_claim_payload = serde_json::json!({
+        "id": "claim-bad-status",
+        "episode_id": null,
+        "source_id": null,
+        "evidence_span": null,
+        "subject_key": "subj-a",
+        "predicate_key": null,
+        "predicate_candidate": "rule",
+        "predicate_status": "unmapped",
+        "value": "val",
+        "scope": {},
+        "scope_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "polarity": true,
+        "originator_actor_id": "basic-memory",
+        "speaker_actor_id": "basic-memory",
+        "transmitter_actor_id": null,
+        "holder_actor_id": null,
+        "stance": "unobserved",
+        "framing_path": [],
+        "confidence": 0.5,
+        "known_at": "2026-11-26T21:56:43Z",
+        "valid_from": null,
+        "valid_to": null,
+        "extractor": "basic-memory-import",
+        "extractor_version": "1",
+        "created_at": "2026-11-26T21:56:43Z",
+        "dedupe_key": "d-bad"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let active_belief_payload = serde_json::json!({
+        "id": "belief-native-active-1",
+        "holder_key": "matthew",
+        "subject_key": "workshop.topic",
+        "predicate_key": "preference",
+        "current_value": "uses earth",
+        "scope": {"project": "workshop"},
+        "scope_hash": "6e472aac89ab96515920db03a1991f6bcd5f7051d41c25ae9fb1e619d0c538e2",
+        "state": "active",
+        "confidence": 0.9,
+        "trust_class": "migrated_canonical",
+        "known_from": "2026-11-25T00:00:00Z",
+        "known_to": null,
+        "valid_from": null,
+        "valid_to": null,
+        "stale": false,
+        "stale_since": null,
+        "stale_reason": null,
+        "dependency_generation": 0,
+        "created_at": "2026-11-25T00:00:00Z",
+        "updated_at": "2026-11-25T00:00:00Z"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let sql = format!(
+        "INSERT INTO epistemic_claim (id,scope_hash,subject_key,predicate_key,predicate_candidate,predicate_status,value,polarity,speaker_actor_id,holder_actor_id,dedupe_key,episode_id,source_id,payload,known_at,created_at) VALUES \
+         ('claim-native-unmapped-1','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','legacy:note.md',NULL,'rule','unmapped','Never store secrets.',1,'basic-memory','legacy:shared','d1',NULL,'src-1','{claim_payload}','2026-11-26T21:56:43.647894700Z','2026-11-26T21:56:43.647894700Z'),\
+         ('rel-native-packed-1','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','src-1','replaces',NULL,'resolved','basic-memory:Target',1,NULL,NULL,'rel-k',NULL,NULL,'{relation_payload}','2026-11-26T21:54:41.496553600Z','2026-11-26T21:54:41.496553600Z'),\
+         ('claim-bad-status','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','subj-a',NULL,'rule','resolved','val',1,'basic-memory',NULL,'d-bad',NULL,NULL,'{bad_claim_payload}','2026-11-26T21:56:43Z','2026-11-26T21:56:43Z');\n\
+         INSERT INTO belief (id,scope_hash,scope,holder_key,subject_key,predicate_key,current_value,state,stale,stale_since,stale_reason,dependency_generation,updated_at,payload) VALUES \
+         ('belief-native-active-1','6e472aac89ab96515920db03a1991f6bcd5f7051d41c25ae9fb1e619d0c538e2','{{\"project\":\"workshop\"}}','matthew','workshop.topic','preference','uses earth','Active',0,NULL,NULL,0,'2026-11-25T00:00:00Z','{active_belief_payload}');"
+    );
+
+    let export = lighting_migrate::parse_d1_export(&sql)?;
+    let outcome = lighting_migrate::convert_d1_export(&export);
+
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(claims.rows_read, 3);
+    assert_eq!(claims.rows_converted, 2, "{claims:?}");
+    assert_eq!(claims.refused.get("status_key_disagreement"), Some(&1));
+    assert_eq!(claims.warnings.get("routed_to_memory_relation"), Some(&1));
+
+    let beliefs = family(&outcome, "belief");
+    assert_eq!(beliefs.rows_read, 1);
+    assert_eq!(beliefs.rows_converted, 1, "{beliefs:?}");
+
+    assert!(outcome.records.iter().any(|r| r.table == "epistemic_claim"
+        && r.record["id"] == "epistemic_claim:`claim-native-unmapped-1`"));
+    assert!(outcome.records.iter().any(|r| r.table == "memory_relation"
+        && r.record["id"] == "memory_relation:`rel-native-packed-1`"));
+    assert!(
+        outcome
+            .records
+            .iter()
+            .any(|r| r.table == "belief" && r.record["id"] == "belief:`belief-native-active-1`")
+    );
+
+    // Restore into SurrealDB to prove native readability of both Claim and GraphRelation.
+    let dir = std::env::temp_dir().join(format!(
+        "lk-mig-claim-rel-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let export_dir = dir.join("export");
+    lighting_migrate::write_logical_export(&sql, &export_dir, None).await?;
+    let mut cfg = lighting_store_surreal::StoreConfig::from_env();
+    cfg.storage = "embedded-surrealkv".to_owned();
+    cfg.auth_level = "root".to_owned();
+    cfg.path = dir.join("kv");
+    cfg.namespace = "test_mig".to_owned();
+    cfg.database = "test_mig".to_owned();
+    let store = lighting_store_surreal::SurrealStore::connect(&cfg).await?;
+    store.initialise_schema().await?;
+    let summary = store.restore_from(&export_dir).await?;
+    assert_eq!(summary.created, 3);
+    assert!(summary.verified);
+
+    let repo = lighting_store_surreal::SurrealEpistemicRepository::new(store.clone());
+    let relations = lighting_core::EpistemicRepository::list_relations(&repo).await?;
+    assert_eq!(relations.len(), 1);
+    assert_eq!(relations[0].id.as_str(), "rel-native-packed-1");
+    assert_eq!(relations[0].relation_type, "replaces");
+    store.shutdown().await?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -987,3 +987,344 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
     let _ = std::fs::remove_dir_all(&export_b);
     Ok(())
 }
+
+fn spawn_single_port_mounted_server(
+    store_path: &Path,
+    cwd: &Path,
+    port: u16,
+) -> Result<ChildGuard, std::io::Error> {
+    let child = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(cwd)
+        .env("WARDEN_PUBLIC_DEMO", "0")
+        .env("LIGHTING_AUTH_MODE", "require")
+        .env("LIGHTING_HOST", "127.0.0.1")
+        .env("LIGHTING_PORT", port.to_string())
+        .env("LIGHTING_HOSTED_MCP_MOUNT", "1")
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", store_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "lk_home_hosted_mcp")
+        .env("LIGHTING_SURREAL_DATABASE", "compat_join")
+        .env_remove("LIGHTING_HOSTED_MCP_PORT")
+        .env_remove("LIGHTING_SURREAL_USERNAME")
+        .env_remove("LIGHTING_SURREAL_PASSWORD")
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok(ChildGuard(child))
+}
+
+#[test]
+fn single_port_hosted_mcp_mount_and_non_loopback_bind_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cwd = scratch("mount-guard-cwd");
+    let store_path = scratch("mount-guard-store");
+    std::fs::create_dir_all(&cwd)?;
+    let port = free_port()?;
+
+    let mount_auth_off = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("WARDEN_PUBLIC_DEMO", "0")
+        .env("LIGHTING_AUTH_MODE", "off")
+        .env("LIGHTING_HOST", "127.0.0.1")
+        .env("LIGHTING_PORT", port.to_string())
+        .env("LIGHTING_HOSTED_MCP_MOUNT", "1")
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .arg("serve")
+        .output()?;
+    assert!(
+        !mount_auth_off.status.success(),
+        "LIGHTING_HOSTED_MCP_MOUNT=1 must refuse LIGHTING_AUTH_MODE=off"
+    );
+
+    let non_loopback_auth_off = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("WARDEN_PUBLIC_DEMO", "0")
+        .env("LIGHTING_AUTH_MODE", "off")
+        .env("LIGHTING_HOST", "0.0.0.0")
+        .env("LIGHTING_ALLOW_NON_LOOPBACK_AUTH", "1")
+        .env("LIGHTING_PORT", port.to_string())
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .arg("serve")
+        .output()?;
+    assert!(
+        !non_loopback_auth_off.status.success(),
+        "LIGHTING_ALLOW_NON_LOOPBACK_AUTH=1 must refuse LIGHTING_AUTH_MODE=off"
+    );
+
+    let _ = std::fs::remove_dir_all(&store_path);
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
+-> Result<(), Box<dyn std::error::Error>> {
+    use lighting_core::PrincipalId;
+    use lighting_core::identity::{
+        AccessPrincipal, Credential, CredentialState, PrincipalRole, PrincipalState, ScopeGrant,
+    };
+
+    let cwd = scratch("join-cwd");
+    let store_path = scratch("join-store");
+    std::fs::create_dir_all(&cwd)?;
+
+    // Seed Lucy (steward) and Alice (ordinary) into an isolated store.
+    let mut cfg = embedded_config(store_path.clone());
+    cfg.database = "compat_join".to_owned();
+    let store = SurrealStore::connect(&cfg).await?;
+    store.initialise_schema().await?;
+    let id_repo = SurrealIdentityRepository::new(store.clone());
+
+    let lucy_token = "lk-home-001-lucy-steward-token";
+    let lucy_fp = credential_fingerprint(lucy_token)?;
+    let alice_fp = credential_fingerprint(ALICE_TOKEN)?;
+    let agent_token = "lk-home-001-agent-ember-token";
+    let agent_fp = credential_fingerprint(agent_token)?;
+    let now = chrono::Utc::now();
+
+    let lucy_id = PrincipalId::new("lucy-steward")?;
+    id_repo
+        .upsert_principal(&AccessPrincipal::new(
+            lucy_id.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Steward,
+        ))
+        .await?;
+    id_repo
+        .bind_credential(&Credential {
+            token_sha256: lucy_fp,
+            principal: lucy_id.clone(),
+            state: CredentialState::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await?;
+    id_repo
+        .set_grant(
+            &lucy_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "workshop".to_owned())]),
+                true,
+                true,
+            )?,
+        )
+        .await?;
+
+    let alice_id = PrincipalId::new("alice")?;
+    id_repo
+        .upsert_principal(&AccessPrincipal::new(
+            alice_id.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Ordinary,
+        ))
+        .await?;
+    id_repo
+        .bind_credential(&Credential {
+            token_sha256: alice_fp,
+            principal: alice_id.clone(),
+            state: CredentialState::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await?;
+    id_repo
+        .set_grant(
+            &alice_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "workshop".to_owned())]),
+                true,
+                true,
+            )?,
+        )
+        .await?;
+    store.shutdown().await?;
+
+    let port = free_port()?;
+    let mut server = spawn_single_port_mounted_server(&store_path, &cwd, port)?;
+    let client = reqwest::Client::new();
+    wait_for_health(&client, &mut server, port).await?;
+
+    // Step 1: Open join request for named agent `agent-ember`.
+    let join_resp = client
+        .post(format!("http://127.0.0.1:{port}/api/v1/joins"))
+        .bearer_auth(lucy_token)
+        .json(&json!({
+            "request_id": "join-agent-ember-1",
+            "label": "Ember Workshop Agent",
+            "issuer": "workshop-steward",
+            "subject": "agent-ember",
+            "binding_ref": "secret-hatch/agent-ember",
+            "requested_grants": [{
+                "scope": { "project": "workshop" },
+                "can_read": true,
+                "can_write": true
+            }]
+        }))
+        .send()
+        .await?;
+    assert_eq!(join_resp.status().as_u16(), 201);
+    let join_json: Value = join_resp.json().await?;
+    let expected_revision = join_json["join"]["revision"].as_i64().unwrap_or(1);
+
+    // Step 2: Lucy approves once, binding the SHA-256 digest only (never raw bearer).
+    let approve_resp = client
+        .post(format!(
+            "http://127.0.0.1:{port}/api/v1/joins/join-agent-ember-1/decide"
+        ))
+        .bearer_auth(lucy_token)
+        .json(&json!({
+            "decision": "approve",
+            "expected_revision": expected_revision,
+            "binding_digest": agent_fp,
+            "idempotency_key": "approve-agent-ember-1"
+        }))
+        .send()
+        .await?;
+    assert_eq!(approve_resp.status().as_u16(), 201);
+    let approve_json: Value = approve_resp.json().await?;
+    let agent_principal = approve_json["principal"]
+        .as_str()
+        .expect("approved principal id")
+        .to_owned();
+
+    // Step 3-4: Agent connects to mounted `/mcp` on the same port and reads/writes within scope.
+    let (status, remember_resp) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_remember",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "content": "# Agent Ember Note\n\nAdmitted via Knockknock.",
+                    "idempotency_key": "ember-write-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(parse_tool_payload(&remember_resp)["replayed"], false);
+
+    let (status, dot_refusal) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_search",
+                "arguments": { "scope": { "project": "dot" }, "query": "Agent" }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(parse_tool_payload(&dot_refusal)["typed"], "forbidden");
+
+    // Step 5: Unattended restart -> agent reconnects and reads without intervention.
+    server.stop();
+    let port2 = free_port()?;
+    let mut server2 = spawn_single_port_mounted_server(&store_path, &cwd, port2)?;
+    wait_for_health(&client, &mut server2, port2).await?;
+
+    let (status, search_resp) = mcp_post(
+        &client,
+        port2,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_search",
+                "arguments": { "scope": { "project": "workshop" }, "query": "Knockknock" }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert!(
+        parse_tool_payload(&search_resp)["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // Step 6: Non-admin (alice) cannot revoke; Lucy revokes agent-ember -> immediate 401 while alice works.
+    let non_admin_revoke = client
+        .post(format!(
+            "http://127.0.0.1:{port2}/api/v1/principals/{agent_principal}/credentials/revoke"
+        ))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&json!({ "token_sha256": agent_fp }))
+        .send()
+        .await?;
+    assert_eq!(non_admin_revoke.status().as_u16(), 403);
+
+    let revoke_resp = client
+        .post(format!(
+            "http://127.0.0.1:{port2}/api/v1/principals/{agent_principal}/credentials/revoke"
+        ))
+        .bearer_auth(lucy_token)
+        .json(&json!({ "token_sha256": agent_fp }))
+        .send()
+        .await?;
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+    let revoke_json: Value = revoke_resp.json().await?;
+    assert_eq!(revoke_json["revoked"], true);
+
+    let (revoked_status, _) = mcp_post(
+        &client,
+        port2,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_status",
+                "arguments": { "scope": { "project": "workshop" } }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(revoked_status, 401);
+
+    let (alice_status, alice_ok) = mcp_post(
+        &client,
+        port2,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_list_notes",
+                "arguments": { "scope": { "project": "workshop" } }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(alice_status, 200);
+    assert!(
+        !parse_tool_payload(&alice_ok)["notes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    server2.stop();
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&store_path);
+    Ok(())
+}

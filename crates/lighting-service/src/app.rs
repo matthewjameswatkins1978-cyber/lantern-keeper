@@ -192,6 +192,10 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::post(crate::join_routes::change_role),
                 )
                 .route(
+                    "/api/v1/principals/{principal_id}/credentials/revoke",
+                    axum::routing::post(crate::join_routes::revoke_credential),
+                )
+                .route(
                     "/api/v1/foreman/queue",
                     axum::routing::get(epistemic_routes::foreman_queue),
                 )

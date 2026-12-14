@@ -153,6 +153,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                     "hosted_note" => convert_hosted_note(row, &sources),
                     "hosted_remember_replay" => convert_hosted_replay(row, &scoped_notes, &sources),
                     "hosted_source_alias" => convert_hosted_source_alias(row, &sources),
+                    "epistemic_claim" => convert_epistemic_claim_or_relation(row),
                     _ => convert_row(target, row),
                 };
                 match result {
@@ -292,6 +293,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                     "hosted_note" => family.d1_table == "memory_item",
                     "hosted_remember_replay" => family.d1_table == "remember_idempotency",
                     "hosted_source_alias" => family.d1_table == "source_alias",
+                    "memory_relation" => family.d1_table == "epistemic_claim",
                     "hosted_history" => {
                         record.record["family"].as_str() == Some(family.d1_table.as_str())
                     }
@@ -539,6 +541,77 @@ fn convert_hosted_replay(
         &id,
         object.as_object().expect("literal object").clone(),
     ))
+}
+
+fn convert_epistemic_claim_or_relation(row: &D1Row) -> Result<RowOutcome, String> {
+    if let Some(raw_payload) = text(row, "payload")
+        && let Ok(row_id) = required_text(row, "id")
+    {
+        if let Ok(claim) = serde_json::from_str::<lighting_core::Claim>(raw_payload)
+            && claim.id.as_str() == row_id
+        {
+            if let Some(col_subject) = text(row, "subject_key")
+                && !col_subject.is_empty()
+                && col_subject != claim.subject_key
+            {
+                return Err("semantic_key_disagreement".to_owned());
+            }
+            if let Some(col_status) = text(row, "predicate_status") {
+                let matches = matches!(
+                    (
+                        col_status.to_ascii_lowercase().as_str(),
+                        claim.predicate_status
+                    ),
+                    ("unmapped", lighting_core::PredicateStatus::Unmapped)
+                        | (
+                            "candidate" | "proposed",
+                            lighting_core::PredicateStatus::Candidate
+                        )
+                        | (
+                            "resolved" | "accepted",
+                            lighting_core::PredicateStatus::Resolved
+                        )
+                );
+                if !matches {
+                    return Err("status_key_disagreement".to_owned());
+                }
+            }
+            let object = serde_json::json!({
+                "id": record_id_string("epistemic_claim", claim.id.as_str()),
+                "payload": raw_payload,
+                "dedupe_key": claim.dedupe_key,
+                "created_at": claim.created_at.to_rfc3339(),
+            });
+            return Ok(RowOutcome {
+                record: LogicalRecord {
+                    table: "epistemic_claim".to_owned(),
+                    record: object,
+                },
+                warnings: Vec::new(),
+            });
+        }
+        if let Ok(relation) = serde_json::from_str::<lighting_core::GraphRelation>(raw_payload)
+            && relation.id.as_str() == row_id
+        {
+            let object = serde_json::json!({
+                "id": record_id_string("memory_relation", relation.id.as_str()),
+                "payload": raw_payload,
+                "dedupe_key": relation.dedupe_key,
+                "in_id": relation.in_id,
+                "out_id": relation.out_id,
+                "resolved": relation.resolved,
+                "created_at": relation.created_at.to_rfc3339(),
+            });
+            return Ok(RowOutcome {
+                record: LogicalRecord {
+                    table: "memory_relation".to_owned(),
+                    record: object,
+                },
+                warnings: vec!["routed_to_memory_relation"],
+            });
+        }
+    }
+    convert_row("epistemic_claim", row)
 }
 
 fn convert_hosted_source_alias(
@@ -1127,19 +1200,63 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "belief" => {
-            // Hosted belief payloads are not native-shaped and the state vocabulary
-            // differs. Rebuild under Mimo's decision, then derive the projection columns
-            // FROM the transformed payload so the row cannot disagree with itself.
-            let payload = require_decodes(transform_belief(row)?, "belief")?;
-            let decoded: Value =
-                serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
-            if let Some(scope) = payload_scope(&payload) {
-                object.insert("scope".to_owned(), scope);
+            if let Some(raw_payload) = text(row, "payload")
+                && let Ok(id) = required_text(row, "id")
+                && let Ok(belief) = serde_json::from_str::<lighting_core::Belief>(raw_payload)
+                && belief.id.as_str() == id
+            {
+                if let Some(column_scope) =
+                    text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    && let Ok(native_scope) = serde_json::to_value(&belief.scope)
+                    && column_scope != native_scope
+                {
+                    return Err("scope_disagreement".to_owned());
+                }
+                if let Some(hosted_state) = text(row, "state") {
+                    let state_ok = match hosted_state.to_ascii_lowercase().as_str() {
+                        "active" | "sound" => belief.state == lighting_core::BeliefState::Active,
+                        "stale" => {
+                            belief.state == lighting_core::BeliefState::Active && belief.stale
+                        }
+                        "superseded" => belief.state == lighting_core::BeliefState::Superseded,
+                        "archived" => belief.state == lighting_core::BeliefState::Archived,
+                        "disputed" => belief.state == lighting_core::BeliefState::Disputed,
+                        _ => return Err(format!("belief_state_unmapped:{hosted_state}")),
+                    };
+                    if !state_ok {
+                        return Err(format!("belief_state_unmapped:{hosted_state}"));
+                    }
+                }
+                if !belief.scope.is_empty()
+                    && let Ok(scope_value) = serde_json::to_value(&belief.scope)
+                {
+                    object.insert("scope".to_owned(), scope_value);
+                }
+                object.insert("payload".to_owned(), raw_payload.into());
+                object.insert(
+                    "state".to_owned(),
+                    serde_json::to_value(belief.state).map_err(|_| "payload_not_json")?,
+                );
+                object.insert("stale".to_owned(), belief.stale.into());
+                object.insert(
+                    "updated_at".to_owned(),
+                    belief.updated_at.to_rfc3339().into(),
+                );
+            } else {
+                // Hosted belief payloads are not native-shaped and the state vocabulary
+                // differs. Rebuild under Mimo's decision, then derive the projection columns
+                // FROM the transformed payload so the row cannot disagree with itself.
+                let payload = require_decodes(transform_belief(row)?, "belief")?;
+                let decoded: Value =
+                    serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
+                if let Some(scope) = payload_scope(&payload) {
+                    object.insert("scope".to_owned(), scope);
+                }
+                object.insert("payload".to_owned(), payload.into());
+                object.insert("state".to_owned(), decoded["state"].clone());
+                object.insert("stale".to_owned(), decoded["stale"].clone());
+                object.insert("updated_at".to_owned(), decoded["updated_at"].clone());
             }
-            object.insert("payload".to_owned(), payload.into());
-            object.insert("state".to_owned(), decoded["state"].clone());
-            object.insert("stale".to_owned(), decoded["stale"].clone());
-            object.insert("updated_at".to_owned(), decoded["updated_at"].clone());
         }
         "belief_revision" => {
             let payload = checked_payload(native_table, row, &mut warnings)?;

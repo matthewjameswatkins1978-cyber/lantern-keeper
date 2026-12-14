@@ -841,6 +841,128 @@ pub async fn change_role(
     }
 }
 
+/// Revoke one individual bearer credential belonging to `principal_id`.
+/// Owner or steward only (`DecisionAuthority::role().may_administer()`);
+/// only an owner may revoke an owner's credential. Accepts only the SHA-256
+/// `token_sha256` digest, never a raw bearer token.
+pub async fn revoke_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(principal_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let object = match body.as_object() {
+        Some(object) => object.clone(),
+        None => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "join_request_invalid",
+                "body must be an object",
+            );
+        }
+    };
+    if let Err(failure) = reject_actor_fields(&object) {
+        return failure;
+    }
+    let caller = match load_caller(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure,
+    };
+    if !caller.principal.may_administer() {
+        return refusal_error(JoinRefusal::NotAdministrator {
+            role: caller.principal.role,
+        });
+    }
+    let token_sha256 = match required_text(&object, "token_sha256") {
+        Ok(digest) => digest,
+        Err(failure) => return failure,
+    };
+    if token_sha256.len() != 64
+        || !token_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "join_request_invalid",
+            "token_sha256 must be 64 lowercase hex characters (never a raw bearer)",
+        );
+    }
+    let Some(identity) = state.epistemic_service.as_ref().and_then(|s| s.identity()) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_unavailable",
+            "identity service is not wired",
+        );
+    };
+    let target_id = match PrincipalId::new(principal_id.clone()) {
+        Ok(id) => id,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "join_request_invalid",
+                "principal id malformed",
+            );
+        }
+    };
+    let target = match identity.repository().principal(&target_id).await {
+        Ok(Some(principal)) => principal,
+        Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "join_principal_not_found",
+                &format!("principal {principal_id} not found"),
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity_unavailable",
+                "identity store unavailable",
+            );
+        }
+    };
+    if target.role == PrincipalRole::Owner && caller.principal.role != PrincipalRole::Owner {
+        return refusal_error(JoinRefusal::NotAdministrator {
+            role: caller.principal.role,
+        });
+    }
+    let credential = match identity.repository().credential(&token_sha256).await {
+        Ok(Some(cred)) if cred.principal == target_id => cred,
+        Ok(Some(_)) | Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "credential_not_found",
+                "credential not found for principal",
+            );
+        }
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity_unavailable",
+                "identity store unavailable",
+            );
+        }
+    };
+    let _ = credential;
+    match identity.repository().revoke_credential(&token_sha256).await {
+        Ok(revoked) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "principal": target_id.to_string(),
+                "token_sha256": token_sha256,
+                "revoked": revoked,
+                "already_revoked": !revoked,
+            })),
+        ),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_unavailable",
+            "identity store unavailable",
+        ),
+    }
+}
+
 // Keep BTreeSet referenced for the allowed-field documentation above.
 #[allow(dead_code)]
 fn _allowed_fields() -> BTreeSet<&'static str> {
@@ -858,6 +980,7 @@ fn _allowed_fields() -> BTreeSet<&'static str> {
         "idempotency_key",
         "binding_digest",
         "role",
+        "token_sha256",
     ]
     .into_iter()
     .collect()
