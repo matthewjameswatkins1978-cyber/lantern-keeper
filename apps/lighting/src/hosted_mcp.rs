@@ -19,13 +19,23 @@ use lantern_mcp_core::{
     rank_recall_fuzzy, rank_recall_with_named, recall_query_patterns, recall_source_id,
     remember_payload_hash, rpc_error, rpc_result, sha256_hex, source_span, tool_catalog,
 };
-use lighting_core::{Scope, WRITE_ENVELOPE_VERSION, identity::Access, scope_hash};
-use lighting_service::identity::{AuthFailure, CallerContext, IdentityMode, IdentityService};
+use lighting_core::{
+    PrincipalId, Scope, WRITE_ENVELOPE_VERSION,
+    identity::{Access, AccessPrincipal, PrincipalRole, ScopeGrant},
+    knockknock::{JoinRequest, VerifiedChannel, VerifiedRecipient},
+    scope_hash,
+};
+use lighting_service::{
+    identity::{AuthFailure, CallerContext, IdentityMode, IdentityService},
+    join_facade::{DecisionAuthority, JoinRefusal},
+};
 use lighting_store_surreal::{
     SurrealIdentityRepository, SurrealStore,
     hosted_notes::{HostedCorrectionWrite, HostedNoteStore, HostedNoteWrite},
+    knockknock_store::{JoinStoreError, ProvisionPlan, SurrealJoinRepository},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const MAX_CANDIDATES: usize = 64;
 const MAX_TITLE_CANDIDATES: usize = 16;
@@ -42,21 +52,49 @@ const TOOLS: &[Tool] = &[
     Tool::ListNotes,
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StewardTool {
+    ListJoins,
+    OpenJoin,
+    DecideJoin,
+    InspectPrincipal,
+    SetGrant,
+    RevokeCredential,
+}
+
+impl StewardTool {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "lantern_steward_list_joins" => Some(Self::ListJoins),
+            "lantern_steward_open_join" => Some(Self::OpenJoin),
+            "lantern_steward_decide_join" => Some(Self::DecideJoin),
+            "lantern_steward_inspect_principal" => Some(Self::InspectPrincipal),
+            "lantern_steward_set_grant" => Some(Self::SetGrant),
+            "lantern_steward_revoke_credential" => Some(Self::RevokeCredential),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct HostedMcp {
     identity: IdentityService,
     notes: HostedNoteStore,
+    joins: SurrealJoinRepository,
 }
 
 pub async fn router(store: SurrealStore) -> anyhow::Result<Router> {
     let notes = HostedNoteStore::new(store.clone());
     notes.migrate().await?;
+    let joins = SurrealJoinRepository::new(store.clone());
+    joins.migrate().await?;
     let state = HostedMcp {
         identity: IdentityService::new(
             SurrealIdentityRepository::new(store),
             IdentityMode::Require,
         ),
         notes,
+        joins,
     };
     Ok(Router::new().route("/mcp", post(handle)).with_state(state))
 }
@@ -102,31 +140,49 @@ async fn handle(State(state): State<HostedMcp>, headers: HeaderMap, body: Bytes)
                         .and_then(Tool::from_name)
                         .is_some_and(|tool| TOOLS.contains(&tool))
                 });
+                if let Ok(Some(principal)) = state.load_caller_principal(&caller).await
+                    && principal.may_administer()
+                {
+                    tools.extend(steward_tool_schemas());
+                }
             }
             Json(rpc_result(&id, catalog)).into_response()
         }
         "tools/call" => {
-            let tool = params["name"]
-                .as_str()
-                .and_then(Tool::from_name)
-                .filter(|tool| TOOLS.contains(tool));
-            let Some(tool) = tool else {
-                return failure(
+            let name = params["name"].as_str().unwrap_or_default();
+            if let Some(tool) = Tool::from_name(name).filter(|tool| TOOLS.contains(tool)) {
+                match state.call(&caller, tool, &params["arguments"]).await {
+                    Ok(payload) => Json(rpc_result(
+                        &id,
+                        json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "isError": false,
+                        }),
+                    ))
+                    .into_response(),
+                    Err(error) => failure(&id, error, true),
+                }
+            } else if let Some(steward_tool) = StewardTool::from_name(name) {
+                match state
+                    .call_steward(&caller, steward_tool, &params["arguments"])
+                    .await
+                {
+                    Ok(payload) => Json(rpc_result(
+                        &id,
+                        json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "isError": false,
+                        }),
+                    ))
+                    .into_response(),
+                    Err(error) => failure(&id, error, true),
+                }
+            } else {
+                failure(
                     &id,
                     CoreError::Invalid("unknown or unavailable tool".into()),
                     true,
-                );
-            };
-            match state.call(&caller, tool, &params["arguments"]).await {
-                Ok(payload) => Json(rpc_result(
-                    &id,
-                    json!({
-                        "content": [{ "type": "text", "text": payload.to_string() }],
-                        "isError": false,
-                    }),
-                ))
-                .into_response(),
-                Err(error) => failure(&id, error, true),
+                )
             }
         }
         _ => failure(
@@ -907,4 +963,539 @@ fn time(value: Option<&str>) -> Result<Option<DateTime<Utc>>, CoreError> {
 fn timestamp(value: &Value) -> Result<Value, CoreError> {
     let dt = time(value.as_str())?.ok_or_else(storage)?;
     Ok(json!(dt.to_rfc3339_opts(SecondsFormat::Nanos, true)))
+}
+
+impl HostedMcp {
+    async fn load_caller_principal(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<Option<AccessPrincipal>, CoreError> {
+        let principal_id = PrincipalId::new(caller.principal.clone())
+            .map_err(|_| CoreError::Invalid("caller principal is malformed".into()))?;
+        self.identity
+            .repository()
+            .principal(&principal_id)
+            .await
+            .map_err(|_| storage())
+    }
+
+    async fn load_steward_authority(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<(AccessPrincipal, Vec<ScopeGrant>), CoreError> {
+        let principal = self
+            .load_caller_principal(caller)
+            .await?
+            .ok_or(CoreError::Auth)?;
+        if !principal.may_administer() {
+            return Err(CoreError::Forbidden(
+                "steward or owner authority required".into(),
+            ));
+        }
+        let grants = self
+            .identity
+            .repository()
+            .grants_for(&principal.id)
+            .await
+            .map_err(|_| storage())?;
+        Ok((principal, grants))
+    }
+
+    async fn call_steward(
+        &self,
+        caller: &CallerContext,
+        tool: StewardTool,
+        args: &Value,
+    ) -> Result<Value, CoreError> {
+        let (principal, grants) = self.load_steward_authority(caller).await?;
+        let object = args
+            .as_object()
+            .ok_or_else(|| CoreError::Invalid("arguments must be a JSON object".into()))?;
+        for forbidden in ["actor", "decided_by", "principal_actor", "delegated_by"] {
+            if object.contains_key(forbidden) {
+                return Err(CoreError::Invalid(format!(
+                    "caller may not supply {forbidden}; actor is derived from transport identity"
+                )));
+            }
+        }
+        let authority = DecisionAuthority::new(&principal, &grants);
+        let actor = principal.id.to_string();
+        let now_secs = Utc::now().timestamp();
+
+        match tool {
+            StewardTool::ListJoins => {
+                let limit = object
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(50);
+                self.joins
+                    .expire_due(now_secs)
+                    .await
+                    .map_err(join_store_error)?;
+                let rows = self
+                    .joins
+                    .list_requests(limit)
+                    .await
+                    .map_err(join_store_error)?;
+                Ok(json!({
+                    "joins": rows.iter().map(join_summary).collect::<Vec<_>>(),
+                    "count": rows.len(),
+                }))
+            }
+            StewardTool::OpenJoin => {
+                let requested = parse_steward_grants(object.get("requested_grants"))?;
+                authority.may_decide(&requested).map_err(join_refusal)?;
+                let request_id = required_arg(object, "request_id")?;
+                let label = required_arg(object, "label")?;
+                let issuer = required_arg(object, "issuer")?;
+                let subject = required_arg(object, "subject")?;
+                let binding_ref = required_arg(object, "binding_ref")?;
+                let recipient =
+                    VerifiedRecipient::new(issuer, subject, VerifiedChannel::StewardInvitation)
+                        .map_err(|e| {
+                            CoreError::Invalid(format!("recipient is not verified: {e:?}"))
+                        })?;
+                let join = JoinRequest::open(
+                    request_id,
+                    label,
+                    &recipient,
+                    requested.clone(),
+                    binding_ref,
+                    now_secs,
+                )
+                .map_err(|e| CoreError::Invalid(format!("join refused: {e:?}")))?;
+                let intent = steward_intent_hash(&[
+                    "open",
+                    &join.request_id,
+                    &join.identity_key,
+                    &steward_grants_fp(&requested),
+                    &join.binding_ref,
+                ]);
+                let outcome = self
+                    .joins
+                    .open(&join, &intent)
+                    .await
+                    .map_err(join_store_error)?;
+                Ok(json!({
+                    "outcome": format!("{outcome:?}"),
+                    "join": join_summary(&join),
+                }))
+            }
+            StewardTool::DecideJoin => {
+                self.joins
+                    .expire_due(now_secs)
+                    .await
+                    .map_err(join_store_error)?;
+                let request_id = required_arg(object, "request_id")?;
+                let expected_revision = object
+                    .get("expected_revision")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| CoreError::Invalid("expected_revision is required".into()))?;
+                let decision = required_arg(object, "decision")?;
+                let stored = self
+                    .joins
+                    .request(&request_id)
+                    .await
+                    .map_err(join_store_error)?
+                    .ok_or(CoreError::NotFound)?
+                    .1;
+                match decision.as_str() {
+                    "approve" => {
+                        let effective = match object.get("grants") {
+                            Some(value) => parse_steward_grants(Some(value))?,
+                            None => stored.requested_grants.clone(),
+                        };
+                        authority.may_decide(&effective).map_err(join_refusal)?;
+                        let digest = required_hex_sha256(object, "binding_digest")?;
+                        let idempotency_key = required_arg(object, "idempotency_key")?;
+                        let derived = steward_intent_hash(&[&stored.identity_key]);
+                        let principal_id = format!("principal:{}", &derived[..32]);
+                        let intent = steward_intent_hash(&[
+                            "approve",
+                            &request_id,
+                            &steward_grants_fp(&effective),
+                            &digest,
+                        ]);
+                        let plan = ProvisionPlan {
+                            request_id: &request_id,
+                            expected_revision,
+                            principal_id: &principal_id,
+                            credential_fingerprint: &digest,
+                            grants: &effective,
+                            actor: &actor,
+                            idempotency_key: &idempotency_key,
+                            intent_hash: &intent,
+                            now_secs,
+                        };
+                        let receipt = self.joins.approve(&plan).await.map_err(join_store_error)?;
+                        Ok(json!({
+                            "outcome": receipt.outcome,
+                            "request_id": receipt.request_id,
+                            "principal": receipt.principal,
+                            "state": receipt.state.as_str(),
+                            "revision": receipt.revision,
+                            "grants": receipt.grants,
+                            "effective_verified": receipt.effective_verified,
+                            "decided_by": actor,
+                        }))
+                    }
+                    "deny" => {
+                        authority.may_decide(&[]).map_err(join_refusal)?;
+                        let reason = required_arg(object, "reason")?;
+                        let outcome = self
+                            .joins
+                            .deny(&request_id, expected_revision, &actor, &reason, now_secs)
+                            .await
+                            .map_err(join_store_error)?;
+                        Ok(json!({
+                            "request_id": request_id,
+                            "outcome": format!("{outcome:?}"),
+                            "decided_by": actor,
+                        }))
+                    }
+                    other => Err(CoreError::Invalid(format!(
+                        "decision must be approve or deny, got {other}"
+                    ))),
+                }
+            }
+            StewardTool::InspectPrincipal => {
+                let target_raw = required_arg(object, "principal_id")?;
+                let target_id = PrincipalId::new(target_raw.clone())
+                    .map_err(|_| CoreError::Invalid("principal_id malformed".into()))?;
+                let target = self
+                    .identity
+                    .repository()
+                    .principal(&target_id)
+                    .await
+                    .map_err(|_| storage())?
+                    .ok_or(CoreError::NotFound)?;
+                let target_grants = self
+                    .identity
+                    .repository()
+                    .grants_for(&target_id)
+                    .await
+                    .map_err(|_| storage())?;
+                let credentials = self
+                    .identity
+                    .repository()
+                    .credentials_for(&target_id)
+                    .await
+                    .map_err(|_| storage())?;
+                Ok(json!({
+                    "principal": target.id.to_string(),
+                    "role": target.role.as_str(),
+                    "state": target.state.as_str(),
+                    "revision": target.revision,
+                    "grants": target_grants.iter().map(|g| json!({
+                        "scope": g.scope,
+                        "can_read": g.can_read,
+                        "can_write": g.can_write,
+                    })).collect::<Vec<_>>(),
+                    "credentials": credentials.iter().map(|c| json!({
+                        "token_sha256": c.token_sha256,
+                        "state": c.state.as_str(),
+                        "created_at": c.created_at.to_rfc3339(),
+                        "revoked_at": c.revoked_at.map(|t| t.to_rfc3339()),
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            StewardTool::SetGrant => {
+                let target_raw = required_arg(object, "principal_id")?;
+                let target_id = PrincipalId::new(target_raw.clone())
+                    .map_err(|_| CoreError::Invalid("principal_id malformed".into()))?;
+                if target_id == principal.id {
+                    return Err(CoreError::Forbidden(
+                        "steward may not alter own grants".into(),
+                    ));
+                }
+                let target = self
+                    .identity
+                    .repository()
+                    .principal(&target_id)
+                    .await
+                    .map_err(|_| storage())?
+                    .ok_or(CoreError::NotFound)?;
+                if target.role == PrincipalRole::Owner && principal.role != PrincipalRole::Owner {
+                    return Err(CoreError::Forbidden(
+                        "only an owner may alter an owner principal's grants".into(),
+                    ));
+                }
+                let scope: Scope = serde_json::from_value(
+                    object
+                        .get("scope")
+                        .cloned()
+                        .ok_or_else(|| CoreError::Invalid("scope is required".into()))?,
+                )
+                .map_err(|_| CoreError::Invalid("scope must be an object".into()))?;
+                let can_read = object
+                    .get("can_read")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| CoreError::Invalid("can_read must be a boolean".into()))?;
+                let can_write = object
+                    .get("can_write")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| CoreError::Invalid("can_write must be a boolean".into()))?;
+                let grant = ScopeGrant::new(scope, can_read, can_write)
+                    .map_err(|e| CoreError::Invalid(format!("grant invalid: {e}")))?;
+                authority
+                    .may_decide(std::slice::from_ref(&grant))
+                    .map_err(join_refusal)?;
+                self.identity
+                    .repository()
+                    .set_grant(&target_id, &grant)
+                    .await
+                    .map_err(|_| storage())?;
+                Ok(json!({
+                    "principal": target_id.to_string(),
+                    "scope": grant.scope,
+                    "can_read": grant.can_read,
+                    "can_write": grant.can_write,
+                    "updated_by": actor,
+                }))
+            }
+            StewardTool::RevokeCredential => {
+                let target_raw = required_arg(object, "principal_id")?;
+                let target_id = PrincipalId::new(target_raw.clone())
+                    .map_err(|_| CoreError::Invalid("principal_id malformed".into()))?;
+                let token_sha256 = required_hex_sha256(object, "token_sha256")?;
+                let target = self
+                    .identity
+                    .repository()
+                    .principal(&target_id)
+                    .await
+                    .map_err(|_| storage())?
+                    .ok_or(CoreError::NotFound)?;
+                if target.role == PrincipalRole::Owner && principal.role != PrincipalRole::Owner {
+                    return Err(CoreError::Forbidden(
+                        "only an owner may revoke an owner credential".into(),
+                    ));
+                }
+                let cred = self
+                    .identity
+                    .repository()
+                    .credential(&token_sha256)
+                    .await
+                    .map_err(|_| storage())?;
+                if !matches!(cred, Some(c) if c.principal == target_id) {
+                    return Err(CoreError::NotFound);
+                }
+                let revoked = self
+                    .identity
+                    .repository()
+                    .revoke_credential(&token_sha256)
+                    .await
+                    .map_err(|_| storage())?;
+                Ok(json!({
+                    "principal": target_id.to_string(),
+                    "token_sha256": token_sha256,
+                    "revoked": revoked,
+                    "already_revoked": !revoked,
+                    "revoked_by": actor,
+                }))
+            }
+        }
+    }
+}
+
+fn required_arg(object: &serde_json::Map<String, Value>, key: &str) -> Result<String, CoreError> {
+    let val = object
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| CoreError::Invalid(format!("{key} is required")))?;
+    Ok(val.to_owned())
+}
+
+fn required_hex_sha256(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<String, CoreError> {
+    let val = required_arg(object, key)?;
+    if val.len() != 64
+        || !val
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(CoreError::Invalid(format!(
+            "{key} must be 64 lowercase hex characters (never a raw bearer)"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_steward_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, CoreError> {
+    let array = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| CoreError::Invalid("grants array is required".into()))?;
+    let mut grants = Vec::with_capacity(array.len());
+    for item in array {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| CoreError::Invalid("each grant must be an object".into()))?;
+        let scope: Scope = serde_json::from_value(
+            obj.get("scope")
+                .cloned()
+                .ok_or_else(|| CoreError::Invalid("grant scope is required".into()))?,
+        )
+        .map_err(|_| CoreError::Invalid("grant scope must be an object".into()))?;
+        let can_read = obj
+            .get("can_read")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| CoreError::Invalid("can_read must be a boolean".into()))?;
+        let can_write = obj
+            .get("can_write")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| CoreError::Invalid("can_write must be a boolean".into()))?;
+        grants.push(
+            ScopeGrant::new(scope, can_read, can_write)
+                .map_err(|e| CoreError::Invalid(format!("grant invalid: {e}")))?,
+        );
+    }
+    Ok(grants)
+}
+
+fn steward_intent_hash(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn steward_grants_fp(grants: &[ScopeGrant]) -> String {
+    let mut parts: Vec<String> = grants
+        .iter()
+        .map(|g| format!("{:?}|{}|{}", g.scope, g.can_read, g.can_write))
+        .collect();
+    parts.sort();
+    steward_intent_hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn join_summary(join: &JoinRequest) -> Value {
+    json!({
+        "request_id": join.request_id,
+        "label": join.label,
+        "identity_key": join.identity_key,
+        "channel": join.channel.as_str(),
+        "state": join.state.as_str(),
+        "principal": join.principal,
+        "requested_grants": join.requested_grants.iter().map(|g| json!({
+            "scope": g.scope, "can_read": g.can_read, "can_write": g.can_write,
+        })).collect::<Vec<_>>(),
+        "effective_grants": join.effective_grants().iter().map(|g| json!({
+            "scope": g.scope, "can_read": g.can_read, "can_write": g.can_write,
+        })).collect::<Vec<_>>(),
+        "binding_ref": join.binding_ref,
+        "revision": join.revision,
+        "expires_at": join.expires_at,
+        "decided_by": join.decided_by,
+        "decided_at": join.decided_at,
+        "decision_reason": join.decision_reason,
+    })
+}
+
+fn join_refusal(refusal: JoinRefusal) -> CoreError {
+    CoreError::Forbidden(refusal.message())
+}
+
+fn join_store_error(err: JoinStoreError) -> CoreError {
+    match err {
+        JoinStoreError::Conflict { .. } => CoreError::RevisionConflict,
+        JoinStoreError::IdempotencyConflict => CoreError::IdempotencyConflict,
+        JoinStoreError::DuplicateIdentity { .. } | JoinStoreError::Domain(_) => {
+            CoreError::Invalid(format!("{err:?}"))
+        }
+        JoinStoreError::NotFound { .. } => CoreError::NotFound,
+        JoinStoreError::Query(_) | JoinStoreError::StatementRejected { .. } => storage(),
+    }
+}
+
+fn steward_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "lantern_steward_list_joins",
+            "description": "Steward/Owner only: expire due joins and list pending or decided Knockknock join requests.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lantern_steward_open_join",
+            "description": "Steward/Owner only: open a steward-invitation Knockknock join request within the caller's scope ceiling.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id", "label", "issuer", "subject", "binding_ref", "requested_grants"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "label": { "type": "string" },
+                    "issuer": { "type": "string" },
+                    "subject": { "type": "string" },
+                    "binding_ref": { "type": "string" },
+                    "requested_grants": { "type": "array" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lantern_steward_decide_join",
+            "description": "Steward/Owner only: atomically approve (binding a SHA-256 binding_digest, never raw bearer) or deny a pending Knockknock join.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id", "expected_revision", "decision"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "expected_revision": { "type": "integer" },
+                    "decision": { "type": "string", "enum": ["approve", "deny"] },
+                    "binding_digest": { "type": "string" },
+                    "idempotency_key": { "type": "string" },
+                    "grants": { "type": "array" },
+                    "reason": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lantern_steward_inspect_principal",
+            "description": "Steward/Owner only: inspect a principal's role, state, scope grants, and credential SHA-256 metadata (never raw secrets).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["principal_id"],
+                "properties": { "principal_id": { "type": "string" } },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lantern_steward_set_grant",
+            "description": "Steward/Owner only: set or narrow a principal's scope grant within the caller's ceiling.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["principal_id", "scope", "can_read", "can_write"],
+                "properties": {
+                    "principal_id": { "type": "string" },
+                    "scope": { "type": "object" },
+                    "can_read": { "type": "boolean" },
+                    "can_write": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lantern_steward_revoke_credential",
+            "description": "Steward/Owner only: revoke one individual bearer credential by SHA-256 digest without affecting other principals.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["principal_id", "token_sha256"],
+                "properties": {
+                    "principal_id": { "type": "string" },
+                    "token_sha256": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+    ]
 }

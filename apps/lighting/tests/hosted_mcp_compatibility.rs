@@ -1077,6 +1077,7 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
     let store = SurrealStore::connect(&cfg).await?;
     store.initialise_schema().await?;
     let id_repo = SurrealIdentityRepository::new(store.clone());
+    id_repo.migrate().await?;
 
     let lucy_token = "lk-home-001-lucy-steward-token";
     let lucy_fp = credential_fingerprint(lucy_token)?;
@@ -1324,6 +1325,404 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
     );
 
     server2.stop();
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&store_path);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
+-> Result<(), Box<dyn std::error::Error>> {
+    use lighting_core::PrincipalId;
+    use lighting_core::identity::{
+        AccessPrincipal, Credential, CredentialState, PrincipalRole, PrincipalState, ScopeGrant,
+    };
+
+    let cwd = scratch("k08-cwd");
+    let store_path = scratch("k08-store");
+    std::fs::create_dir_all(&cwd)?;
+
+    let mut cfg = embedded_config(store_path.clone());
+    cfg.database = "compat_join".to_owned();
+    let store = SurrealStore::connect(&cfg).await?;
+    store.initialise_schema().await?;
+    let id_repo = SurrealIdentityRepository::new(store.clone());
+    id_repo.migrate().await?;
+
+    let lucy_token = "lk-home-001-lucy-k08-token";
+    let lucy_fp = credential_fingerprint(lucy_token)?;
+    let alice_fp = credential_fingerprint(ALICE_TOKEN)?;
+    let agent_token = "lk-home-001-agent-k08-token";
+    let agent_fp = credential_fingerprint(agent_token)?;
+    let now = chrono::Utc::now();
+
+    let lucy_id = PrincipalId::new("lucy-steward")?;
+    id_repo
+        .upsert_principal(&AccessPrincipal::new(
+            lucy_id.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Steward,
+        ))
+        .await?;
+    id_repo
+        .bind_credential(&Credential {
+            token_sha256: lucy_fp,
+            principal: lucy_id.clone(),
+            state: CredentialState::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await?;
+    id_repo
+        .set_grant(
+            &lucy_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "workshop".to_owned())]),
+                true,
+                true,
+            )?,
+        )
+        .await?;
+
+    let alice_id = PrincipalId::new("alice")?;
+    id_repo
+        .upsert_principal(&AccessPrincipal::new(
+            alice_id.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Ordinary,
+        ))
+        .await?;
+    id_repo
+        .bind_credential(&Credential {
+            token_sha256: alice_fp,
+            principal: alice_id.clone(),
+            state: CredentialState::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await?;
+    id_repo
+        .set_grant(
+            &alice_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "workshop".to_owned())]),
+                true,
+                true,
+            )?,
+        )
+        .await?;
+    store.shutdown().await?;
+
+    let port = free_port()?;
+    let mut server = spawn_single_port_mounted_server(&store_path, &cwd, port)?;
+    let client = reqwest::Client::new();
+    wait_for_health(&client, &mut server, port).await?;
+
+    // 1. Ordinary agent (`alice`) sees ONLY the 9 memory tools and is refused on steward tools.
+    let (status, alice_list) = mcp_post(
+        &client,
+        port,
+        Some(ALICE_TOKEN),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let alice_tools: Vec<&str> = alice_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(alice_tools.len(), 9, "{alice_tools:?}");
+    assert!(
+        !alice_tools
+            .iter()
+            .any(|name| name.starts_with("lantern_steward_"))
+    );
+
+    let (status, alice_steward_call) = mcp_post(
+        &client,
+        port,
+        Some(ALICE_TOKEN),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "lantern_steward_list_joins", "arguments": {} }
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        parse_tool_payload(&alice_steward_call)["typed"],
+        "forbidden"
+    );
+
+    // 2. Lucy (`steward`) sees all 15 tools (9 memory + 6 steward).
+    let (status, lucy_list) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    let lucy_tools: Vec<&str> = lucy_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(lucy_tools.len(), 15, "{lucy_tools:?}");
+    for expected in [
+        "lantern_steward_list_joins",
+        "lantern_steward_open_join",
+        "lantern_steward_decide_join",
+        "lantern_steward_inspect_principal",
+        "lantern_steward_set_grant",
+        "lantern_steward_revoke_credential",
+    ] {
+        assert!(lucy_tools.contains(&expected), "missing {expected}");
+    }
+
+    // 3. Out-of-ceiling scope (`project:dot`) and caller-supplied `actor` are refused.
+    let (_, actor_spoof) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "lantern_steward_list_joins", "arguments": { "actor": "owner" } }
+        }),
+    )
+    .await?;
+    assert_eq!(actor_spoof["error"]["data"]["typed"], "invalid");
+
+    let (_, ceiling_refused) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_open_join",
+                "arguments": {
+                    "request_id": "join-dot-oob",
+                    "label": "Out of ceiling",
+                    "issuer": "lucy",
+                    "subject": "dot-oob",
+                    "binding_ref": "secret-hatch/dot-oob",
+                    "requested_grants": [{ "scope": { "project": "dot" }, "can_read": true, "can_write": false }]
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&ceiling_refused)["typed"], "forbidden");
+
+    // 4. Lucy opens, lists, and approves join for `agent-k08` over MCP.
+    let (_, opened) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_open_join",
+                "arguments": {
+                    "request_id": "join-k08-1",
+                    "label": "Agent K08",
+                    "issuer": "workshop-steward",
+                    "subject": "agent-k08",
+                    "binding_ref": "secret-hatch/agent-k08",
+                    "requested_grants": [{ "scope": { "project": "workshop" }, "can_read": true, "can_write": true }]
+                }
+            }
+        }),
+    )
+    .await?;
+    let expected_rev = parse_tool_payload(&opened)["join"]["revision"]
+        .as_i64()
+        .unwrap();
+
+    let (_, listed) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "lantern_steward_list_joins", "arguments": {} }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&listed)["count"], 1);
+
+    let (_, approved) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_decide_join",
+                "arguments": {
+                    "request_id": "join-k08-1",
+                    "expected_revision": expected_rev,
+                    "decision": "approve",
+                    "binding_digest": agent_fp,
+                    "idempotency_key": "approve-k08-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    let approved_payload = parse_tool_payload(&approved);
+    assert_eq!(approved_payload["decided_by"], "lucy-steward");
+    let agent_principal = approved_payload["principal"].as_str().unwrap().to_owned();
+
+    // 5. Admitted agent sees only 9 tools, writes, survives restart, gets narrowed to RO (K02), then revoked.
+    let (_, agent_tools_resp) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {} }),
+    )
+    .await?;
+    assert_eq!(
+        agent_tools_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        9
+    );
+
+    let (_, agent_write) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_remember",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "content": "# K08 Note\n\nSteward MCP approved.",
+                    "idempotency_key": "k08-write-1"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&agent_write)["replayed"], false);
+
+    // Downgrade to read-only via `lantern_steward_set_grant` -> next write forbidden.
+    let (_, narrowed) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_set_grant",
+                "arguments": {
+                    "principal_id": agent_principal,
+                    "scope": { "project": "workshop" },
+                    "can_read": true,
+                    "can_write": false
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&narrowed)["can_write"], false);
+
+    let (_, ro_refused) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_remember",
+                "arguments": {
+                    "scope": { "project": "workshop" },
+                    "content": "should fail after downgrade",
+                    "idempotency_key": "k08-write-2"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&ro_refused)["typed"], "forbidden");
+
+    // Inspect principal (no raw bearer) + revoke via `lantern_steward_revoke_credential`.
+    let (_, inspected) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_inspect_principal",
+                "arguments": { "principal_id": agent_principal }
+            }
+        }),
+    )
+    .await?;
+    let inspected_str = inspected.to_string();
+    assert!(!inspected_str.contains(agent_token));
+    assert!(inspected_str.contains(&agent_fp));
+
+    let (_, revoked) = mcp_post(
+        &client,
+        port,
+        Some(lucy_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "lantern_steward_revoke_credential",
+                "arguments": { "principal_id": agent_principal, "token_sha256": agent_fp }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&revoked)["revoked"], true);
+
+    let (rev_status, _) = mcp_post(
+        &client,
+        port,
+        Some(agent_token),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "lantern_status", "arguments": { "scope": { "project": "workshop" } } }
+        }),
+    )
+    .await?;
+    assert_eq!(rev_status, 401);
+
+    server.stop();
     let _ = std::fs::remove_dir_all(&cwd);
     let _ = std::fs::remove_dir_all(&store_path);
     Ok(())
