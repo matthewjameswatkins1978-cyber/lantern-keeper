@@ -56,6 +56,52 @@ pub const CANONICAL_TABLES: &[&str] = &[
     "access_grant",
 ];
 
+/// Canonical `(table, index)` pairs required for a store to be considered
+/// fully initialized.
+///
+/// Table existence alone is not sufficient: if a migration fails partway
+/// through (for example, `DEFINE INDEX ... UNIQUE` rejected over duplicate
+/// keys), the table can exist while its required constraint/index does not.
+pub const CANONICAL_INDEXES: &[(&str, &str)] = &[
+    // source_store
+    ("source", "source_fingerprint"),
+    // memory_path_store
+    ("marker", "marker_lookup_key"),
+    ("episode_project", "episode_project_unique"),
+    ("episode_marker", "episode_marker_unique"),
+    ("episode_project_relation", "episode_project_rel_unique"),
+    ("episode_marker_relation", "episode_marker_rel_unique"),
+    // memory_store
+    ("memory", "memory_project"),
+    ("memory", "memory_status"),
+    ("memory", "memory_kind"),
+    ("memory", "memory_fts"),
+    // ledger_store
+    ("ledger_event", "ledger_event_idempotency"),
+    ("ledger_event", "ledger_event_source_received"),
+    // epistemic_store
+    ("epistemic_claim", "epistemic_claim_dedupe"),
+    ("belief", "belief_stale"),
+    ("belief", "belief_scope"),
+    ("belief_revision", "belief_revision_belief"),
+    ("memory_item", "memory_item_dedupe"),
+    ("memory_item", "memory_item_scope"),
+    ("memory_relation", "memory_relation_dedupe"),
+    ("memory_relation", "memory_relation_resolved"),
+    ("predicate_definition", "predicate_definition_key"),
+    ("dimension_definition", "dimension_definition_key"),
+    ("correction_idempotency", "correction_idempotency_key"),
+    // receipt_store
+    ("receipt", "receipt_hash_index"),
+    // bridge_intent_store
+    ("bridge_intent", "bridge_intent_intent_id"),
+    // identity_store
+    ("access_principal", "access_principal_unique"),
+    ("access_credential", "access_credential_token"),
+    ("access_credential", "access_credential_principal"),
+    ("access_grant", "access_grant_principal"),
+];
+
 pub const BOOTSTRAP_QUERY: &str = r#"
 DEFINE TABLE IF NOT EXISTS __lighting_schema SCHEMALESS;
 UPSERT __lighting_schema:bootstrap MERGE {

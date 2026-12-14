@@ -742,3 +742,142 @@ async fn populated_service_export_restore_roundtrip_via_lighting_port()
     let _ = std::fs::remove_dir_all(&cwd);
     Ok(())
 }
+
+/// Final acceptance delta: identity migration stamps 14, all canonical tables
+/// exist, yet `SurrealSourceRepository::migrate()` fails because duplicate
+/// fingerprints block `source_fingerprint` UNIQUE index creation.
+/// `lighting doctor --json` MUST report `partial` / `PARTIAL` (never `full` /
+/// `OK`) and name `source.source_fingerprint` in `missing_canonical_indexes`.
+/// Once the duplicate is removed and `source` migration succeeds, doctor
+/// transitions to `full` / `OK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_refuses_full_when_canonical_unique_index_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store_path = scratch("doctor-failed-index");
+    let cwd = scratch("doctor-failed-index-cwd");
+    std::fs::create_dir_all(&cwd)?;
+
+    // 1. Identity stamps 14, all other canonical migrations succeed, `source`
+    //    exists with duplicate fingerprints so its UNIQUE index DDL fails.
+    let store =
+        SurrealStore::connect(&embedded_config(store_path.clone(), "doctor_failed_idx")).await?;
+    store.initialise_schema().await?;
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealAuthorityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealReceiptRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealBridgeIntentRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
+    lighting_store_surreal::SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+    store
+        .query(
+            "DEFINE TABLE IF NOT EXISTS source SCHEMAFULL;
+             DEFINE FIELD IF NOT EXISTS fingerprint ON source TYPE string;
+             CREATE source:dup_a CONTENT { fingerprint: 'dup-fp' };
+             CREATE source:dup_b CONTENT { fingerprint: 'dup-fp' };",
+        )
+        .await?;
+    lighting_store_surreal::SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await
+        .expect_err("source migrate must fail over duplicate fingerprints");
+    store.shutdown().await?;
+
+    // 2. Doctor MUST NOT report full / OK despite schema_version=14 and all tables present.
+    let failed_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_restore_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "doctor_failed_idx")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(
+        failed_out.status.success(),
+        "doctor on a partial store must exit 0: {}",
+        String::from_utf8_lossy(&failed_out.stderr)
+    );
+    let failed_stdout = String::from_utf8_lossy(&failed_out.stdout);
+    let failed_report: serde_json::Value = serde_json::from_str(
+        &failed_stdout[failed_stdout.find('{').ok_or("no JSON")?
+            ..=failed_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert_eq!(
+        failed_report["schema_version"].as_i64(),
+        Some(lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION)
+    );
+    assert_eq!(
+        failed_report["canonical_schema_complete"].as_bool(),
+        Some(false),
+        "failed UNIQUE index must keep canonical_schema_complete=false: {failed_report}"
+    );
+    assert_eq!(
+        failed_report["schema_state"].as_str(),
+        Some("partial"),
+        "doctor must report schema_state=partial, never full: {failed_report}"
+    );
+    assert_eq!(
+        failed_report["status"].as_str(),
+        Some("PARTIAL"),
+        "doctor must report status=PARTIAL, never OK: {failed_report}"
+    );
+    assert_eq!(
+        failed_report["missing_canonical_indexes"],
+        serde_json::json!(["source.source_fingerprint"]),
+        "doctor must name the missing canonical index: {failed_report}"
+    );
+
+    // 3. Remove the blocking pre-migration duplicate rows, complete `source` migration,
+    //    and verify doctor -> full / OK.
+    let store =
+        SurrealStore::connect(&embedded_config(store_path.clone(), "doctor_failed_idx")).await?;
+    store.query("DELETE source;").await?;
+    lighting_store_surreal::SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await?;
+    store.shutdown().await?;
+
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &store_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_restore_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "doctor_failed_idx")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(
+        ok_out.status.success(),
+        "doctor after repair must exit 0: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let ok_report: serde_json::Value = serde_json::from_str(
+        &ok_stdout
+            [ok_stdout.find('{').ok_or("no JSON")?..=ok_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert_eq!(ok_report["canonical_schema_complete"].as_bool(), Some(true));
+    assert_eq!(ok_report["schema_state"].as_str(), Some("full"));
+    assert_eq!(ok_report["status"].as_str(), Some("OK"));
+    assert!(ok_report.get("missing_canonical_indexes").is_none());
+
+    let _ = std::fs::remove_dir_all(&store_path);
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}

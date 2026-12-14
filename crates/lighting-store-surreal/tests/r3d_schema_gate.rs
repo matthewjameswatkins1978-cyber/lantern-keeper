@@ -476,3 +476,76 @@ async fn export_manifest_carries_the_store_marker_version() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+/// (i) Final acceptance delta: identity stamps 14, all canonical tables exist,
+/// yet `SurrealSourceRepository::migrate()` fails because duplicate
+/// fingerprints block `source_fingerprint` UNIQUE index creation. Table
+/// existence alone MUST NOT cause `canonical_schema_complete()` to return true.
+#[tokio::test]
+async fn failed_unique_index_prevents_canonical_schema_complete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = open_store("failed-index").await?;
+
+    // 1. Identity runs first and stamps NATIVE_SCHEMA_VERSION (14).
+    SurrealIdentityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    assert_eq!(stored_version(&store).await, Some(NATIVE_SCHEMA_VERSION));
+
+    // 2. All other canonical migrations succeed.
+    SurrealEpistemicRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealAuthorityRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealReceiptRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealBridgeIntentRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealLedgerRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryPathRepository::new(store.clone())
+        .migrate()
+        .await?;
+    SurrealMemoryRepository::new(store.clone())
+        .migrate()
+        .await?;
+
+    // 3. Pre-create `source` table with duplicate fingerprints so the
+    //    `source_fingerprint` UNIQUE index creation MUST fail.
+    store
+        .query(
+            "DEFINE TABLE IF NOT EXISTS source SCHEMAFULL;
+             DEFINE FIELD IF NOT EXISTS fingerprint ON source TYPE string;
+             CREATE source:dup_a CONTENT { fingerprint: 'dup-fp' };
+             CREATE source:dup_b CONTENT { fingerprint: 'dup-fp' };",
+        )
+        .await?;
+
+    SurrealSourceRepository::new(store.clone())
+        .migrate()
+        .await
+        .expect_err("source migrate must fail when duplicate fingerprints violate source_fingerprint UNIQUE");
+
+    // All canonical tables exist AND schema_version is 14, yet the required
+    // unique index is absent — canonical_schema_complete() MUST be false.
+    assert_eq!(stored_version(&store).await, Some(NATIVE_SCHEMA_VERSION));
+    assert!(
+        store.missing_canonical_tables().await?.is_empty(),
+        "all canonical tables exist in this failure scenario"
+    );
+    assert_eq!(
+        store.missing_canonical_indexes().await?,
+        vec![("source", "source_fingerprint")],
+        "missing_canonical_indexes must pinpoint the failed UNIQUE index"
+    );
+    assert!(
+        !store.canonical_schema_complete().await?,
+        "missing required UNIQUE index must prevent canonical_schema_complete from returning true"
+    );
+    Ok(())
+}

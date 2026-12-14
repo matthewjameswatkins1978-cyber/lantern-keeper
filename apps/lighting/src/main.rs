@@ -1127,7 +1127,9 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         .is_some_and(|version| version.contains(EXPECTED_SURREALDB_VERSION));
     let native = lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION;
     let missing_canonical_tables = store.missing_canonical_tables().await?;
-    let canonical_complete = missing_canonical_tables.is_empty();
+    let missing_canonical_indexes = store.missing_canonical_indexes().await?;
+    let canonical_complete =
+        missing_canonical_tables.is_empty() && missing_canonical_indexes.is_empty();
     let schema_state = match schema_version {
         Some(version) if version > native => "future",
         Some(version) if version == native && canonical_complete => "full",
@@ -1135,8 +1137,15 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         None => "unknown",
     };
     report["canonical_schema_complete"] = serde_json::Value::Bool(canonical_complete);
-    if !canonical_complete {
+    if !missing_canonical_tables.is_empty() {
         report["missing_canonical_tables"] = serde_json::json!(missing_canonical_tables);
+    }
+    if !missing_canonical_indexes.is_empty() {
+        let formatted: Vec<String> = missing_canonical_indexes
+            .iter()
+            .map(|(table, index)| format!("{table}.{index}"))
+            .collect();
+        report["missing_canonical_indexes"] = serde_json::json!(formatted);
     }
     report["schema_state"] = serde_json::Value::String(schema_state.to_owned());
     let schema_supported = matches!(schema_state, "full" | "partial");
