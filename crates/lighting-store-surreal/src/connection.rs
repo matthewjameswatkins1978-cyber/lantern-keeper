@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use surrealdb::{
     Surreal,
@@ -22,6 +22,8 @@ pub struct SurrealStore {
 pub enum StoreError {
     #[error("invalid SurrealDB configuration: {0}")]
     Config(#[from] ConfigError),
+    #[error("failed to configure SurrealDB TLS: {0}")]
+    Tls(#[source] rustls::Error),
     #[error("failed to connect to SurrealDB at {endpoint}: {source}")]
     Connect {
         endpoint: String,
@@ -68,6 +70,22 @@ impl SurrealStore {
             config.endpoint.clone()
         };
 
+        let connection_config = if endpoint.starts_with("wss://") {
+            // The release graph enables both rustls providers. Select one for this client
+            // explicitly and keep the SDK's standard WebPKI roots.
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(StoreError::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            connection_config.rustls(tls)
+        } else {
+            connection_config
+        };
         let db = any::connect((endpoint.clone(), connection_config))
             .await
             .map_err(|source| StoreError::Connect {
