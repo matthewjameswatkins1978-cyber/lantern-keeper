@@ -540,3 +540,98 @@ async fn two_concurrent_approvals_produce_exactly_one_winner() {
     assert_eq!(row.state, JoinState::Approved);
     assert_eq!(row.revision, 1, "the join advances exactly once");
 }
+
+// Lucy acceptance regressions: disposable embedded database only. No live identities.
+#[tokio::test]
+async fn denied_or_expired_join_cannot_provision_at_current_revision() {
+    let (join, identity) = repository().await;
+    let grants = vec![grant(true)];
+    let fingerprint = credential_fingerprint("synthetic-closed-join").expect("fingerprint");
+    let pending = request("req-closed", "agent:closed");
+    let now = pending.created_at + 1;
+    join.open(&pending, "intent:closed").await.expect("opens");
+    join.deny("req-closed", 0, "principal:lucy", "denied", now)
+        .await
+        .expect("denies");
+    let plan = ProvisionPlan {
+        request_id: "req-closed",
+        expected_revision: 1,
+        principal_id: "principal:closed",
+        credential_fingerprint: &fingerprint,
+        grants: &grants,
+        actor: "principal:lucy",
+        idempotency_key: "key-closed",
+        intent_hash: "intent:closed-approval",
+        now_secs: now,
+    };
+    assert!(join.approve(&plan).await.is_err());
+    assert!(identity.principals().await.expect("lists").is_empty());
+    assert!(identity.credential(&fingerprint).await.expect("reads").is_none());
+    let expired = request("req-expiry-guard", "agent:expiry-guard");
+    join.open(&expired, "intent:expiry").await.expect("opens");
+    let expiry_plan = ProvisionPlan {
+        request_id: "req-expiry-guard",
+        expected_revision: 0,
+        principal_id: "principal:expiry-guard",
+        idempotency_key: "key-expiry-guard",
+        intent_hash: "intent:expiry-approval",
+        now_secs: expired.expires_at,
+        ..plan.clone()
+    };
+    assert!(join.approve(&expiry_plan).await.is_err());
+    assert!(identity.principals().await.expect("lists").is_empty());
+    assert!(identity.credential(&fingerprint).await.expect("reads").is_none());
+}
+
+#[tokio::test]
+async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal() {
+    let (join, identity) = repository().await;
+    let grants = vec![grant(true)];
+    let fingerprint = credential_fingerprint("synthetic-original-credential").expect("fingerprint");
+    let new_fingerprint = credential_fingerprint("synthetic-new-credential").expect("fingerprint");
+    let now = Utc::now().timestamp();
+    join.open(&request("req-original", "agent:original"), "intent:original")
+        .await.expect("opens");
+    let original = ProvisionPlan {
+        request_id: "req-original",
+        expected_revision: 0,
+        principal_id: "principal:original",
+        credential_fingerprint: &fingerprint,
+        grants: &grants,
+        actor: "principal:lucy",
+        idempotency_key: "key-original",
+        intent_hash: "intent:original-approval",
+        now_secs: now,
+    };
+    join.approve(&original).await.expect("initial approval");
+    let other_actor = ProvisionPlan { actor: "principal:other", ..original.clone() };
+    assert!(join.approve(&other_actor).await.is_err());
+    join.open(&request("req-other", "agent:other"), "intent:other")
+        .await.expect("opens");
+    let other = ProvisionPlan {
+        request_id: "req-other",
+        principal_id: "principal:other",
+        idempotency_key: "key-other",
+        intent_hash: "intent:other-approval",
+        ..original.clone()
+    };
+    assert!(join.approve(&other).await.is_err(), "active digest cannot be rebound");
+    assert!(identity.revoke_credential(&fingerprint).await.expect("revokes"));
+    assert!(join.approve(&other).await.is_err(), "retired digest cannot be reused");
+    let retired = identity.credential(&fingerprint).await.expect("reads").expect("tombstone");
+    assert!(!retired.active());
+    assert_eq!(retired.principal.to_string(), "principal:original");
+    let overwrite = ProvisionPlan {
+        principal_id: "principal:original",
+        credential_fingerprint: &new_fingerprint,
+        idempotency_key: "key-overwrite",
+        intent_hash: "intent:overwrite",
+        ..other.clone()
+    };
+    assert!(join.approve(&overwrite).await.is_err(), "existing principal cannot be overwritten");
+    assert_eq!(identity.principals().await.expect("lists").len(), 1);
+    assert!(identity.credential(&new_fingerprint).await.expect("reads").is_none());
+    let (_, stored) = join.request("req-other").await.expect("reads").expect("exists");
+    assert_eq!(stored.state, JoinState::Pending);
+    assert_eq!(stored.revision, 0);
+}

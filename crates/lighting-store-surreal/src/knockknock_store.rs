@@ -7,9 +7,9 @@
 //! BEGIN
 //!   CREATE join_cas            -- unique (request, revision): the CAS guard
 //!   UPDATE join_request        -- pending -> approved, revision advanced
-//!   UPSERT access_principal
-//!   UPSERT access_credential
-//!   UPSERT access_grant (per exact scope)
+//!   CREATE access_principal
+//!   CREATE access_credential
+//!   CREATE access_grant (per exact scope)
 //!   CREATE join_receipt        -- unique idempotency_key
 //! COMMIT
 //! ```
@@ -349,7 +349,11 @@ impl SurrealJoinRepository {
         // Replay before writing: same key + same intent returns the original receipt; a different
         // intent under the same key is a conflict, never a second application.
         if let Some(existing) = self.receipt(plan.idempotency_key).await? {
-            if existing.intent_hash == plan.intent_hash {
+            if existing.intent_hash == plan.intent_hash
+                && existing.actor == plan.actor
+                && existing.request == plan.request_id
+                && existing.principal == plan.principal_id
+            {
                 return Ok(ProvisionReceipt {
                     request_id: existing.request,
                     principal: existing.principal,
@@ -379,18 +383,35 @@ impl SurrealJoinRepository {
             });
         }
 
+        if join.state != JoinState::Pending {
+            return Err(JoinStoreError::Domain(KnockknockError::NotPending {
+                state: join.state,
+            }));
+        }
+        if join.expires_at <= plan.now_secs {
+            return Err(JoinStoreError::Domain(KnockknockError::Expired));
+        }
+        if plan.grants.is_empty() {
+            return Err(JoinStoreError::Domain(KnockknockError::ApprovalGrantsNothing));
+        }
+
         let mut statements = vec!["BEGIN TRANSACTION".to_owned()];
         // 1. CAS guard: unique (request, revision).
         statements.push(
             "CREATE join_cas CONTENT { request: $request, revision: $expected_revision }"
                 .to_owned(),
         );
-        // 2. Advance the join. The WHERE clause is belt-and-braces: the CAS row above is the
-        //    actual guard, because an update matching nothing still succeeds.
+        // 2. Advance exactly one still-pending, unexpired join. Denial/expiry can race with
+        //    approval without inserting a CAS row, so a zero-match UPDATE must abort the batch.
         statements.push(
-            "UPDATE join_request SET state = 'approved', revision = $next_revision,
+            "LET $transition = (UPDATE join_request SET state = 'approved', revision = $next_revision,
              principal = $principal, decided_by = $actor, decided_at = $now
-             WHERE request = $request AND revision = $expected_revision AND state = 'pending'"
+             WHERE request = $request AND revision = $expected_revision AND state = 'pending'
+             AND expires_at > $now RETURN AFTER)"
+                .to_owned(),
+        );
+        statements.push(
+            "IF array::len($transition) != 1 { THROW 'join approval state conflict'; }"
                 .to_owned(),
         );
         // 3. Principal.
@@ -398,7 +419,7 @@ impl SurrealJoinRepository {
             // Role is written explicitly and is always Ordinary here: a join admits an ordinary
             // agent. Steward, owner, enroller and broker roles are never created by approval, so a
             // steward cannot mint peers through the join surface.
-            "UPSERT type::record('access_principal', $principal_record) CONTENT {
+            "CREATE type::record('access_principal', $principal_record) CONTENT {
                 principal: $principal, state: 'active', role: 'ordinary', revision: 0,
                 updated_at: $now_datetime
              }"
@@ -406,7 +427,7 @@ impl SurrealJoinRepository {
         );
         // 4. Credential binding (digest only; the raw bearer never reaches storage).
         statements.push(
-            "UPSERT type::record('access_credential', $credential_record) CONTENT {
+            "CREATE type::record('access_credential', $credential_record) CONTENT {
                 token_sha256: $fingerprint, principal: $principal, state: 'active',
                 created_at: $now_datetime, revoked_at: NONE
              }"
@@ -415,7 +436,7 @@ impl SurrealJoinRepository {
         // 5. One grant row per exact scope.
         for index in 0..plan.grants.len() {
             statements.push(format!(
-                "UPSERT type::record('access_grant', $grant_record_{index}) CONTENT {{
+                "CREATE type::record('access_grant', $grant_record_{index}) CONTENT {{
                     principal: $principal, scope: $grant_scope_{index},
                     can_read: $grant_can_read_{index}, can_write: $grant_can_write_{index}
                  }}"
@@ -479,7 +500,9 @@ impl SurrealJoinRepository {
                 effective_verified: true,
             }),
             Err(JoinStoreError::StatementRejected { detail, .. })
-                if detail.contains("write conflict") || detail.contains("Transaction conflict") =>
+                if detail.contains("write conflict")
+                    || detail.contains("Transaction conflict")
+                    || detail.contains("join approval state conflict") =>
             {
                 // The engine refused the commit because a concurrent writer committed first.
                 // Report the live revision so the caller rereads rather than guessing.
@@ -627,6 +650,7 @@ pub struct StoredReceipt {
     pub request: String,
     pub principal: String,
     pub intent_hash: String,
+    pub actor: String,
     pub revision: i64,
     pub grants: usize,
     pub outcome: String,
@@ -724,6 +748,7 @@ fn decode_receipt(object: Object) -> Result<StoredReceipt, JoinStoreError> {
             .ok_or_else(|| JoinStoreError::Query("join_receipt.request missing".to_owned()))?,
         principal: text_field(&object, "principal").unwrap_or_default(),
         intent_hash: text_field(&object, "intent_hash").unwrap_or_default(),
+        actor: text_field(&object, "actor").unwrap_or_default(),
         revision: int_field(&object, "revision").unwrap_or(0),
         grants: int_field(&object, "grants").unwrap_or(0) as usize,
         outcome: text_field(&object, "outcome").unwrap_or_default(),
