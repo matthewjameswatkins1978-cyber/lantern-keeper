@@ -122,17 +122,135 @@ impl SurrealStore {
             .query("SELECT VALUE schema_version FROM __lighting_schema:bootstrap;")
             .await
             .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
-        let versions: Vec<i64> = response
+        // A bootstrap record without a `schema_version` selects NONE rather
+        // than an absent row, so read Option: a marker-less store reports
+        // None instead of a deserialization failure.
+        let versions: Vec<Option<i64>> = response
             .take(0)
             .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
-        Ok(versions.into_iter().next())
+        Ok(versions.into_iter().next().flatten())
+    }
+
+    /// Returns any canonical tables from [`schema::CANONICAL_TABLES`] that are
+    /// not yet defined in this database, inspected directly via `INFO FOR DB`.
+    ///
+    /// An empty vector distinguishes full canonical initialization from a
+    /// partial store whose highest applied label happens to equal
+    /// [`schema::NATIVE_SCHEMA_VERSION`], without maintaining a second ledger.
+    pub async fn missing_canonical_tables(&self) -> Result<Vec<&'static str>, StoreError> {
+        let mut response = self
+            .db
+            .query("INFO FOR DB;")
+            .await
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let info: Vec<serde_json::Value> = response
+            .take(0)
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let defined = info
+            .first()
+            .and_then(|db| db.get("tables"))
+            .and_then(|tables| tables.as_object());
+        Ok(schema::CANONICAL_TABLES
+            .iter()
+            .copied()
+            .filter(|table| !defined.is_some_and(|tables| tables.contains_key(*table)))
+            .collect())
+    }
+
+    /// Returns any canonical `(table, index)` pairs from
+    /// [`schema::CANONICAL_INDEXES`] that are not yet defined in this
+    /// database, inspected directly via `INFO FOR DB` and `INFO FOR TABLE`.
+    ///
+    /// Prevents a store whose tables exist but whose required constraint/index
+    /// DDL failed (for example a UNIQUE index rejected over duplicate keys)
+    /// from being reported as fully initialized.
+    pub async fn missing_canonical_indexes(
+        &self,
+    ) -> Result<Vec<(&'static str, &'static str)>, StoreError> {
+        let mut db_response = self
+            .db
+            .query("INFO FOR DB;")
+            .await
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let db_info: Vec<serde_json::Value> = db_response
+            .take(0)
+            .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+        let defined_tables = db_info
+            .first()
+            .and_then(|db| db.get("tables"))
+            .and_then(|tables| tables.as_object());
+
+        // Collect unique defined tables that own at least one canonical index,
+        // preserving declaration order so we can inspect them in one batch.
+        let mut tables_to_inspect: Vec<&'static str> = Vec::new();
+        for &(table, _) in schema::CANONICAL_INDEXES {
+            if defined_tables.is_some_and(|tables| tables.contains_key(table))
+                && !tables_to_inspect.contains(&table)
+            {
+                tables_to_inspect.push(table);
+            }
+        }
+
+        let mut defined_indexes: std::collections::HashMap<
+            &'static str,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        if !tables_to_inspect.is_empty() {
+            let batch_query: String = tables_to_inspect
+                .iter()
+                .map(|table| format!("INFO FOR TABLE {table};"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut table_response = self
+                .db
+                .query(batch_query)
+                .await
+                .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+            for (idx, table) in tables_to_inspect.iter().enumerate() {
+                let info: Vec<serde_json::Value> = table_response
+                    .take(idx)
+                    .map_err(|error| StoreError::SchemaVersion(Box::new(error)))?;
+                let names = info
+                    .first()
+                    .and_then(|entry| entry.get("indexes"))
+                    .and_then(|indexes| indexes.as_object())
+                    .map(|indexes| indexes.keys().cloned().collect())
+                    .unwrap_or_default();
+                defined_indexes.insert(*table, names);
+            }
+        }
+
+        Ok(schema::CANONICAL_INDEXES
+            .iter()
+            .copied()
+            .filter(|(table, index)| {
+                !defined_indexes
+                    .get(table)
+                    .is_some_and(|indexes| indexes.contains(*index))
+            })
+            .collect())
+    }
+
+    /// True only when every table in [`schema::CANONICAL_TABLES`] AND every
+    /// index/constraint in [`schema::CANONICAL_INDEXES`] is defined.
+    pub async fn canonical_schema_complete(&self) -> Result<bool, StoreError> {
+        Ok(self.missing_canonical_tables().await?.is_empty()
+            && self.missing_canonical_indexes().await?.is_empty())
     }
 
     pub async fn initialise_schema(&self) -> Result<(), StoreError> {
-        self.db
+        // The future-version guard runs before ANY mutation, including the
+        // bootstrap write: a store ahead of this build must not even be
+        // re-stamped by initialisation.
+        schema::guard_future_store(self)
+            .await
+            .map_err(|error| StoreError::Schema(Box::new(error)))?;
+        let mut response = self
+            .db
             .query(schema::BOOTSTRAP_QUERY)
             .await
-            .map(|_| ())
+            .map_err(|error| StoreError::Schema(Box::new(error)))?;
+        schema::require_no_statement_errors(&mut response)
             .map_err(|error| StoreError::Schema(Box::new(error)))
     }
 

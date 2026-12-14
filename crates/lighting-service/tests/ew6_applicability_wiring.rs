@@ -146,6 +146,7 @@ async fn capture(
 /// prerequisite fact and a cue, with the given outcome-evidence handle.
 fn applicability(handle: Option<&str>) -> LessonApplicability {
     LessonApplicability {
+        verified_under: None,
         trigger_cues: vec!["deploy".to_owned()],
         failure_condition: "the deploy gate reverts traffic without a record".to_owned(),
         required_failure: Some(FAILURE.to_owned()),

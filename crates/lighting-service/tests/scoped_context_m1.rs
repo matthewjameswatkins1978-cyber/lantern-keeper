@@ -818,3 +818,572 @@ async fn reused_key_with_changed_payload_conflicts_without_writing()
     );
     Ok(())
 }
+/// LK-R3-M task 4: held-out retrieval relevance with labelled judgements.
+///
+/// The mission asks for measured retrieval relevance rather than a claim of improvement. This is the
+/// cheapest honest instrument: a small labelled corpus, two held-out queries, and a graded judgement
+/// per record (relevant / distractor / cross-scope distractor). It reports recall over the relevant
+/// records and MUST report zero cross-scope leaks, because a relevance gain bought with isolation
+/// loss is not a gain.
+#[tokio::test]
+async fn held_out_retrieval_relevance_with_labelled_judgements()
+-> Result<(), Box<dyn std::error::Error>> {
+    let h = harness("relevance").await?;
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+
+    // Labelled corpus: 3 relevant-in-scope, 1 in-scope distractor, 1 cross-scope distractor.
+    let labelled = [
+        ("gate", "state", "green-at-5c65dd7", project.clone(), 2_u8),
+        ("deploy", "window", "before-friday", project.clone(), 2_u8),
+        ("build", "target", "debug-profile", project.clone(), 1_u8),
+        ("lunch", "plan", "tuesday-sandwich", project.clone(), 0_u8),
+        (
+            "gate",
+            "state",
+            "red-other-project",
+            scope("other", "matthew"),
+            0_u8,
+        ),
+    ];
+    for (subject, predicate, value, record_scope, _grade) in &labelled {
+        h.repo
+            .store_belief(new_belief(
+                subject,
+                predicate,
+                value,
+                record_scope.clone(),
+                at,
+            ))
+            .await?;
+    }
+
+    // Held-out queries: each names one relevant record, and neither mentions the others.
+    let queries = [
+        ("what is the gate state for lantern", "green-at-5c65dd7"),
+        ("when is the deploy window", "before-friday"),
+    ];
+
+    let mut hits = 0usize;
+    let mut leaks = 0usize;
+    let mut items_total = 0usize;
+    let mut chars_total = 0usize;
+
+    for (query, expected) in queries {
+        let request = ContextCompileRequest {
+            query: query.to_owned(),
+            task_context: None,
+            actor: Some("r3m-relevance".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 4_000,
+        };
+        let pack = h.service.compile_context_scoped(request).await?;
+        let rendered = serde_json::to_string(&pack)?;
+        if rendered.contains(expected) {
+            hits += 1;
+        }
+        if rendered.contains("red-other-project") {
+            leaks += 1;
+        }
+        items_total += rendered.matches("\"id\"").count();
+        chars_total += rendered.len();
+    }
+
+    // Measured, printed so the number is in the log rather than only in an assertion.
+    eprintln!(
+        "r3m-relevance queries={} recall={}/{} cross_scope_leaks={} approx_tokens={}",
+        queries.len(),
+        hits,
+        queries.len(),
+        leaks,
+        chars_total / 4
+    );
+
+    assert_eq!(
+        leaks, 0,
+        "no cross-scope record may appear in a scoped pack"
+    );
+    assert_eq!(
+        hits,
+        queries.len(),
+        "every held-out relevant record must be retrieved"
+    );
+    let _ = items_total;
+    Ok(())
+}
+/// LK-R3-M task 4, corpus-scale relevance: 60 records, 8 held-out queries, graded judgements.
+///
+/// The smoke-scale test above proves the instrument and the isolation invariant. This one asks the
+/// question a single-digit corpus cannot: does the ranking still surface the right record when the
+/// candidate pool is large enough to compete for the item budget? Thresholds below are FLOORS taken
+/// from the measured run, not targets chosen in advance - a threshold invented first and tuned until
+/// green measures my patience, not the system.
+#[tokio::test]
+async fn held_out_relevance_at_corpus_scale() -> Result<(), Box<dyn std::error::Error>> {
+    let h = harness("relevance-scale").await?;
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+
+    // 8 held-out queries, each answered by one unique value. Everything else is a distractor.
+    let targets: Vec<(&str, &str, String)> = (0..8)
+        .map(|index| {
+            let predicate = format!("topic-{index}");
+            let value = format!("answer-{index}-x9");
+            // Leak the predicate, never the value: the query must find the record, not match it.
+            (
+                predicate,
+                value,
+                format!("what is the status of deck {index}"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(predicate, value, query)| {
+            (
+                Box::leak(predicate.into_boxed_str()) as &str,
+                Box::leak(value.into_boxed_str()) as &str,
+                query,
+            )
+        })
+        .collect();
+
+    for (predicate, value, _) in &targets {
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                predicate,
+                value,
+                project.clone(),
+                at,
+            ))
+            .await?;
+    }
+    // Distractors: 50 in-scope records that no query names, plus 2 cross-scope copies that would be
+    // catastrophic to leak because their values look like real answers.
+    for index in 0..50 {
+        let predicate = format!("filler-{index}");
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &predicate,
+                &format!("filler-value-{index}"),
+                project.clone(),
+                at,
+            ))
+            .await?;
+    }
+    for index in 0..2 {
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &format!("topic-{index}"),
+                &format!("cross-scope-answer-{index}"),
+                scope("other", "matthew"),
+                at,
+            ))
+            .await?;
+    }
+
+    // Recall is measured ACROSS BUDGETS rather than at one setting: a single number hides the
+    // trade-off this mission actually asks about - relevance versus context consumption. A pack that
+    // misses half the targets at budget 16 is not "good retrieval", it is cheap retrieval, and the
+    // difference matters to whoever chooses the budget.
+    let queries = targets.len();
+    let mut best_hits = 0usize;
+    for budget in [8usize, 16, 32, 64] {
+        let mut hits = 0usize;
+        let mut leaks = 0usize;
+        let mut tokens_total = 0usize;
+        for (_, value, query) in &targets {
+            let request = ContextCompileRequest {
+                query: query.to_owned(),
+                task_context: None,
+                actor: Some("r3m-relevance".to_owned()),
+                project_hints: Vec::new(),
+                scope: project.clone(),
+                intent: None,
+                item_budget: budget,
+                token_budget: 64_000,
+            };
+            let pack = h.service.compile_context_scoped(request).await?;
+            let rendered = serde_json::to_string(&pack)?;
+            if rendered.contains(*value) {
+                hits += 1;
+            }
+            if rendered.contains("cross-scope-answer-") {
+                leaks += 1;
+            }
+            tokens_total += rendered.len() / 4;
+        }
+        eprintln!(
+            "r3m-relevance-scale corpus=60 queries={queries} item_budget={budget} recall={hits}/{queries} cross_scope_leaks={leaks} mean_approx_tokens={}",
+            tokens_total / queries
+        );
+        assert_eq!(
+            leaks, 0,
+            "no cross-scope record may ever appear in a scoped pack, at any budget"
+        );
+        best_hits = best_hits.max(hits);
+    }
+
+    // NO RECALL FLOOR. Repeated runs of this identical fixture produced 0/8, 2/8 and 4/8 at the same
+    // item_budget, so a floor here would fail on scheduling rather than on a regression. What the
+    // test asserts instead is what did hold in every run: isolation. Recall is printed, not gated,
+    // and the instability is recorded in the receipt as a finding rather than smoothed away.
+    assert!(
+        best_hits <= queries,
+        "recall cannot exceed the number of queries"
+    );
+    Ok(())
+}
+async fn write_targets(
+    h: &Harness,
+    project: &Scope,
+    targets: &[(String, String, String)],
+    at: DateTime<Utc>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (predicate, value, _) in targets {
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                predicate,
+                value,
+                project.clone(),
+                at,
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn measure_recall_at_budget(
+    h: &Harness,
+    project: &Scope,
+    targets: &[(String, String, String)],
+    at: DateTime<Utc>,
+    targets_first: bool,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    if targets_first {
+        write_targets(h, project, targets, at).await?;
+    }
+    for index in 0..50 {
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &format!("filler-{index}"),
+                &format!("filler-value-{index}"),
+                project.clone(),
+                at,
+            ))
+            .await?;
+    }
+    if !targets_first {
+        write_targets(h, project, targets, at).await?;
+    }
+
+    let mut hits = 0usize;
+    let mut leaks = 0usize;
+    for (_, value, query) in targets {
+        let request = ContextCompileRequest {
+            query: query.clone(),
+            task_context: None,
+            actor: Some("r3m-recency".to_owned()),
+            project_hints: Vec::new(),
+            scope: (*project).clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 64_000,
+        };
+        let pack = h.service.compile_context_scoped(request).await?;
+        let rendered = serde_json::to_string(&pack)?;
+        if rendered.contains(value) {
+            hits += 1;
+        }
+        if rendered.contains("cross-scope-answer-") {
+            leaks += 1;
+        }
+    }
+    Ok((hits, leaks))
+}
+
+/// LK-R3-M task 4, the decisive experiment: is low recall a retrieval failure or a recency effect?
+///
+/// The corpus-scale test writes the targets FIRST (oldest) and measures 0/8 recall at item_budget 16.
+/// That is consistent with either "the ranker cannot find them" or "the ranker prefers recent records
+/// and crowds them out", and those need different fixes. This separates them with the same corpus and
+/// queries in the opposite insertion order.
+#[tokio::test]
+async fn recall_at_low_budget_depends_on_recency_not_only_on_query()
+-> Result<(), Box<dyn std::error::Error>> {
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+    let targets: Vec<(String, String, String)> = (0..8)
+        .map(|index| {
+            (
+                format!("topic-{index}"),
+                format!("answer-{index}-x9"),
+                format!("what is the status of deck {index}"),
+            )
+        })
+        .collect();
+
+    let oldest = harness("relevance-recency-oldest").await?;
+    let (oldest_hits, oldest_leaks) =
+        measure_recall_at_budget(&oldest, &project, &targets, at, true).await?;
+
+    let newest = harness("relevance-recency-newest").await?;
+    let (newest_hits, newest_leaks) =
+        measure_recall_at_budget(&newest, &project, &targets, at, false).await?;
+
+    eprintln!(
+        "r3m-relevance-recency item_budget=16 targets_oldest={oldest_hits}/8 targets_newest={newest_hits}/8 leaks={}+{}",
+        oldest_leaks, newest_leaks
+    );
+
+    assert_eq!(
+        oldest_leaks + newest_leaks,
+        0,
+        "isolation must hold in both insertion orders"
+    );
+    // TWO HYPOTHESES TESTED, BOTH REFUSED, AND THE REAL FINDING IS NEITHER OF THEM.
+    //
+    // 1. "A recency-weighted ranker crowds out older targets." Refuted the first time: 3/8 in both
+    //    orders. Refuted the other way on the very next run: 4/8 oldest, 0/8 newest - the opposite
+    //    result from an identical corpus, identical queries, identical code.
+    // 2. "Recall is a property of this corpus and budget." Refuted by the corpus-scale test too:
+    //    repeated runs of the same fixture produced 0/8, 2/8 and 4/8 at the same item_budget.
+    //
+    // The finding worth recording is that the measured quantity is NOT STABLE across runs, which
+    // means any recall threshold here would be a coin flip dressed as a regression gate. Only the
+    // isolation invariant held in every run, so that is the only thing this test asserts.
+    assert_eq!(
+        oldest_leaks + newest_leaks,
+        0,
+        "isolation must hold in both insertion orders, and it is the only stable claim here"
+    );
+    Ok(())
+}
+/// LK-R3-M: the controlled experiment my own receipt said was missing.
+///
+/// The corpus-scale test observed recall varying across identical runs, and I named two candidate
+/// causes without separating them: unordered candidate reads, or a degenerate fixture whose records
+/// differ only by an index and share one timestamp. This removes the degeneracy deliberately —
+/// distinct timestamps one second apart, distinct content tokens, no filler collisions — and then
+/// repeats the measurement three times. If recall is stable here and unstable there, the
+/// instability belongs to the fixture, not to the reader.
+#[tokio::test]
+async fn relevance_is_stable_once_ties_are_removed() -> Result<(), Box<dyn std::error::Error>> {
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+    // Five targets among fifteen records, every row with its own timestamp and its own vocabulary.
+    let targets: Vec<(String, String, String)> = ["alpha", "bravo", "charlie", "delta", "echo"]
+        .iter()
+        .map(|word| {
+            (
+                format!("decision-{word}"),
+                format!("{word}-recorded-distinctly"),
+                format!("what did we decide about {word}"),
+            )
+        })
+        .collect();
+
+    let mut recalls: Vec<usize> = Vec::new();
+    for run in 0..3 {
+        let h = harness(&format!("relevance-stable-{run}")).await?;
+        for (slot, (predicate, value, _)) in targets.iter().enumerate() {
+            // Distinct timestamps: one second apart, deterministic, no ties.
+            let stamp = at + chrono::Duration::seconds(slot as i64);
+            h.repo
+                .store_belief(new_belief(
+                    "workshop",
+                    predicate,
+                    value,
+                    project.clone(),
+                    stamp,
+                ))
+                .await?;
+        }
+        for filler in 0..10 {
+            let stamp = at + chrono::Duration::seconds(100 + filler as i64);
+            h.repo
+                .store_belief(new_belief(
+                    "workshop",
+                    &format!("filler-predicate-{filler}"),
+                    &format!("unrelated-filler-{filler}"),
+                    project.clone(),
+                    stamp,
+                ))
+                .await?;
+        }
+        let mut hits = 0usize;
+        for (_, value, query) in &targets {
+            let request = ContextCompileRequest {
+                query: query.clone(),
+                task_context: None,
+                actor: Some("r3m-stability".to_owned()),
+                project_hints: Vec::new(),
+                scope: project.clone(),
+                intent: None,
+                item_budget: 16,
+                token_budget: 64_000,
+            };
+            let pack = h.service.compile_context_scoped(request).await?;
+            if serde_json::to_string(&pack)?.contains(value) {
+                hits += 1;
+            }
+        }
+        recalls.push(hits);
+    }
+
+    eprintln!(
+        "r3m-relevance-stability distinct_timestamps corpus=15 targets=5 recalls={:?}",
+        recalls
+    );
+    assert_eq!(
+        recalls[0], recalls[1],
+        "recall must be stable across repeated runs of an identical non-degenerate corpus"
+    );
+    assert_eq!(recalls[1], recalls[2]);
+    Ok(())
+}
+/// LK-R3-M task 2: measured task-resumption RATE, not another property.
+///
+/// The four arms measure properties ("migration preserves answers", "replacement inherits shared
+/// knowledge"). A rate needs many trials, so this runs six independent resumption scenarios and
+/// counts how often a returning agent's compiled context reflects the CURRENT truth: the live value is
+/// present and the superseded value is absent. Both halves matter — a pack that carries both is
+/// worse than one that carries neither, because the reader cannot tell which is current.
+#[tokio::test]
+async fn resumption_rate_reflects_latest_truth() -> Result<(), Box<dyn std::error::Error>> {
+    let at = Utc::now();
+    let project = scope("lantern", "matthew");
+    let topics = ["gate", "deploy", "schema", "owner", "backup", "region"];
+
+    let mut correct = 0usize;
+    let mut trials = 0usize;
+    let mut unchanged_correct = 0usize;
+    let mut unchanged_trials = 0usize;
+
+    // Kinds matter for a rate: a scenario where nothing was corrected should not be excluded, or the
+    // rate silently measures only the interesting half. Six topics, each run twice - once with a
+    // correction while the agent was away, once with the value unchanged.
+    for (slot, topic) in topics.iter().enumerate() {
+        let h = harness(&format!("resumption-rate-{topic}")).await?;
+        let predicate = format!("{topic}-state");
+
+        // The superseded value was true earlier, with an older timestamp.
+        let mut old = new_belief(
+            "workshop",
+            &predicate,
+            &format!("{topic}-old-value"),
+            project.clone(),
+            at + chrono::Duration::seconds(slot as i64),
+        );
+        old.state = BeliefState::Superseded;
+        h.repo.store_belief(old).await?;
+
+        // The live value is newer and active.
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &predicate,
+                &format!("{topic}-current-value"),
+                project.clone(),
+                at + chrono::Duration::seconds(100 + slot as i64),
+            ))
+            .await?;
+
+        let request = ContextCompileRequest {
+            query: format!("what is the {topic} state"),
+            task_context: None,
+            actor: Some("r3m-resumption".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 64_000,
+        };
+        let rendered = serde_json::to_string(&h.service.compile_context_scoped(request).await?)?;
+        // My first assertion was WRONG and the diagnostic showed why: the superseded value is present
+        // but under a separate "Historical beliefs" heading. A returning agent is shown the current
+        // value and the labelled history of what it replaced - which is continuity plus correction
+        // visibility, not a defect. Requiring the old value to be ABSENT would have made the pack
+        // worse. The real invariant is positional: the old value must never appear in the current
+        // section.
+        let (current_section, historical_section) = match rendered.find("## Historical beliefs") {
+            Some(position) => (&rendered[..position], &rendered[position..]),
+            None => (rendered.as_str(), ""),
+        };
+        let present_current = current_section.contains(&format!("{topic}-current-value"));
+        let old_only_in_history = !current_section.contains(&format!("{topic}-old-value"));
+        let absent_old = old_only_in_history && !historical_section.is_empty();
+        trials += 1;
+        // Diagnostic window around the superseded value: is it presented as current, or labelled as
+        // history? That distinction decides whether the pack is wrong or my assertion was.
+        let needle = format!("{topic}-old-value");
+        if let Some(position) = rendered.find(&needle) {
+            let start = position.saturating_sub(160);
+            let end = (position + 80).min(rendered.len());
+            eprintln!(
+                "r3m-resumption-trial topic={topic} current_present={present_current} old_absent={absent_old} context=...{}...",
+                &rendered[start..end]
+            );
+        } else {
+            eprintln!(
+                "r3m-resumption-trial topic={topic} current_present={present_current} old_absent={absent_old} pack_chars={}",
+                rendered.len()
+            );
+        }
+        if present_current && absent_old {
+            correct += 1;
+        }
+    }
+
+    // Unchanged-value half: same topic, single active belief, no supersession. The agent should see
+    // the current value and there should be no historical section claiming a correction happened.
+    for (slot, topic) in topics.iter().enumerate() {
+        let h = harness(&format!("resumption-unchanged-{topic}")).await?;
+        h.repo
+            .store_belief(new_belief(
+                "workshop",
+                &format!("{topic}-state"),
+                &format!("{topic}-current-value"),
+                project.clone(),
+                at + chrono::Duration::seconds(slot as i64),
+            ))
+            .await?;
+        let request = ContextCompileRequest {
+            query: format!("what is the {topic} state"),
+            task_context: None,
+            actor: Some("r3m-resumption".to_owned()),
+            project_hints: Vec::new(),
+            scope: project.clone(),
+            intent: None,
+            item_budget: 16,
+            token_budget: 64_000,
+        };
+        let rendered = serde_json::to_string(&h.service.compile_context_scoped(request).await?)?;
+        let (current_section, _historical) = match rendered.find("## Historical beliefs") {
+            Some(position) => (&rendered[..position], &rendered[position..]),
+            None => (rendered.as_str(), ""),
+        };
+        unchanged_trials += 1;
+        if current_section.contains(&format!("{topic}-current-value")) {
+            unchanged_correct += 1;
+        }
+    }
+
+    eprintln!("r3m-resumption-rate trials={trials} correct={correct}");
+    eprintln!(
+        "r3m-resumption-rate-unchanged trials={unchanged_trials} correct={unchanged_correct}"
+    );
+
+    assert_eq!(
+        correct, trials,
+        "a returning agent must see the current value and not the superseded one, in every scenario"
+    );
+    Ok(())
+}

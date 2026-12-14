@@ -55,6 +55,11 @@ impl SurrealBoundedRepository {
     /// Create the additive tables and indexes. Touches nothing that the native
     /// repositories own.
     pub async fn migrate(&self) -> Result<(), BoundedError> {
+        // Gate the additive DDL too: a future-version store must be refused
+        // before ANY mutation, including CREATE TABLE IF NOT EXISTS.
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(backend)?;
         let mut response = self.store.query(SCHEMA).await.map_err(backend)?;
         let errors = response.take_errors();
         if let Some((_, error)) = errors.into_iter().min_by_key(|(index, _)| *index) {

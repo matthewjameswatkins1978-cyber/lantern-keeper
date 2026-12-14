@@ -56,10 +56,18 @@ impl SurrealReceiptRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealReceiptError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealReceiptError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_RECEIPTS)
             .await
-            .map(|_| ())
+            .map_err(SurrealReceiptError::Query)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealReceiptError::Query)?;
+        crate::schema::stamp_schema_version(&self.store, 10)
+            .await
             .map_err(SurrealReceiptError::Query)
     }
 
@@ -195,12 +203,7 @@ DEFINE FIELD IF NOT EXISTS payload ON receipt TYPE string;
 DEFINE FIELD IF NOT EXISTS receipt_hash ON receipt TYPE string;
 DEFINE FIELD IF NOT EXISTS previous_receipt_hash ON receipt TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS decided_at ON receipt TYPE datetime;
-DEFINE INDEX IF NOT EXISTS receipt_id ON receipt FIELDS id UNIQUE;
+  -- removed: SurrealDB 4.0.1 cannot index `id` on a SCHEMAFULL table without a defined id field; this statement failed silently in every prior migration (exposed by the new statement-level check) and the primary key is already unique.
 DEFINE INDEX IF NOT EXISTS receipt_hash_index ON receipt FIELDS receipt_hash UNIQUE;
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 10,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;

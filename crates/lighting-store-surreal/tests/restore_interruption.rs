@@ -33,14 +33,39 @@ use uuid::Uuid;
 const CHILD_MARKER: &str = "LK_RESTORE_CHILD";
 const EXPORT_MARKER: &str = "LK_RESTORE_EXPORT";
 const STORE_MARKER: &str = "LK_RESTORE_STORE";
-// Raised from 600 after a hosted fast-runner completed all 600 inside KILL_AFTER and the drill
+// Raised from 600 after a hosted fast-runner completed all 600 inside kill_after() and the drill
 // failed with "this run proves nothing about interruption". That failure was correct: a drill that
 // only sometimes lands mid-restore is a check that sometimes proves nothing. 2000 records at the
 // measured ~2 ms/record means the kill lands mid-restore even on the fastest runner we have seen.
-const TOTAL_RECORDS: usize = 2000;
+/// Default record count. Debug runs 2000; release needs more headroom because the same work
+/// completes far faster there (observed: a release run finished all 2000 inside 4 s, which makes the
+/// drill prove nothing). Environment override: LK_RESTORE_DRILL_RECORDS.
+fn total_records() -> usize {
+    std::env::var("LK_RESTORE_DRILL_RECORDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(if cfg!(debug_assertions) {
+            2_000
+        } else {
+            20_000
+        })
+}
 /// Long enough that a debug-build restore of 600 trace rows is still running; the
 /// assertion in step 4 fails loudly if it is not.
-const KILL_AFTER: Duration = Duration::from_millis(4_000);
+/// Known edge, documented rather than hidden: if the kill lands before the child has initialised the
+/// store, the parent's later schema read fails with a manifest error ("Expected int, got none")
+/// instead of the drill's own "left nothing behind" message. Observed at 800 ms on this host. The
+/// guard still refuses to pass - it just refuses less legibly - and the fix is a pre-check, not a
+/// looser bound.
+////// Delay before the child is killed. Debug 4 s; release 2 s because the same work is faster there.
+/// Environment override: LK_RESTORE_DRILL_KILL_MS.
+fn kill_after() -> Duration {
+    let millis = std::env::var("LK_RESTORE_DRILL_KILL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(if cfg!(debug_assertions) { 4_000 } else { 2_000 });
+    Duration::from_millis(millis)
+}
 
 fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -72,8 +97,8 @@ async fn open_migrated(path: &Path) -> Result<SurrealStore, Box<dyn std::error::
 /// A logical export of `trace` rows, written through the same writer a real export
 /// uses so the restore path sees a genuine artifact.
 async fn build_export(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut records = Vec::with_capacity(TOTAL_RECORDS);
-    for index in 0..TOTAL_RECORDS {
+    let mut records = Vec::with_capacity(total_records());
+    for index in 0..total_records() {
         records.push(LogicalRecord {
             table: "trace".to_owned(),
             record: json!({
@@ -140,23 +165,27 @@ async fn an_interrupted_restore_resumes_and_never_loses_an_exported_record()
         .stderr(Stdio::null())
         .spawn()?;
 
-    std::thread::sleep(KILL_AFTER);
+    std::thread::sleep(kill_after());
 
     // Abrupt: the restore has no chance to finish, flush or tidy up.
     child.kill()?;
     let _ = child.wait();
 
     let partial = trace_count(&store_path).await?;
-    eprintln!("drill: interrupted restore left {partial} of {TOTAL_RECORDS} trace records");
+    eprintln!(
+        "drill: interrupted restore left {partial} of {} trace records",
+        total_records()
+    );
     assert!(
         partial > 0,
         "the interrupted restore left nothing behind, so it never got as far as writing; \
-         raise KILL_AFTER"
+         raise LK_RESTORE_DRILL_KILL_MS"
     );
     assert!(
-        partial < TOTAL_RECORDS,
-        "the restore completed all {TOTAL_RECORDS} records before it was killed, so this run \
-         proves nothing about interruption; raise TOTAL_RECORDS or lower KILL_AFTER"
+        partial < total_records(),
+        "the restore completed all {} records before it was killed, so this run \
+         proves nothing about interruption; raise LK_RESTORE_DRILL_RECORDS or lower LK_RESTORE_DRILL_KILL_MS",
+        total_records()
     );
 
     // Resume: the same export, the same target, a second attempt.
@@ -173,14 +202,44 @@ async fn an_interrupted_restore_resumes_and_never_loses_an_exported_record()
     );
     assert_eq!(
         resumed.created,
-        TOTAL_RECORDS - partial,
+        total_records() - partial,
         "the resumed restore must create exactly the records that were missing"
     );
+    // FOURTH RESUMATION ARM (LK-R3-M task 2): interruption composed into the comparison.
+    //
+    // Counts alone do not establish that an interrupted-and-resumed restore produces the same
+    // memory as an uninterrupted one - a store can hold the right number of records with different
+    // content. This compares the snapshot content hash of the resumed store against a clean restore
+    // of the same export.
+    let resumed_export = scratch("resumed-export");
+    let resumed_summary = store.export_to(&resumed_export).await?;
     let _ = store.shutdown().await;
+
+    let clean_store_path = scratch("clean-store");
+    let clean_store = open_migrated(&clean_store_path).await?;
+    clean_store.restore_from(&export_dir).await?;
+    let clean_export = scratch("clean-export");
+    let clean_summary = clean_store.export_to(&clean_export).await?;
+    let _ = clean_store.shutdown().await;
+
+    eprintln!(
+        "drill: interrupted+resumed export_hash={} clean export_hash={}",
+        &resumed_summary.export_hash[..12.min(resumed_summary.export_hash.len())],
+        &clean_summary.export_hash[..12.min(clean_summary.export_hash.len())]
+    );
+    assert_eq!(
+        resumed_summary.export_hash, clean_summary.export_hash,
+        "an interrupted-and-resumed restore must produce the same content as a clean restore"
+    );
+    assert_eq!(resumed_summary.record_counts, clean_summary.record_counts);
+    let _ = std::fs::remove_dir_all(resumed_export);
+    let _ = std::fs::remove_dir_all(clean_export);
+    let _ = std::fs::remove_dir_all(clean_store_path);
+
     // Count only after the writing handle is closed: SurrealKV takes an exclusive
     // lock on its directory, so a second handle while one is open is a lock error,
     // not a data problem.
-    assert_eq!(trace_count(&store_path).await?, TOTAL_RECORDS);
+    assert_eq!(trace_count(&store_path).await?, total_records());
     let _ = std::fs::remove_dir_all(export_dir);
     let _ = std::fs::remove_dir_all(store_path);
     Ok(())
@@ -196,7 +255,7 @@ async fn the_drill_export_is_acceptable_to_restore() -> Result<(), Box<dyn std::
     let store = open_migrated(&store_path).await?;
     let summary = store.restore_from(&export_dir).await?;
     assert!(summary.verified);
-    assert_eq!(summary.created, TOTAL_RECORDS);
+    assert_eq!(summary.created, total_records());
 
     let _ = store.shutdown().await;
     let _ = std::fs::remove_dir_all(export_dir);

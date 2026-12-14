@@ -56,10 +56,18 @@ impl SurrealAuthorityRepository {
     }
 
     pub async fn migrate(&self) -> Result<(), SurrealAuthorityError> {
-        self.store
+        crate::schema::guard_future_store(&self.store)
+            .await
+            .map_err(SurrealAuthorityError::Query)?;
+        let mut response = self
+            .store
             .query(SCHEMA_MIGRATION_V10)
             .await
-            .map(|_| ())
+            .map_err(SurrealAuthorityError::Query)?;
+        crate::schema::require_no_statement_errors(&mut response)
+            .map_err(SurrealAuthorityError::Query)?;
+        crate::schema::stamp_schema_version(&self.store, 10)
+            .await
             .map_err(SurrealAuthorityError::Query)
     }
 
@@ -216,7 +224,7 @@ DEFINE FIELD IF NOT EXISTS authenticated_session_id ON authority_grant TYPE stri
 DEFINE FIELD IF NOT EXISTS source_episode_id ON authority_grant TYPE string;
 DEFINE FIELD IF NOT EXISTS issued_at ON authority_grant TYPE datetime;
 DEFINE FIELD IF NOT EXISTS expires_at ON authority_grant TYPE option<datetime>;
-DEFINE INDEX IF NOT EXISTS authority_grant_id ON authority_grant FIELDS id UNIQUE;
+  -- removed: SurrealDB 4.0.1 cannot index `id` on a SCHEMAFULL table without a defined id field; this statement failed silently in every prior migration (exposed by the new statement-level check) and the primary key is already unique.
 
 DEFINE TABLE IF NOT EXISTS authority_revocation SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS payload ON authority_revocation TYPE string;
@@ -225,12 +233,7 @@ DEFINE FIELD IF NOT EXISTS issuer_principal_id ON authority_revocation TYPE stri
 DEFINE FIELD IF NOT EXISTS authenticated_session_id ON authority_revocation TYPE string;
 DEFINE FIELD IF NOT EXISTS source_episode_id ON authority_revocation TYPE string;
 DEFINE FIELD IF NOT EXISTS revoked_at ON authority_revocation TYPE datetime;
-DEFINE INDEX IF NOT EXISTS authority_revocation_id ON authority_revocation FIELDS id UNIQUE;
+  -- removed: SurrealDB 4.0.1 cannot index `id` on a SCHEMAFULL table without a defined id field; this statement failed silently in every prior migration (exposed by the new statement-level check) and the primary key is already unique.
 
-UPSERT __lighting_schema:bootstrap CONTENT {
-    project: "Lantern Keeper",
-    service: "Lighting",
-    schema_version: 10,
-    updated_at: time::now()
-};
+  -- bootstrap stamp moved to crate::schema::stamp_schema_version (monotone; own version passed at the migrate call site)
 "#;
