@@ -19,8 +19,10 @@
 //! for authority. Those are admission records. Authority always comes from the provider's current
 //! grants, passed in by the caller, so there is one source of truth and no second ledger.
 
+use lighting_core::PrincipalId;
 use lighting_core::identity::{AccessPrincipal, PrincipalRole, ScopeGrant};
-use lighting_core::knockknock::within_ceiling;
+use lighting_core::knockknock::{JoinRequest, within_ceiling};
+use lighting_store_surreal::SurrealIdentityRepository;
 
 /// Why a caller may not perform an administrative join action.
 ///
@@ -30,11 +32,21 @@ use lighting_core::knockknock::within_ceiling;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JoinRefusal {
     /// The caller is authenticated but is not an administrator (ordinary, enroller or broker).
-    NotAdministrator { role: PrincipalRole },
+    NotAdministrator {
+        role: PrincipalRole,
+    },
     /// The caller may administer, but not this much: a requested grant exceeds its own ceiling.
-    OutsideCeiling { scope: String },
+    OutsideCeiling {
+        scope: String,
+    },
     /// Only the owner may change a role, including its own.
-    OwnerOnly { action: &'static str },
+    OwnerOnly {
+        action: &'static str,
+    },
+    TargetOutsideAuthority,
+    TargetNotFound,
+    IdentityUnavailable,
+    BindingUnverified,
 }
 
 impl JoinRefusal {
@@ -44,6 +56,10 @@ impl JoinRefusal {
             Self::NotAdministrator { .. } => "join_not_administrator",
             Self::OutsideCeiling { .. } => "join_outside_ceiling",
             Self::OwnerOnly { .. } => "join_owner_only",
+            Self::TargetOutsideAuthority => "join_target_outside_authority",
+            Self::TargetNotFound => "join_principal_not_found",
+            Self::IdentityUnavailable => "identity_unavailable",
+            Self::BindingUnverified => "join_binding_unverified",
         }
     }
 
@@ -58,6 +74,10 @@ impl JoinRefusal {
                 "the requested grants include {scope}, which the caller does not hold; a decision cannot widen beyond the decider's own ceiling"
             ),
             Self::OwnerOnly { action } => format!("only the owner may {action}"),
+            Self::TargetOutsideAuthority => "target is outside the steward's authority".into(),
+            Self::TargetNotFound => "join principal not found".into(),
+            Self::IdentityUnavailable => "identity store unavailable".into(),
+            Self::BindingUnverified => "Knockknock requires a trusted recipient verifier and a server-verified binding for the exact recipient and credential digest".into(),
         }
     }
 }
@@ -99,6 +119,66 @@ impl<'a> DecisionAuthority<'a> {
             }
         }
         Ok(())
+    }
+
+    pub async fn manage_target(
+        &self,
+        identity: &SurrealIdentityRepository,
+        id: &PrincipalId,
+    ) -> Result<(AccessPrincipal, Vec<ScopeGrant>), JoinRefusal> {
+        self.may_decide(&[])?;
+        let target = identity
+            .principal(id)
+            .await
+            .map_err(|_| JoinRefusal::IdentityUnavailable)?
+            .ok_or(JoinRefusal::TargetNotFound)?;
+        if self.role() == PrincipalRole::Steward && target.role != PrincipalRole::Ordinary {
+            return Err(JoinRefusal::TargetOutsideAuthority);
+        }
+        let grants = identity
+            .grants_for(id)
+            .await
+            .map_err(|_| JoinRefusal::IdentityUnavailable)?;
+        if self.role() == PrincipalRole::Steward && self.may_decide(&grants).is_err() {
+            return Err(JoinRefusal::TargetOutsideAuthority);
+        }
+        Ok((target, grants))
+    }
+
+    pub async fn may_access_join(
+        &self,
+        identity: &SurrealIdentityRepository,
+        join: &JoinRequest,
+    ) -> Result<(), JoinRefusal> {
+        self.may_decide(&[])?;
+        if self.role() == PrincipalRole::Steward {
+            if join.requested_grants.is_empty() || self.may_decide(&join.requested_grants).is_err()
+            {
+                return Err(JoinRefusal::TargetOutsideAuthority);
+            }
+            if let Some(principal) = &join.principal {
+                let id = PrincipalId::new(principal.clone())
+                    .map_err(|_| JoinRefusal::TargetOutsideAuthority)?;
+                self.manage_target(identity, &id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn visible_joins<'b>(
+        &self,
+        identity: &SurrealIdentityRepository,
+        joins: &'b [JoinRequest],
+    ) -> Result<Vec<&'b JoinRequest>, JoinRefusal> {
+        let mut visible = Vec::new();
+        for join in joins {
+            match self.may_access_join(identity, join).await {
+                Ok(()) => visible.push(join),
+                Err(JoinRefusal::TargetOutsideAuthority | JoinRefusal::TargetNotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(visible)
     }
 
     /// May this caller create a NEW ordinary identity without a conversational decision?

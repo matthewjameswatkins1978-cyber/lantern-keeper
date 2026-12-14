@@ -12,6 +12,7 @@ use lighting_core::identity::{
     AccessPrincipal, Credential, CredentialState, PrincipalRole, PrincipalState, ScopeGrant,
     credential_fingerprint,
 };
+use lighting_core::knockknock::{JoinRequest, VerifiedChannel, VerifiedRecipient};
 use lighting_core::{PrincipalId, Scope};
 use lighting_service::epistemic_ops::EpistemicService;
 use lighting_service::{AppState, build_router, identity::IdentityMode};
@@ -49,6 +50,7 @@ fn lantern() -> Scope {
 struct Harness {
     app: axum::Router,
     identity: SurrealIdentityRepository,
+    joins: SurrealJoinRepository,
     _path: PathBuf,
 }
 
@@ -151,12 +153,13 @@ async fn harness(label: &str) -> Result<Harness, Box<dyn std::error::Error>> {
     let mut state = AppState::new_unready();
     state.epistemic_service = Some(epistemic);
     state.memory_service = Some(memory);
-    state.join_repository = Some(join_repository);
+    state.join_repository = Some(join_repository.clone());
     state.mark_ready();
 
     Ok(Harness {
         app: build_router(state),
         identity,
+        joins: join_repository,
         _path: path,
     })
 }
@@ -224,11 +227,32 @@ fn digest(secret: &str) -> String {
     credential_fingerprint(secret).expect("digest")
 }
 
+async fn seed_join(
+    harness: &Harness,
+    id: &str,
+    subject: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let recipient = VerifiedRecipient::new("fixture", subject, VerifiedChannel::StewardInvitation)
+        .expect("fixture recipient");
+    let join = JoinRequest::open(
+        id,
+        subject,
+        &recipient,
+        vec![ScopeGrant::new(lantern(), true, true)?],
+        "fixture-binding",
+        Utc::now().timestamp(),
+    )
+    .expect("fixture join");
+    harness.joins.open(&join, id).await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn j1_ordinary_rw_cannot_decide_but_steward_can() -> Result<(), Box<dyn std::error::Error>> {
+async fn j1_ordinary_cannot_decide_and_unverified_binding_cannot_provision()
+-> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("negatives").await?;
 
-    // Steward opens a join for agent:muse.
+    // Caller assertions do not verify a recipient.
     let (status, body) = call(
         &harness,
         "POST",
@@ -237,7 +261,10 @@ async fn j1_ordinary_rw_cannot_decide_but_steward_can() -> Result<(), Box<dyn st
         Some(&bearer("join-steward-secret")),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "open: {body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "open: {body}");
+    assert_eq!(code(&body), "join_binding_unverified");
+    assert!(harness.joins.request("req-j1").await?.is_none());
+    seed_join(&harness, "req-j1", "agent:muse").await?;
 
     // Ordinary holding RW on the same scope attempts to decide: refusal.
     let (status, body) = call(
@@ -273,7 +300,7 @@ async fn j1_ordinary_rw_cannot_decide_but_steward_can() -> Result<(), Box<dyn st
     assert_eq!(status, StatusCode::FORBIDDEN, "enroller decide: {body}");
     assert_eq!(code(&body), "join_not_administrator");
 
-    // Steward decides within ceiling: provisioned, can authenticate.
+    // A well-formed digest cannot establish proof, even for a steward.
     let (status, body) = call(
         &harness,
         "POST",
@@ -287,37 +314,19 @@ async fn j1_ordinary_rw_cannot_decide_but_steward_can() -> Result<(), Box<dyn st
         Some(&bearer("join-steward-secret")),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "steward approve: {body}");
-    assert_eq!(body["outcome"], "APPLIED");
-    let principal_id = body["principal"].as_str().expect("principal").to_owned();
-
-    // Replay: same key + intent -> UNCHANGED, no duplicate principal.
-    let (status, body) = call(
-        &harness,
-        "POST",
-        "/api/v1/joins/req-j1/decide",
-        Some(serde_json::json!({
-            "decision": "approve",
-            "expected_revision": 0,
-            "idempotency_key": "j1-stew",
-            "binding_digest": digest("bearer-muse-1"),
-        })),
-        Some(&bearer("join-steward-secret")),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "replay: {body}");
-    assert_eq!(body["outcome"], "UNCHANGED");
-
-    // The provisioned principal authenticates and holds a write grant.
-    let caller = harness
-        .identity
-        .authenticate("bearer-muse-1")
-        .await
-        .expect("provisioned credential authenticates");
-    assert_eq!(caller.principal.to_string(), principal_id);
-    let grants = harness.identity.grants_for(&caller.principal).await?;
-    assert_eq!(grants.len(), 1);
-    assert!(grants[0].can_write);
+    assert_eq!(status, StatusCode::FORBIDDEN, "steward approve: {body}");
+    assert_eq!(code(&body), "join_binding_unverified");
+    assert!(
+        harness
+            .identity
+            .authenticate("bearer-muse-1")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        harness.joins.request("req-j1").await?.unwrap().1.revision,
+        0
+    );
 
     let _ = std::fs::remove_dir_all(&harness._path);
     Ok(())
@@ -326,15 +335,7 @@ async fn j1_ordinary_rw_cannot_decide_but_steward_can() -> Result<(), Box<dyn st
 #[tokio::test]
 async fn j2_ceiling_and_forged_actor_refusals() -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("ceiling").await?;
-    let (status, body) = call(
-        &harness,
-        "POST",
-        "/api/v1/joins",
-        Some(open_body("req-j2", "agent:beyond")),
-        Some(&bearer("join-steward-secret")),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "open: {body}");
+    seed_join(&harness, "req-j2", "agent:beyond").await?;
 
     // Read-only steward approving a write grant: outside ceiling.
     let (status, body) = call(
@@ -346,12 +347,44 @@ async fn j2_ceiling_and_forged_actor_refusals() -> Result<(), Box<dyn std::error
             "expected_revision": 0,
             "idempotency_key": "j2-ro",
             "binding_digest": digest("bearer-beyond-1"),
+            "grants": [{"scope": {"workshop": "lantern"}, "can_read": true, "can_write": false}],
         })),
         Some(&bearer("join-steward-ro-secret")),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "ceiling: {body}");
-    assert_eq!(code(&body), "join_outside_ceiling");
+    assert_eq!(code(&body), "join_target_outside_authority");
+    let (status, body) = call(
+        &harness,
+        "GET",
+        "/api/v1/joins",
+        None,
+        Some(&bearer("join-steward-ro-secret")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["joins"], serde_json::json!([]));
+
+    for (target, credential, steward) in [
+        ("ordinary", "join-ordinary-secret", "join-steward-ro-secret"),
+        (
+            "steward-ro",
+            "join-steward-ro-secret",
+            "join-steward-secret",
+        ),
+    ] {
+        let (status, body) = call(
+            &harness,
+            "POST",
+            &format!("/api/v1/principals/{target}/credentials/revoke"),
+            Some(serde_json::json!({"token_sha256": digest(credential)})),
+            Some(&bearer(steward)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(code(&body), "join_target_outside_authority");
+        assert!(harness.identity.authenticate(credential).await.is_ok());
+    }
 
     // Forged actor field: refused outright, nothing decided.
     let (status, body) = call(
@@ -392,15 +425,7 @@ async fn j2_ceiling_and_forged_actor_refusals() -> Result<(), Box<dyn std::error
 async fn j3_rotation_preserves_steward_rights_and_role_change_is_owner_only()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("rotation").await?;
-    let (status, body) = call(
-        &harness,
-        "POST",
-        "/api/v1/joins",
-        Some(open_body("req-j3", "agent:rot")),
-        Some(&bearer("join-steward-secret")),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "open: {body}");
+    seed_join(&harness, "req-j3", "agent:rot").await?;
 
     // Rotate the steward credential: retire old digest, bind new one.
     let old_fp = credential_fingerprint("join-steward-secret")?;
@@ -422,20 +447,14 @@ async fn j3_rotation_preserves_steward_rights_and_role_change_is_owner_only()
         "POST",
         "/api/v1/joins/req-j3/decide",
         Some(serde_json::json!({
-            "decision": "approve",
+            "decision": "deny",
             "expected_revision": 0,
-            "idempotency_key": "j3-rot",
-            "binding_digest": digest("bearer-rot-1"),
+            "reason": "fixture denial after rotation",
         })),
         Some(&bearer("join-steward-secret-rotated")),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "rotated steward decides: {body}"
-    );
-    assert_eq!(body["outcome"], "APPLIED");
+    assert_eq!(status, StatusCode::OK, "rotated steward decides: {body}");
 
     // The retired credential decides nothing.
     let (status, body) = call(
@@ -486,15 +505,7 @@ async fn j3_rotation_preserves_steward_rights_and_role_change_is_owner_only()
     assert_eq!(body["role"], "ordinary");
 
     // Demoted steward can no longer decide (fresh grants/role read per request).
-    let (status, body) = call(
-        &harness,
-        "POST",
-        "/api/v1/joins",
-        Some(open_body("req-j3b", "agent:rot2")),
-        Some(&bearer("join-owner-secret")),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "open j3b: {body}");
+    seed_join(&harness, "req-j3b", "agent:rot2").await?;
     let (status, body) = call(
         &harness,
         "POST",
@@ -516,11 +527,11 @@ async fn j3_rotation_preserves_steward_rights_and_role_change_is_owner_only()
 }
 
 #[tokio::test]
-async fn j4_enroller_opens_within_ceiling_and_denied_slot_releases()
+async fn j4_enroller_needs_verified_binding_and_denied_slot_releases()
 -> Result<(), Box<dyn std::error::Error>> {
     let harness = harness("enroller").await?;
 
-    // Enroller opens within ceiling.
+    // Enroller authority still requires independent verification.
     let (status, body) = call(
         &harness,
         "POST",
@@ -529,7 +540,9 @@ async fn j4_enroller_opens_within_ceiling_and_denied_slot_releases()
         Some(&bearer("join-enroller-secret")),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "enroller open: {body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "enroller open: {body}");
+    assert_eq!(code(&body), "join_binding_unverified");
+    seed_join(&harness, "req-j4", "agent:enrolled").await?;
 
     // Steward denies; the identity slot releases for a fresh knock.
     let (status, body) = call(
@@ -546,15 +559,7 @@ async fn j4_enroller_opens_within_ceiling_and_denied_slot_releases()
     .await;
     assert_eq!(status, StatusCode::OK, "deny: {body}");
 
-    let (status, body) = call(
-        &harness,
-        "POST",
-        "/api/v1/joins",
-        Some(open_body("req-j4b", "agent:enrolled")),
-        Some(&bearer("join-enroller-secret")),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "re-knock after denial: {body}");
+    seed_join(&harness, "req-j4b", "agent:enrolled").await?;
 
     // Unknown join id is a clean 404.
     let (status, body) = call(

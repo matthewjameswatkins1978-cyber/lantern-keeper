@@ -1059,6 +1059,62 @@ fn single_port_hosted_mcp_mount_and_non_loopback_bind_fail_closed()
     Ok(())
 }
 
+async fn seed_join_test_identity(
+    store: &SurrealStore,
+    identity: &SurrealIdentityRepository,
+    id: &str,
+    fingerprint: &str,
+    pending_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use lighting_core::PrincipalId;
+    use lighting_core::identity::{
+        AccessPrincipal, Credential, CredentialState, PrincipalRole, PrincipalState, ScopeGrant,
+    };
+    use lighting_core::knockknock::{JoinRequest, VerifiedChannel, VerifiedRecipient};
+    use lighting_store_surreal::knockknock_store::SurrealJoinRepository;
+
+    let principal = PrincipalId::new(id)?;
+    let grant = ScopeGrant::new(
+        Scope::from([("project".into(), "workshop".into())]),
+        true,
+        true,
+    )?;
+    identity
+        .upsert_principal(&AccessPrincipal::new(
+            principal.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Ordinary,
+        ))
+        .await?;
+    identity
+        .bind_credential(&Credential {
+            token_sha256: fingerprint.to_owned(),
+            principal: principal.clone(),
+            state: CredentialState::Active,
+            created_at: chrono::Utc::now(),
+            revoked_at: None,
+        })
+        .await?;
+    identity.set_grant(&principal, &grant).await?;
+
+    let joins = SurrealJoinRepository::new(store.clone());
+    joins.migrate().await?;
+    let recipient =
+        VerifiedRecipient::new("fixture", pending_id, VerifiedChannel::StewardInvitation)
+            .expect("valid fixture recipient");
+    let pending = JoinRequest::open(
+        pending_id,
+        pending_id,
+        &recipient,
+        vec![grant],
+        "fixture-binding",
+        chrono::Utc::now().timestamp(),
+    )
+    .expect("valid fixture join");
+    joins.open(&pending, pending_id).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1141,6 +1197,15 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
             )?,
         )
         .await?;
+    let agent_principal = "agent-ember";
+    seed_join_test_identity(
+        &store,
+        &id_repo,
+        agent_principal,
+        &agent_fp,
+        "join-agent-ember-pending",
+    )
+    .await?;
     store.shutdown().await?;
 
     let port = free_port()?;
@@ -1148,7 +1213,7 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
     let client = reqwest::Client::new();
     wait_for_health(&client, &mut server, port).await?;
 
-    // Step 1: Open join request for named agent `agent-ember`.
+    // Public admission requires trusted recipient and credential proof.
     let join_resp = client
         .post(format!("http://127.0.0.1:{port}/api/v1/joins"))
         .bearer_auth(lucy_token)
@@ -1166,30 +1231,26 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
         }))
         .send()
         .await?;
-    assert_eq!(join_resp.status().as_u16(), 201);
+    assert_eq!(join_resp.status().as_u16(), 403);
     let join_json: Value = join_resp.json().await?;
-    let expected_revision = join_json["join"]["revision"].as_i64().unwrap_or(1);
+    assert_eq!(join_json["error"]["code"], "join_binding_unverified");
 
-    // Step 2: Lucy approves once, binding the SHA-256 digest only (never raw bearer).
     let approve_resp = client
         .post(format!(
-            "http://127.0.0.1:{port}/api/v1/joins/join-agent-ember-1/decide"
+            "http://127.0.0.1:{port}/api/v1/joins/join-agent-ember-pending/decide"
         ))
         .bearer_auth(lucy_token)
         .json(&json!({
             "decision": "approve",
-            "expected_revision": expected_revision,
-            "binding_digest": agent_fp,
+            "expected_revision": 0,
+            "binding_digest": "0".repeat(64),
             "idempotency_key": "approve-agent-ember-1"
         }))
         .send()
         .await?;
-    assert_eq!(approve_resp.status().as_u16(), 201);
+    assert_eq!(approve_resp.status().as_u16(), 403);
     let approve_json: Value = approve_resp.json().await?;
-    let agent_principal = approve_json["principal"]
-        .as_str()
-        .expect("approved principal id")
-        .to_owned();
+    assert_eq!(approve_json["error"]["code"], "join_binding_unverified");
 
     // Step 3-4: Agent connects to mounted `/mcp` on the same port and reads/writes within scope.
     let (status, remember_resp) = mcp_post(
@@ -1411,6 +1472,25 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
             )?,
         )
         .await?;
+    id_repo
+        .set_grant(
+            &alice_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "outside".to_owned())]),
+                true,
+                false,
+            )?,
+        )
+        .await?;
+    let agent_principal = "agent-k08";
+    seed_join_test_identity(
+        &store,
+        &id_repo,
+        agent_principal,
+        &agent_fp,
+        "join-k08-pending",
+    )
+    .await?;
     store.shutdown().await?;
 
     let port = free_port()?;
@@ -1524,7 +1604,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
     .await?;
     assert_eq!(parse_tool_payload(&ceiling_refused)["typed"], "forbidden");
 
-    // 4. Lucy opens, lists, and approves join for `agent-k08` over MCP.
+    // 4. Caller assertions are refused. A separately seeded join is visible within ceiling.
     let (_, opened) = mcp_post(
         &client,
         port,
@@ -1547,9 +1627,10 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
         }),
     )
     .await?;
-    let expected_rev = parse_tool_payload(&opened)["join"]["revision"]
-        .as_i64()
-        .unwrap();
+    assert!(
+        opened.to_string().contains("server-verified binding"),
+        "{opened}"
+    );
 
     let (_, listed) = mcp_post(
         &client,
@@ -1576,21 +1657,60 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
             "params": {
                 "name": "lantern_steward_decide_join",
                 "arguments": {
-                    "request_id": "join-k08-1",
-                    "expected_revision": expected_rev,
+                    "request_id": "join-k08-pending",
+                    "expected_revision": 0,
                     "decision": "approve",
-                    "binding_digest": agent_fp,
+                    "binding_digest": "0".repeat(64),
                     "idempotency_key": "approve-k08-1"
                 }
             }
         }),
     )
     .await?;
-    let approved_payload = parse_tool_payload(&approved);
-    assert_eq!(approved_payload["decided_by"], "lucy-steward");
-    let agent_principal = approved_payload["principal"].as_str().unwrap().to_owned();
+    assert!(
+        approved.to_string().contains("server-verified binding"),
+        "{approved}"
+    );
 
-    // 5. Admitted agent sees only 9 tools, writes, survives restart, gets narrowed to RO (K02), then revoked.
+    for target in ["alice", "lucy-steward"] {
+        for (tool, args) in [
+            (
+                "lantern_steward_inspect_principal",
+                json!({"principal_id": target}),
+            ),
+            (
+                "lantern_steward_set_grant",
+                json!({
+                    "principal_id": target, "scope": {"project": "workshop"}, "can_read": true, "can_write": false,
+                }),
+            ),
+            (
+                "lantern_steward_revoke_credential",
+                json!({
+                    "principal_id": target, "token_sha256": "0".repeat(64),
+                }),
+            ),
+        ] {
+            let (_, denied) = mcp_post(
+                &client,
+                port,
+                Some(lucy_token),
+                json!({
+                    "jsonrpc": "2.0", "id": 80, "method": "tools/call",
+                    "params": {"name": tool, "arguments": args},
+                }),
+            )
+            .await?;
+            let expected = if target == "lucy-steward" && tool == "lantern_steward_set_grant" {
+                "may not alter own grants"
+            } else {
+                "outside the steward's authority"
+            };
+            assert!(denied.to_string().contains(expected), "{tool}: {denied}");
+        }
+    }
+
+    // The independently seeded ordinary principal can still use the connector.
     let (_, agent_tools_resp) = mcp_post(
         &client,
         port,

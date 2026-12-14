@@ -22,13 +22,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use lighting_core::identity::{AccessPrincipal, PrincipalRole, ScopeGrant};
-use lighting_core::knockknock::{
-    JoinOutcome, JoinRequest, VerifiedChannel, VerifiedRecipient, resume_verdict,
-};
+use lighting_core::knockknock::{JoinRequest, resume_verdict};
 use lighting_core::{PrincipalId, Scope};
-use lighting_store_surreal::knockknock_store::{JoinStoreError, ProvisionPlan};
+use lighting_store_surreal::knockknock_store::JoinStoreError;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::identity::{AuthFailure, IdentityService, caller_from_headers};
 use crate::join_facade::{DecisionAuthority, JoinRefusal};
@@ -84,7 +81,12 @@ fn store_error(failure: JoinStoreError) -> ApiResult {
 }
 
 fn refusal_error(refusal: JoinRefusal) -> ApiResult {
-    error(StatusCode::FORBIDDEN, refusal.code(), &refusal.message())
+    let status = match refusal {
+        JoinRefusal::TargetNotFound => StatusCode::NOT_FOUND,
+        JoinRefusal::IdentityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    };
+    error(status, refusal.code(), &refusal.message())
 }
 
 /// The caller, freshly loaded: authenticated principal + live grants + role.
@@ -93,6 +95,7 @@ fn refusal_error(refusal: JoinRefusal) -> ApiResult {
 struct LoadedCaller {
     principal: AccessPrincipal,
     grants: Vec<ScopeGrant>,
+    identity: IdentityService,
 }
 
 async fn load_caller(state: &AppState, headers: &HeaderMap) -> Result<LoadedCaller, ApiResult> {
@@ -155,7 +158,11 @@ async fn load_caller(state: &AppState, headers: &HeaderMap) -> Result<LoadedCall
                 "identity store unavailable",
             )
         })?;
-    Ok(LoadedCaller { principal, grants })
+    Ok(LoadedCaller {
+        principal,
+        grants,
+        identity: service.clone(),
+    })
 }
 
 fn join_repo(
@@ -285,24 +292,6 @@ fn parse_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, ApiResult> {
     Ok(grants)
 }
 
-fn intent_hash(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-fn grants_fingerprint(grants: &[ScopeGrant]) -> String {
-    let mut parts: Vec<String> = grants
-        .iter()
-        .map(|grant| format!("{:?}|{}|{}", grant.scope, grant.can_read, grant.can_write))
-        .collect();
-    parts.sort();
-    intent_hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
-}
-
 fn join_json(join: &JoinRequest) -> Value {
     serde_json::json!({
         "request_id": join.request_id,
@@ -327,9 +316,7 @@ fn join_json(join: &JoinRequest) -> Value {
     })
 }
 
-/// Open a join. The opener must be an enroller (within its ceiling), an owner,
-/// or a steward acting by invitation; the verified channel is derived from the
-/// caller's ROLE, never from a body field.
+/// Authenticate the opener and check scope before refusing unverified admission.
 pub async fn open_join(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -357,104 +344,15 @@ pub async fn open_join(
         Ok(grants) => grants,
         Err(failure) => return failure,
     };
-    let channel = match caller.principal.role {
-        PrincipalRole::Enroller => {
-            if let Err(refusal) = authority.may_enrol(&requested) {
-                return refusal_error(refusal);
-            }
-            VerifiedChannel::EnrollerMachine
-        }
-        PrincipalRole::Owner | PrincipalRole::Steward => VerifiedChannel::StewardInvitation,
-        role => {
-            return refusal_error(JoinRefusal::NotAdministrator { role });
-        }
+    let allowed = if caller.principal.role == PrincipalRole::Enroller {
+        authority.may_enrol(&requested)
+    } else {
+        authority.may_decide(&requested)
     };
-    let request_id = match required_text(&object, "request_id") {
-        Ok(v) => v,
-        Err(f) => return f,
-    };
-    let label = match required_text(&object, "label") {
-        Ok(v) => v,
-        Err(f) => return f,
-    };
-    let issuer = match required_text(&object, "issuer") {
-        Ok(v) => v,
-        Err(f) => return f,
-    };
-    let subject = match required_text(&object, "subject") {
-        Ok(v) => v,
-        Err(f) => return f,
-    };
-    let binding_ref = match required_text(&object, "binding_ref") {
-        Ok(v) => v,
-        Err(f) => return f,
-    };
-    let recipient = match VerifiedRecipient::new(issuer, subject, channel) {
-        Ok(recipient) => recipient,
-        Err(e) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "join_identity_unverified",
-                &format!("recipient is not verified: {e:?}"),
-            );
-        }
-    };
-    let join = match JoinRequest::open(
-        request_id,
-        label,
-        &recipient,
-        requested.clone(),
-        binding_ref,
-        now_secs(),
-    ) {
-        Ok(join) => join,
-        Err(e) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "join_request_invalid",
-                &format!("join refused: {e:?}"),
-            );
-        }
-    };
-    let repo = match join_repo(&state) {
-        Ok(repo) => repo,
-        Err(failure) => return failure,
-    };
-    if let Err(e) = repo.expire_due(now_secs()).await {
-        return store_error(e);
+    if let Err(refusal) = allowed {
+        return refusal_error(refusal);
     }
-    let intent = intent_hash(&[
-        "open",
-        &join.request_id,
-        &join.identity_key,
-        &join.binding_ref,
-        &grants_fingerprint(&requested),
-    ]);
-    match repo.open(&join, &intent).await {
-        Ok(JoinOutcome::Pending {
-            revision,
-            expires_at,
-        }) => (
-            StatusCode::CREATED,
-            Json(
-                serde_json::json!({"join": join_json(&join), "revision": revision, "expires_at": expires_at}),
-            ),
-        ),
-        Ok(JoinOutcome::Unchanged {
-            state: existing_state,
-            revision,
-        }) => (
-            StatusCode::OK,
-            Json(
-                serde_json::json!({"join": join_json(&join), "state": existing_state.as_str(), "revision": revision, "replayed": true}),
-            ),
-        ),
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"join": join_json(&join), "outcome": format!("{outcome:?}")})),
-        ),
-        Err(e) => store_error(e),
-    }
+    refusal_error(JoinRefusal::BindingUnverified)
 }
 
 pub async fn get_join(
@@ -489,13 +387,14 @@ pub async fn get_join(
         .principal
         .as_deref()
         .is_some_and(|principal| principal == caller.principal.id.as_str());
-    let may_read = caller.principal.may_administer()
-        || caller.principal.role == PrincipalRole::Enroller
-        || is_subject;
-    if !may_read {
-        return refusal_error(JoinRefusal::NotAdministrator {
-            role: caller.principal.role,
-        });
+    if !is_subject || caller.principal.may_administer() {
+        let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
+        if let Err(refusal) = authority
+            .may_access_join(caller.identity.repository(), &stored)
+            .await
+        {
+            return refusal_error(refusal);
+        }
     }
     let attempts: usize = query
         .get("attempts")
@@ -533,12 +432,22 @@ pub async fn list_joins(
         .get("limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(50);
-    match repo.list_requests(limit).await {
+    let rows = match repo.list_requests(limit).await {
+        Ok(rows) => rows,
+        Err(failure) => return store_error(failure),
+    };
+    let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
+    match authority
+        .visible_joins(caller.identity.repository(), &rows)
+        .await
+    {
         Ok(rows) => (
             StatusCode::OK,
-            Json(serde_json::json!({"joins": rows.iter().map(join_json).collect::<Vec<_>>() })),
+            Json(
+                serde_json::json!({"joins": rows.into_iter().map(join_json).collect::<Vec<_>>() }),
+            ),
         ),
-        Err(e) => store_error(e),
+        Err(refusal) => refusal_error(refusal),
     }
 }
 
@@ -567,6 +476,10 @@ pub async fn decide_join(
         Ok(caller) => caller,
         Err(failure) => return failure,
     };
+    let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
+    if let Err(refusal) = authority.may_decide(&[]) {
+        return refusal_error(refusal);
+    }
     let repo = match join_repo(&state) {
         Ok(repo) => repo,
         Err(failure) => return failure,
@@ -585,6 +498,12 @@ pub async fn decide_join(
         }
         Err(e) => return store_error(e),
     };
+    if let Err(refusal) = authority
+        .may_access_join(caller.identity.repository(), &stored)
+        .await
+    {
+        return refusal_error(refusal);
+    }
     let expected_revision = match object.get("expected_revision").and_then(Value::as_i64) {
         Some(revision) => revision,
         None => {
@@ -599,7 +518,6 @@ pub async fn decide_join(
         Ok(kind) => kind,
         Err(failure) => return failure,
     };
-    let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
     let actor = caller.principal.id.to_string();
 
     match decision_kind.as_str() {
@@ -614,72 +532,9 @@ pub async fn decide_join(
             if let Err(refusal) = authority.may_decide(&grants) {
                 return refusal_error(refusal);
             }
-            let digest = match required_text(&object, "binding_digest") {
-                Ok(digest) => digest,
-                Err(failure) => return failure,
-            };
-            if digest.len() != 64
-                || !digest
-                    .chars()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-            {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "join_request_invalid",
-                    "binding_digest must be 64 lowercase hex characters (the broker-prepared SHA-256 digest; never a raw bearer)",
-                );
-            }
-            let idempotency_key = match required_text(&object, "idempotency_key") {
-                Ok(key) => key,
-                Err(failure) => return failure,
-            };
-            // Principal id is derived from the verified identity key, never
-            // from the body: one verified subject, one stable principal.
-            let derived_hex = intent_hash(&[&stored.identity_key]);
-            let principal_id = format!("principal:{}", &derived_hex[..32]);
-            let intent = intent_hash(&[
-                "approve",
-                &request_id,
-                &grants_fingerprint(&grants),
-                &digest,
-            ]);
-            let plan = ProvisionPlan {
-                request_id: &request_id,
-                expected_revision,
-                principal_id: &principal_id,
-                credential_fingerprint: &digest,
-                grants: &grants,
-                actor: &actor,
-                idempotency_key: &idempotency_key,
-                intent_hash: &intent,
-                now_secs: now_secs(),
-            };
-            match repo.approve(&plan).await {
-                Ok(receipt) => (
-                    if receipt.outcome == "UNCHANGED" {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::CREATED
-                    },
-                    Json(serde_json::json!({
-                        "outcome": receipt.outcome,
-                        "request_id": receipt.request_id,
-                        "principal": receipt.principal,
-                        "state": receipt.state.as_str(),
-                        "revision": receipt.revision,
-                        "grants": receipt.grants,
-                        "effective_verified": receipt.effective_verified,
-                    })),
-                ),
-                Err(e) => store_error(e),
-            }
+            refusal_error(JoinRefusal::BindingUnverified)
         }
         "deny" => {
-            // Denial is also an administrator act: an ordinary agent must not
-            // be able to kill another agent's pending admission.
-            if let Err(refusal) = authority.may_decide(&[]) {
-                return refusal_error(refusal);
-            }
             let reason = match required_text(&object, "reason") {
                 Ok(reason) => reason,
                 Err(failure) => return failure,
@@ -905,27 +760,12 @@ pub async fn revoke_credential(
             );
         }
     };
-    let target = match identity.repository().principal(&target_id).await {
-        Ok(Some(principal)) => principal,
-        Ok(None) => {
-            return error(
-                StatusCode::NOT_FOUND,
-                "join_principal_not_found",
-                &format!("principal {principal_id} not found"),
-            );
-        }
-        Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "identity_unavailable",
-                "identity store unavailable",
-            );
-        }
-    };
-    if target.role == PrincipalRole::Owner && caller.principal.role != PrincipalRole::Owner {
-        return refusal_error(JoinRefusal::NotAdministrator {
-            role: caller.principal.role,
-        });
+    let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
+    if let Err(refusal) = authority
+        .manage_target(identity.repository(), &target_id)
+        .await
+    {
+        return refusal_error(refusal);
     }
     let credential = match identity.repository().credential(&token_sha256).await {
         Ok(Some(cred)) if cred.principal == target_id => cred,
