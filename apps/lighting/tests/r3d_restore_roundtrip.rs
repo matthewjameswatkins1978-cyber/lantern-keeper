@@ -521,3 +521,224 @@ async fn doctor_distinguishes_direct_high_version_partial_from_full_schema()
     let _ = std::fs::remove_dir_all(&cwd);
     Ok(())
 }
+
+/// Drop guard so a spawned `lighting serve` subprocess is always terminated
+/// even if an assertion panics.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// End-to-end populated service -> export -> restore on the same explicit
+/// target using `LIGHTING_PORT` (without `--service-url`):
+/// proves `default_service_url()` honours `LIGHTING_PORT` in an isolated
+/// subprocess, populates a live service on a non-4317 port, stops it, exports
+/// the exact populated store, restores into a fresh target, and verifies the
+/// populated record and schema version survive intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn populated_service_export_restore_roundtrip_via_lighting_port()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    assert_ne!(port, 4317, "test must use a non-default port");
+    let port_str = port.to_string();
+
+    let source_path = scratch("svc-source");
+    let export_path = scratch("svc-export");
+    let target_path = scratch("svc-target");
+    let cwd = scratch("svc-cwd");
+    std::fs::create_dir_all(&cwd)?;
+    let note_file = cwd.join("roundtrip-note.md");
+    std::fs::write(
+        &note_file,
+        "# Populated Roundtrip\n\nSurvives export and restore.\n",
+    )?;
+
+    // 1. Start a live `lighting serve` on the ephemeral non-4317 LIGHTING_PORT.
+    let child = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_HOST", "127.0.0.1")
+        .env("LIGHTING_PORT", &port_str)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &source_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_populated_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "populated")
+        .env_remove("LIGHTING_SURREAL_USERNAME")
+        .env_remove("LIGHTING_SURREAL_PASSWORD")
+        .env_remove("LIGHTING_AUTH_MODE")
+        .arg("serve")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut server = ChildGuard(child);
+
+    // 2. Wait for `lighting health --json` WITHOUT `--service-url` (proving CLI
+    //    follows LIGHTING_PORT instead of hitting 4317).
+    let mut ready = false;
+    for _ in 0..80 {
+        let health = Command::new(env!("CARGO_BIN_EXE_lighting"))
+            .current_dir(&cwd)
+            .env("LIGHTING_PORT", &port_str)
+            .args(["health", "--json"])
+            .output()?;
+        if health.status.success() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        ready,
+        "lighting serve on port {port} did not become healthy in time"
+    );
+
+    // 3. Populate via CLI `source-add` (using LIGHTING_PORT, no --service-url).
+    let add_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_PORT", &port_str)
+        .args([
+            "source-add",
+            note_file.to_str().expect("utf-8 path"),
+            "--title",
+            "Populated Roundtrip Note",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        add_out.status.success(),
+        "source-add must succeed on LIGHTING_PORT={port}: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    let add_json: serde_json::Value = serde_json::from_str(
+        &add_stdout
+            [add_stdout.find('{').ok_or("no JSON")?..=add_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    let source_id = add_json["source_id"]
+        .as_str()
+        .or_else(|| add_json["source"]["id"].as_str())
+        .or_else(|| add_json["id"].as_str())
+        .ok_or_else(|| format!("source-add response missing source_id: {add_json}"))?
+        .to_owned();
+
+    // 4. Read back via CLI `source-show` on the same LIGHTING_PORT.
+    let show_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_PORT", &port_str)
+        .args(["source-show", &source_id, "--json"])
+        .output()?;
+    assert!(
+        show_out.status.success(),
+        "source-show must succeed on LIGHTING_PORT={port}: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+
+    // 5. Stop the service so the embedded SurrealKV lock is released cleanly.
+    let _ = server.0.kill();
+    let _ = server.0.wait();
+    drop(server);
+
+    // 6. Export from the exact same store path.
+    let export_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &source_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_populated_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "populated")
+        .args(["export", export_path.to_str().expect("utf-8 path")])
+        .output()?;
+    assert!(
+        export_out.status.success(),
+        "export must succeed: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let export_stdout = String::from_utf8_lossy(&export_out.stdout);
+    let export_summary: serde_json::Value = serde_json::from_str(
+        &export_stdout[export_stdout.find('{').ok_or("no JSON")?
+            ..=export_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert!(
+        export_summary["record_count"].as_u64().unwrap_or(0) >= 1,
+        "populated export must carry >= 1 record: {export_summary}"
+    );
+    assert!(
+        export_summary["record_counts"]["source"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "populated export must carry the added source row: {export_summary}"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(export_path.join("manifest.json"))?)?;
+    assert_eq!(
+        manifest["schema_version"].as_i64(),
+        Some(lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION),
+        "populated export manifest must carry native schema version: {manifest}"
+    );
+
+    // 7. Restore into a fresh target store and verify survival.
+    let restore_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &target_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_populated_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "restored")
+        .args(["restore", export_path.to_str().expect("utf-8 path")])
+        .output()?;
+    assert!(
+        restore_out.status.success(),
+        "restore must succeed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let restore_stdout = String::from_utf8_lossy(&restore_out.stdout);
+    let restore_summary: serde_json::Value = serde_json::from_str(
+        &restore_stdout[restore_stdout.find('{').ok_or("no JSON")?
+            ..=restore_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert!(
+        restore_summary["created"].as_u64().unwrap_or(0) >= 1,
+        "restore must create populated records: {restore_summary}"
+    );
+    assert_eq!(
+        restore_summary["verified"].as_bool(),
+        Some(true),
+        "restore must verify: {restore_summary}"
+    );
+
+    // 8. Doctor on the restored target must report full / OK.
+    let doctor_out = Command::new(env!("CARGO_BIN_EXE_lighting"))
+        .current_dir(&cwd)
+        .env("LIGHTING_STORAGE", "embedded-surrealkv")
+        .env("LIGHTING_SURREAL_PATH", &target_path)
+        .env("LIGHTING_SURREAL_NAMESPACE", "r3d_populated_roundtrip")
+        .env("LIGHTING_SURREAL_DATABASE", "restored")
+        .args(["doctor", "--json"])
+        .output()?;
+    assert!(
+        doctor_out.status.success(),
+        "doctor on restored target must succeed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    let doctor_report: serde_json::Value = serde_json::from_str(
+        &doctor_stdout[doctor_stdout.find('{').ok_or("no JSON")?
+            ..=doctor_stdout.rfind('}').ok_or("no JSON")?],
+    )?;
+    assert_eq!(doctor_report["schema_state"].as_str(), Some("full"));
+    assert_eq!(
+        doctor_report["canonical_schema_complete"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(doctor_report["status"].as_str(), Some("OK"));
+
+    let _ = std::fs::remove_dir_all(&source_path);
+    let _ = std::fs::remove_dir_all(&export_path);
+    let _ = std::fs::remove_dir_all(&target_path);
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}

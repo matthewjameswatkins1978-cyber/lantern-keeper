@@ -4261,9 +4261,21 @@ fn cmd_project_show(client: &HttpClient, project_id: &str, json: bool) -> anyhow
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Builds the default service URL using the documented Lighting port.
+/// Builds the default service URL from an optional `LIGHTING_PORT` string,
+/// falling back to the documented Lighting port when unset, zero, or invalid.
+pub fn default_service_url_for_port(port_env: Option<&str>) -> String {
+    let port = port_env
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|&port| port != 0)
+        .unwrap_or(DEFAULT_SERVICE_PORT);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// Builds the default service URL, honouring `LIGHTING_PORT` when set so HTTP
+/// CLI commands address the same port that `lighting serve` binds.
 pub fn default_service_url() -> String {
-    format!("http://127.0.0.1:{DEFAULT_SERVICE_PORT}")
+    let port_env = std::env::var("LIGHTING_PORT").ok();
+    default_service_url_for_port(port_env.as_deref())
 }
 
 pub fn validate_service_url(url: &str) -> Result<String, String> {
@@ -4404,8 +4416,31 @@ mod tests {
 
     #[test]
     fn default_service_url_uses_documented_port() {
-        let url = default_service_url();
-        assert_eq!(url, "http://127.0.0.1:4317");
+        assert_eq!(default_service_url_for_port(None), "http://127.0.0.1:4317");
+    }
+
+    #[test]
+    fn default_service_url_follows_lighting_port_value() {
+        assert_eq!(
+            default_service_url_for_port(Some("4399")),
+            "http://127.0.0.1:4399"
+        );
+        assert_eq!(
+            default_service_url_for_port(Some(" 4399 ")),
+            "http://127.0.0.1:4399"
+        );
+        assert_eq!(
+            default_service_url_for_port(Some("")),
+            "http://127.0.0.1:4317"
+        );
+        assert_eq!(
+            default_service_url_for_port(Some("not-a-port")),
+            "http://127.0.0.1:4317"
+        );
+        assert_eq!(
+            default_service_url_for_port(Some("0")),
+            "http://127.0.0.1:4317"
+        );
     }
 
     // Retrieve-specific tests

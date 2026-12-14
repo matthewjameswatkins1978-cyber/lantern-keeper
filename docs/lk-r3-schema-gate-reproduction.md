@@ -289,19 +289,34 @@ statements that had failed silently in EVERY prior migration, exposed by the
 new statement-level checks — were removed with documentation (no store ever
 had those indexes; the primary key is already unique).
 
-The 4317 trap, recorded for future test authors: `health`-based readiness
-and any CLI HTTP command without `--service-url` talks to whichever service
-holds port 4317 (a foreign two-day-old `lighting` service on this host), NOT
-to the instance you just started — readiness must come from the serve log
-marker or an explicit `--service-url`.
+The 4317 trap, recorded for future test authors (RESOLVED by the scoped CLI
+port fix in `LK-RC-FINAL-001`): previously `health`-based readiness and any CLI
+HTTP command without `--service-url` talked to whichever service held port 4317
+because `default_service_url()` ignored `LIGHTING_PORT`. `default_service_url()`
+now honours `LIGHTING_PORT` (falling back to 4317 when unset, zero, or invalid),
+verified by pure port-resolution unit tests and the end-to-end subprocess
+roundtrip `populated_service_export_restore_roundtrip_via_lighting_port`.
 
-## Non-claims
+Canonical completeness vs. highest applied label (added in `LK-R3-ACCEPT-DELTA`):
+recording `NATIVE_SCHEMA_VERSION` (14) on `__lighting_schema:bootstrap` proves
+only that the highest-numbered migration ran — NOT that earlier canonical
+migrations ran. `SurrealStore::missing_canonical_tables()` /
+`canonical_schema_complete()` now inspect `INFO FOR DB` against
+`schema::CANONICAL_TABLES` (no second ledger), and `lighting doctor` requires
+both `schema_version == NATIVE_SCHEMA_VERSION` and `canonical_schema_complete`
+before reporting `schema_state: "full"` / `status: "OK"`. Direct identity-only
+migration now reports `schema_state: "partial"` / `status: "PARTIAL"`, verified
+by `reordered_and_repeated_migration_converge_without_downgrade` and
+`doctor_distinguishes_direct_high_version_partial_from_full_schema`.
 
-- No fix is present in this commit; this document is the pre-fix evidence.
+## Non-claims and scope boundaries
+
 - Raw `*.log` files are excluded by the repository's `.gitignore` policy and
   are not force-added or renamed to evade it; committed evidence is the two
-  manifests plus the decisive log lines embedded above. Raw logs remain at
-  `%TEMP%\r3d-schema-repro\` until cleaned.
-- Numbers come from the debug binary named above (provenance stated), not
-  from a release build of `e51feb3`; the fix branch will re-run this exact
-  script post-fix and publish both sides.
+  manifests plus the decisive log lines embedded above.
+- Historical pre-fix reproduction sections above are retained for auditability;
+  the post-fix verification and `LK-R3-ACCEPT-DELTA` / `LK-RC-FINAL-001`
+  additions reflect the current integrated branch state.
+- Tied retrieval cases remain an explicit limitation of the R3M relevance
+  instrument; scope isolation is unchanged; optional cross-scope discovery and
+  broader relevance benchmarking remain deferred.
