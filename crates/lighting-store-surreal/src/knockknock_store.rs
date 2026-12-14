@@ -392,7 +392,9 @@ impl SurrealJoinRepository {
             return Err(JoinStoreError::Domain(KnockknockError::Expired));
         }
         if plan.grants.is_empty() {
-            return Err(JoinStoreError::Domain(KnockknockError::ApprovalGrantsNothing));
+            return Err(JoinStoreError::Domain(
+                KnockknockError::ApprovalGrantsNothing,
+            ));
         }
 
         let mut statements = vec!["BEGIN TRANSACTION".to_owned()];
@@ -411,8 +413,7 @@ impl SurrealJoinRepository {
                 .to_owned(),
         );
         statements.push(
-            "IF array::len($transition) != 1 { THROW 'join approval state conflict'; }"
-                .to_owned(),
+            "IF array::len($transition) != 1 { THROW 'join approval state conflict'; }".to_owned(),
         );
         // 3. Principal.
         statements.push(

@@ -566,7 +566,13 @@ async fn denied_or_expired_join_cannot_provision_at_current_revision() {
     };
     assert!(join.approve(&plan).await.is_err());
     assert!(identity.principals().await.expect("lists").is_empty());
-    assert!(identity.credential(&fingerprint).await.expect("reads").is_none());
+    assert!(
+        identity
+            .credential(&fingerprint)
+            .await
+            .expect("reads")
+            .is_none()
+    );
     let expired = request("req-expiry-guard", "agent:expiry-guard");
     join.open(&expired, "intent:expiry").await.expect("opens");
     let expiry_plan = ProvisionPlan {
@@ -580,7 +586,13 @@ async fn denied_or_expired_join_cannot_provision_at_current_revision() {
     };
     assert!(join.approve(&expiry_plan).await.is_err());
     assert!(identity.principals().await.expect("lists").is_empty());
-    assert!(identity.credential(&fingerprint).await.expect("reads").is_none());
+    assert!(
+        identity
+            .credential(&fingerprint)
+            .await
+            .expect("reads")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -590,8 +602,12 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
     let fingerprint = credential_fingerprint("synthetic-original-credential").expect("fingerprint");
     let new_fingerprint = credential_fingerprint("synthetic-new-credential").expect("fingerprint");
     let now = Utc::now().timestamp();
-    join.open(&request("req-original", "agent:original"), "intent:original")
-        .await.expect("opens");
+    join.open(
+        &request("req-original", "agent:original"),
+        "intent:original",
+    )
+    .await
+    .expect("opens");
     let original = ProvisionPlan {
         request_id: "req-original",
         expected_revision: 0,
@@ -604,10 +620,14 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
         now_secs: now,
     };
     join.approve(&original).await.expect("initial approval");
-    let other_actor = ProvisionPlan { actor: "principal:other", ..original.clone() };
+    let other_actor = ProvisionPlan {
+        actor: "principal:other",
+        ..original.clone()
+    };
     assert!(join.approve(&other_actor).await.is_err());
     join.open(&request("req-other", "agent:other"), "intent:other")
-        .await.expect("opens");
+        .await
+        .expect("opens");
     let other = ProvisionPlan {
         request_id: "req-other",
         principal_id: "principal:other",
@@ -615,10 +635,25 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
         intent_hash: "intent:other-approval",
         ..original.clone()
     };
-    assert!(join.approve(&other).await.is_err(), "active digest cannot be rebound");
-    assert!(identity.revoke_credential(&fingerprint).await.expect("revokes"));
-    assert!(join.approve(&other).await.is_err(), "retired digest cannot be reused");
-    let retired = identity.credential(&fingerprint).await.expect("reads").expect("tombstone");
+    assert!(
+        join.approve(&other).await.is_err(),
+        "active digest cannot be rebound"
+    );
+    assert!(
+        identity
+            .revoke_credential(&fingerprint)
+            .await
+            .expect("revokes")
+    );
+    assert!(
+        join.approve(&other).await.is_err(),
+        "retired digest cannot be reused"
+    );
+    let retired = identity
+        .credential(&fingerprint)
+        .await
+        .expect("reads")
+        .expect("tombstone");
     assert!(!retired.active());
     assert_eq!(retired.principal.to_string(), "principal:original");
     let overwrite = ProvisionPlan {
@@ -628,10 +663,23 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
         intent_hash: "intent:overwrite",
         ..other.clone()
     };
-    assert!(join.approve(&overwrite).await.is_err(), "existing principal cannot be overwritten");
+    assert!(
+        join.approve(&overwrite).await.is_err(),
+        "existing principal cannot be overwritten"
+    );
     assert_eq!(identity.principals().await.expect("lists").len(), 1);
-    assert!(identity.credential(&new_fingerprint).await.expect("reads").is_none());
-    let (_, stored) = join.request("req-other").await.expect("reads").expect("exists");
+    assert!(
+        identity
+            .credential(&new_fingerprint)
+            .await
+            .expect("reads")
+            .is_none()
+    );
+    let (_, stored) = join
+        .request("req-other")
+        .await
+        .expect("reads")
+        .expect("exists");
     assert_eq!(stored.state, JoinState::Pending);
     assert_eq!(stored.revision, 0);
 }
