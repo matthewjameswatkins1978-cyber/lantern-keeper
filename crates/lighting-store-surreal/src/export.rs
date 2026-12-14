@@ -273,6 +273,21 @@ impl SurrealStore {
                 .push(record);
         }
 
+        for (table, records) in &grouped {
+            require_principal_roles(table, records)?;
+        }
+        if grouped.keys().any(|table| {
+            matches!(
+                *table,
+                "hosted_note" | "hosted_remember_replay" | "hosted_history"
+            )
+        }) {
+            crate::hosted_notes::HostedNoteStore::new(self.clone())
+                .migrate()
+                .await
+                .map_err(ExportError::Query)?;
+        }
+
         for (table, records) in grouped {
             // A principal without a role is refused BY NAME before any write, whatever schema
             // version the export claims. Defaulting it would be the one thing this schema change
@@ -607,6 +622,7 @@ impl SurrealStore {
 
 fn json_to_surreal(value: &Value, key: Option<&str>) -> SurrealValue {
     match value {
+        Value::Object(_) if key == Some("source_row") => value.clone().into_value(),
         Value::Object(object) => SurrealValue::Object(Object::from_iter(
             object
                 .iter()
@@ -686,6 +702,9 @@ fn is_export_table(table: &str) -> bool {
             | "bounded_receipt"
             | "bounded_cas"
             | "bridge_intent"
+            | "hosted_note"
+            | "hosted_remember_replay"
+            | "hosted_history"
             | "memory"
     )
 }

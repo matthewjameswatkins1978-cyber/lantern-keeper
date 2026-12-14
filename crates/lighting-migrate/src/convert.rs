@@ -38,6 +38,8 @@ pub enum Disposition {
     Converted { native_table: String },
     /// No native home exists. Rows are counted and preserved in the source export.
     Incompatible { reason: String },
+    /// Preserved as hosted evidence without asserting native provenance.
+    Archived { reason: String },
     /// Recognised, but not a record family.
     Informational { reason: String },
     /// Not a family this converter knows. Treated as a refusal to convert.
@@ -50,6 +52,8 @@ pub struct FamilyReport {
     pub disposition: Disposition,
     pub rows_read: usize,
     pub rows_converted: usize,
+    /// Rows also carried as verbatim hosted evidence in the recovery export.
+    pub rows_archived: usize,
     /// Reason -> count. Non-zero means records were NOT converted.
     pub refused: BTreeMap<String, usize>,
     /// Reason -> count. Non-zero means records WERE converted with a stated limit.
@@ -69,6 +73,7 @@ pub struct ConversionReport {
     pub rows_converted: usize,
     pub rows_refused: usize,
     pub rows_incompatible: usize,
+    pub rows_archived: usize,
     pub ignored_statements: usize,
 }
 
@@ -108,6 +113,8 @@ impl ConversionOutcome {
 pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
     let mut records = Vec::new();
     let mut families = Vec::new();
+    let sources = index_rows(export.rows("source"), "id");
+    let scoped_notes = index_rows(export.rows("memory_item"), "id");
 
     let mut d1_tables: Vec<&String> = export.tables.keys().collect();
     d1_tables.sort();
@@ -120,6 +127,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 disposition,
                 rows_read: rows.len(),
                 rows_converted: 0,
+                rows_archived: 0,
                 refused: BTreeMap::new(),
                 warnings: BTreeMap::new(),
             },
@@ -128,6 +136,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 disposition: Disposition::Unrecognised,
                 rows_read: rows.len(),
                 rows_converted: 0,
+                rows_archived: 0,
                 refused: BTreeMap::new(),
                 warnings: BTreeMap::new(),
             },
@@ -135,7 +144,17 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
 
         if let Disposition::Converted { native_table } = family.disposition.clone() {
             for row in rows {
-                match convert_row(&native_table, row) {
+                let target = if d1_table == "memory_item" && text(row, "kind") == Some("note") {
+                    "hosted_note"
+                } else {
+                    &native_table
+                };
+                let result = match target {
+                    "hosted_note" => convert_hosted_note(row, &sources),
+                    "hosted_remember_replay" => convert_hosted_replay(row, &scoped_notes, &sources),
+                    _ => convert_row(target, row),
+                };
+                match result {
                     Ok(outcome) => {
                         for warning in outcome.warnings {
                             *family.warnings.entry(warning.to_owned()).or_default() += 1;
@@ -144,7 +163,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         // hosted column, and the converter reads a subset. Naming the
                         // unread ones turns "we mapped what we know" into a visible list
                         // instead of an assumption.
-                        let consumed = consumed_columns(&native_table);
+                        let consumed = consumed_columns(target);
                         for column in row.values.keys() {
                             if !consumed.contains(&column.as_str()) {
                                 let reason = format!("unmodelled_column:{column}");
@@ -155,8 +174,27 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         family.rows_converted += 1;
                     }
                     Err(reason) => {
+                        if target == "hosted_remember_replay" {
+                            records.push(archive_hosted_row(d1_table, row));
+                            family.rows_archived += 1;
+                        }
                         *family.refused.entry(reason).or_default() += 1;
                     }
+                }
+            }
+        } else if matches!(
+            family.disposition,
+            Disposition::Archived { .. } | Disposition::Incompatible { .. }
+        ) {
+            for row in rows {
+                if is_known_history_row(d1_table, row) {
+                    records.push(archive_hosted_row(d1_table, row));
+                    family.rows_archived += 1;
+                } else if matches!(family.disposition, Disposition::Archived { .. }) {
+                    *family
+                        .refused
+                        .entry("unrecognised_history_layout".to_owned())
+                        .or_default() += 1;
                 }
             }
         } else if matches!(family.disposition, Disposition::Unrecognised) && !rows.is_empty() {
@@ -249,13 +287,24 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
         } else {
             if let Some(family) = families
                 .iter_mut()
-                .find(|family| family.d1_table == record.table)
+                .find(|family| match record.table.as_str() {
+                    "hosted_note" => family.d1_table == "memory_item",
+                    "hosted_remember_replay" => family.d1_table == "remember_idempotency",
+                    "hosted_history" => {
+                        record.record["family"].as_str() == Some(family.d1_table.as_str())
+                    }
+                    _ => family.d1_table == record.table,
+                })
             {
                 *family
                     .refused
                     .entry("duplicate_identity".to_owned())
                     .or_default() += 1;
-                family.rows_converted = family.rows_converted.saturating_sub(1);
+                if record.table == "hosted_history" {
+                    family.rows_archived = family.rows_archived.saturating_sub(1);
+                } else {
+                    family.rows_converted = family.rows_converted.saturating_sub(1);
+                }
             }
         }
     }
@@ -270,6 +319,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
             .filter(|family| matches!(family.disposition, Disposition::Incompatible { .. }))
             .map(|family| family.rows_read)
             .sum(),
+        rows_archived: families.iter().map(|family| family.rows_archived).sum(),
         ignored_statements: export.ignored_statements,
         families,
     };
@@ -289,6 +339,12 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         })
     };
 
+    let archived = |reason: &str| {
+        Some(Disposition::Archived {
+            reason: reason.to_owned(),
+        })
+    };
+
     match d1_table {
         "source" => converted("source"),
         "episode" => converted("episode"),
@@ -296,21 +352,16 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         "belief" => converted("belief"),
         // Native BeliefRevision requires a trace_id and a transition_type that the hosted
         // row simply does not carry. Inventing them would fabricate provenance - the exact
-        // thing identity-verbatim exists to prevent - so this family is declared
-        // incompatible rather than converted from guesswork.
-        "belief_revision" => incompatible(
+        // thing identity-verbatim exists to prevent. Preserve its original evidence.
+        "belief_revision" => archived(
             "native BeliefRevision requires trace_id and transition_type; the hosted row
              carries neither, and synthesising them would fabricate provenance",
         ),
         "trace" => converted("trace"),
         "memory_item" => converted("memory_item"),
         "correction_idempotency" => converted("correction_idempotency"),
-        "remember_idempotency" => incompatible(
-            "native has no remember-kind idempotency family; it separates correction \
-             idempotency from bounded transitions, so mapping this row into either \
-             one would change what a replay is compared against",
-        ),
-        "mutation_receipt" => incompatible(
+        "remember_idempotency" => converted("hosted_remember_replay"),
+        "mutation_receipt" => archived(
             "native receipt is a hash-chained record (receipt_hash plus \
              previous_receipt_hash); the hosted row carries no hashes, and \
              synthesising them would fabricate tamper evidence",
@@ -327,6 +378,212 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         }),
         _ => None,
     }
+}
+
+fn index_rows<'a>(rows: &'a [D1Row], column: &str) -> BTreeMap<&'a str, Option<&'a D1Row>> {
+    let mut indexed = BTreeMap::new();
+    for row in rows {
+        if let Some(id) = text(row, column) {
+            indexed
+                .entry(id)
+                .and_modify(|record| *record = None)
+                .or_insert(Some(row));
+        }
+    }
+    indexed
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hosted_scope_hash(row: &D1Row) -> Result<String, String> {
+    let scope = required_text(row, "scope_hash")?;
+    if !is_sha256(&scope) {
+        return Err("noncanonical_hosted_scope_hash".to_owned());
+    }
+    Ok(scope)
+}
+
+fn hosted_record(table: &str, key: &str, mut object: Map<String, Value>) -> RowOutcome {
+    object.insert("id".to_owned(), record_id_string(table, key).into());
+    RowOutcome {
+        record: LogicalRecord {
+            table: table.to_owned(),
+            record: Value::Object(object),
+        },
+        warnings: Vec::new(),
+    }
+}
+
+fn host_note_bytes(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<(String, String), String> {
+    let content = required_text(row, "content")?;
+    if text(row, "payload") != Some(&content) {
+        return Err("hosted_note_payload_content_disagreement".to_owned());
+    }
+    let source = required_text(row, "source_id")?;
+    let source_row = sources
+        .get(source.as_str())
+        .copied()
+        .flatten()
+        .ok_or_else(|| "hosted_note_source_unresolved".to_owned())?;
+    if !restore_safe(&source)
+        || text(source_row, "content") != Some(&content)
+        || convert_row("source", source_row).is_err()
+    {
+        return Err("hosted_note_source_unverified".to_owned());
+    }
+    Ok((source, content))
+}
+
+fn convert_hosted_note(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let id = required_text(row, "id")?;
+    if !restore_safe(&id) {
+        return Err("hosted_note_id_not_restore_safe".to_owned());
+    }
+    let (source, content) = host_note_bytes(row, sources)?;
+    let mut object = Map::new();
+    object.insert("scope_hash".to_owned(), hosted_scope_hash(row)?.into());
+    object.insert("content".to_owned(), content.clone().into());
+    object.insert("payload".to_owned(), content.into());
+    object.insert("kind".to_owned(), "note".into());
+    object.insert("actor".to_owned(), required_text(row, "actor")?.into());
+    object.insert("source_id".to_owned(), source.into());
+    object.insert(
+        "salience".to_owned(),
+        required_float(row, "salience")?.into(),
+    );
+    object.insert(
+        "archived".to_owned(),
+        required_bool(row, "archived")?.into(),
+    );
+    object.insert(
+        "created_at".to_owned(),
+        required_timestamp(row, "created_at")?.into(),
+    );
+    Ok(hosted_record("hosted_note", &id, object))
+}
+
+fn convert_hosted_replay(
+    row: &D1Row,
+    notes: &BTreeMap<&str, Option<&D1Row>>,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let scope = hosted_scope_hash(row)?;
+    let principal = required_text(row, "principal")?;
+    let caller_key = required_text(row, "idempotency_key")?;
+    let key = required_text(row, "key")?;
+    let payload_hash = required_text(row, "payload_hash")?;
+    let result_json = required_text(row, "result_json")?;
+    let created_at = required_timestamp(row, "created_at")?;
+    if key != lighting_store_d1::idempotency_composite_key(&principal, &scope, &caller_key) {
+        return Err("hosted_replay_key_disagreement".to_owned());
+    }
+    let envelope = lighting_store_d1::WRITE_ENVELOPE_VERSION;
+    let result: Value = serde_json::from_str(&result_json)
+        .map_err(|_| "hosted_replay_result_not_json".to_owned())?;
+    let memory_id = lantern_mcp_core::deterministic_id("memory", &key, &payload_hash);
+    let receipt_id = lantern_mcp_core::deterministic_id("receipt", &key, &payload_hash);
+    if result["memory_id"].as_str() != Some(&memory_id)
+        || result["receipt_id"].as_str() != Some(&receipt_id)
+        || result["scope_hash"].as_str() != Some(&scope)
+        || result["envelope_version"].as_str() != Some(envelope)
+        || result["accepted_at"]
+            .as_str()
+            .and_then(normalize_timestamp)
+            .as_ref()
+            != Some(&created_at)
+        || result["replayed"].as_bool() != Some(false)
+    {
+        return Err("hosted_replay_envelope_disagreement".to_owned());
+    }
+    let note = notes
+        .get(memory_id.as_str())
+        .copied()
+        .flatten()
+        .filter(|note| text(note, "kind") == Some("note"))
+        .ok_or_else(|| "hosted_replay_note_unresolved".to_owned())?;
+    let projection = convert_hosted_note(note, sources)?.record.record;
+    let content_hash = lantern_mcp_core::sha256_hex(
+        projection["content"]
+            .as_str()
+            .expect("validated note content"),
+    );
+    if projection["scope_hash"].as_str() != Some(&scope)
+        || projection["actor"].as_str() != Some(&principal)
+        || projection["created_at"].as_str() != Some(&created_at)
+        || projection["source_id"] != result["source_id"]
+        || projection["source_id"].as_str() != Some(&content_hash[..32])
+        || lantern_mcp_core::remember_payload_hash(envelope, &key, &content_hash) != payload_hash
+    {
+        return Err("hosted_replay_note_disagreement".to_owned());
+    }
+    let id = lantern_mcp_core::sha256_hex(&key);
+    let object = serde_json::json!({
+        "key": key, "principal": principal, "scope_hash": scope, "idempotency_key": caller_key,
+        "payload_hash": payload_hash, "result_json": result_json, "created_at": created_at,
+    });
+    Ok(hosted_record(
+        "hosted_remember_replay",
+        &id,
+        object.as_object().expect("literal object").clone(),
+    ))
+}
+
+fn archive_hosted_row(family: &str, row: &D1Row) -> LogicalRecord {
+    let source_row: Map<String, Value> = row
+        .values
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_json()))
+        .collect();
+    let id =
+        lantern_mcp_core::sha256_hex(&format!("{family}:{}", Value::Object(source_row.clone())));
+    let object = Map::from_iter([
+        ("family".to_owned(), family.into()),
+        ("source_row".to_owned(), Value::Object(source_row)),
+    ]);
+    hosted_record("hosted_history", &id, object).record
+}
+
+fn is_known_history_row(family: &str, row: &D1Row) -> bool {
+    let shape: &[&str] = match family {
+        "belief_revision" => &[
+            "id",
+            "belief_id",
+            "from_updated_at",
+            "payload",
+            "created_at",
+        ],
+        "mutation_receipt" => &[
+            "receipt_id",
+            "envelope_version",
+            "principal",
+            "scope_hash",
+            "payload_hash",
+            "staged",
+            "accepted_at",
+        ],
+        "access_idempotency" => &[
+            "key",
+            "principal",
+            "request_kind",
+            "payload_hash",
+            "result_json",
+            "created_at",
+        ],
+        "source_alias" => &["scope_hash", "alias_norm", "source_id", "created_at"],
+        _ => return false,
+    };
+    shape.iter().all(|name| row.values.contains_key(*name))
 }
 
 struct RowOutcome {
@@ -753,6 +1010,27 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
             "revoked_at",
         ],
         "access_grant" => &["principal", "scope_json", "can_read", "can_write"],
+        "hosted_note" => &[
+            "id",
+            "scope_hash",
+            "content",
+            "kind",
+            "salience",
+            "archived",
+            "payload",
+            "created_at",
+            "source_id",
+            "actor",
+        ],
+        "hosted_remember_replay" => &[
+            "key",
+            "principal",
+            "scope_hash",
+            "idempotency_key",
+            "payload_hash",
+            "result_json",
+            "created_at",
+        ],
         _ => &[],
     }
 }

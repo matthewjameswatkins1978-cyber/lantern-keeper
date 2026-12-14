@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Duration};
 use surrealdb::{
     Surreal,
     engine::any::{self, Any},
-    opt::{Config, auth::Root},
+    opt::{
+        Config,
+        auth::{Database, Root},
+    },
 };
 use thiserror::Error;
 use tokio::time::timeout;
@@ -56,7 +59,7 @@ impl SurrealStore {
             username: config.username.clone(),
             password: config.password.clone(),
         };
-        let connection_config = if config.username.is_empty() && config.password.is_empty() {
+        let connection_config = if config.username.is_empty() || config.auth_level == "database" {
             Config::new()
         } else {
             Config::new().user(root.clone())
@@ -93,12 +96,19 @@ impl SurrealStore {
                 source: Box::new(source),
             })?;
 
-        if !config.uses_embedded_surrealkv()
-            && (!config.username.is_empty() || !config.password.is_empty())
-        {
-            db.signin(root)
+        if !config.uses_embedded_surrealkv() && !config.username.is_empty() {
+            let authenticated = if config.auth_level == "database" {
+                db.signin(Database {
+                    namespace: config.namespace.clone(),
+                    database: config.database.clone(),
+                    username: config.username.clone(),
+                    password: config.password.clone(),
+                })
                 .await
-                .map_err(|error| StoreError::Authenticate(Box::new(error)))?;
+            } else {
+                db.signin(root).await
+            };
+            authenticated.map_err(|error| StoreError::Authenticate(Box::new(error)))?;
         }
 
         db.use_ns(&config.namespace)
@@ -121,6 +131,7 @@ impl SurrealStore {
         timeout(Duration::from_secs(2), self.db.query("RETURN true;"))
             .await
             .map_err(|_| StoreError::HealthTimeout)?
+            .and_then(|response| response.check())
             .map(|_| ())
             .map_err(|error| StoreError::Health(Box::new(error)))
     }

@@ -21,6 +21,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 mod bridge_github;
+mod hosted_mcp;
 mod mcp;
 mod mcp_http;
 mod trust_console;
@@ -854,10 +855,53 @@ async fn serve() -> anyhow::Result<()> {
         info!("Local M6 Trust Console enabled at /console");
     }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("Lighting server failed")?;
+    let hosted_port = match env::var("LIGHTING_HOSTED_MCP_PORT") {
+        Ok(port) => Some(
+            port.parse::<u16>()
+                .context("invalid LIGHTING_HOSTED_MCP_PORT")?,
+        ),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("invalid LIGHTING_HOSTED_MCP_PORT"),
+    };
+    if let Some(port) = hosted_port {
+        if port == 0
+            || public_demo
+            || identity_mode != lighting_service::identity::IdentityMode::Require
+        {
+            bail!("hosted MCP requires a nonzero port and private service in require-auth mode");
+        }
+        let hosted_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .context("failed to bind the private hosted MCP listener")?;
+        let hosted = hosted_mcp::router(store).await?;
+        info!(%port, "Hosted MCP qualification listener enabled on loopback");
+        let (stop, mut hosted_stop) = tokio::sync::watch::channel(false);
+        let native_stop = async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+        };
+        let hosted_stop = async move {
+            let _ = hosted_stop.wait_for(|stopping| *stopping).await;
+        };
+        tokio::try_join!(
+            async {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(native_stop)
+                    .await
+            },
+            async {
+                axum::serve(hosted_listener, hosted)
+                    .with_graceful_shutdown(hosted_stop)
+                    .await
+            },
+        )
+        .context("Lighting servers failed")?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("Lighting server failed")?;
+    }
 
     Ok(())
 }

@@ -10,6 +10,7 @@ pub mod connection;
 pub mod envelope_native;
 pub mod epistemic_store;
 pub mod export;
+pub mod hosted_notes;
 pub mod identity_store;
 pub mod invalidation_bridge;
 pub mod knockknock_store;

@@ -101,6 +101,87 @@ fn flushes(report: &lighting_migrate::ConversionReport) {
     }
 }
 
+#[test]
+fn hosted_notes_preserve_exact_scope_and_replay_without_inventing_holders() {
+    let scope = lighting_core::Scope::from([("project".to_owned(), "fictional".to_owned())]);
+    let scope_hash = lighting_core::scope_hash(&scope);
+    let principal = "fixture-agent";
+    let caller_key = "note-1";
+    let key = lighting_store_d1::idempotency_composite_key(principal, &scope_hash, caller_key);
+    let body = "A fictional note: O'Brien\r\n雪";
+    let content_hash = lantern_mcp_core::sha256_hex(body);
+    let source_id = &content_hash[..32];
+    let envelope = lighting_store_d1::WRITE_ENVELOPE_VERSION;
+    let payload_hash = lantern_mcp_core::remember_payload_hash(envelope, &key, &content_hash);
+    let memory_id = lantern_mcp_core::deterministic_id("memory", &key, &payload_hash);
+    let receipt_id = lantern_mcp_core::deterministic_id("receipt", &key, &payload_hash);
+    let at = "2026-12-14T00:00:00.000000000Z";
+    let result = serde_json::json!({
+        "receipt_id": receipt_id, "source_id": source_id, "memory_id": memory_id,
+        "envelope_version": envelope, "accepted_at": at, "scope_hash": scope_hash, "replayed": false,
+    }).to_string();
+    let sql_body = body.replace('\'', "''");
+    let source_and_notes = format!(
+        "INSERT INTO source (id,kind,title,content,fingerprint,created_at) VALUES ('{source_id}','note','fixture','{sql_body}','{content_hash}','{at}');
+        INSERT INTO memory_item (id,scope_hash,content,kind,salience,archived,payload,created_at,source_id,actor) VALUES
+        ('{memory_id}','{scope_hash}','{sql_body}','note',0,0,'{sql_body}','{at}','{source_id}','{principal}'),
+        ('seed-fixture','{scope_hash}','{sql_body}','note',0,0,'{sql_body}','{at}','{source_id}','import:hosted-seed-sql-v1');"
+    );
+    let replay_sql = format!(
+        "INSERT INTO remember_idempotency (key,principal,scope_hash,idempotency_key,payload_hash,result_json,created_at)
+         VALUES ('{key}','{principal}','{scope_hash}','{caller_key}','{payload_hash}','{result}','{at}');"
+    );
+    let input = format!("{source_and_notes}\n{replay_sql}");
+    let outcome = convert_d1_export(&parse_d1_export(&input).unwrap());
+    assert!(outcome.is_complete(), "{:?}", outcome.report);
+    for (record_id, actor) in [
+        (format!("hosted_note:{memory_id}"), principal),
+        (
+            "hosted_note:`seed-fixture`".to_owned(),
+            "import:hosted-seed-sql-v1",
+        ),
+    ] {
+        let note = outcome
+            .records
+            .iter()
+            .find(|r| r.record["id"] == record_id)
+            .unwrap();
+        assert_eq!(note.record["content"], body);
+        assert_eq!(note.record["payload"], body);
+        assert_eq!(note.record["scope_hash"], scope_hash);
+        assert_eq!(note.record["source_id"], source_id);
+        assert_eq!(note.record["actor"], actor);
+        assert!(note.record.get("holder_actor_id").is_none());
+    }
+    let replay = outcome
+        .records
+        .iter()
+        .find(|r| r.table == "hosted_remember_replay")
+        .unwrap();
+    assert_eq!(replay.record["key"], key);
+    assert_eq!(replay.record["payload_hash"], payload_hash);
+    assert_eq!(replay.record["result_json"], result);
+
+    let bad_replay = replay_sql.replace(&payload_hash, &"0".repeat(64));
+    let refused =
+        convert_d1_export(&parse_d1_export(&format!("{source_and_notes}\n{bad_replay}")).unwrap());
+    assert!(!refused.is_complete());
+    assert_eq!(family(&refused, "remember_idempotency").rows_archived, 1);
+    assert!(
+        refused
+            .records
+            .iter()
+            .all(|r| r.table != "hosted_remember_replay")
+    );
+
+    let bogus_scope = input.replace(&scope_hash, "unbound");
+    let refused = convert_d1_export(&parse_d1_export(&bogus_scope).unwrap());
+    assert_eq!(
+        family(&refused, "memory_item").refused["noncanonical_hosted_scope_hash"],
+        2
+    );
+}
+
 #[tokio::test]
 async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::error::Error>> {
     let sql = tokio::fs::read_to_string(fixture()).await?;
@@ -148,24 +229,31 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         claims.refused
     );
 
-    // belief_revision is declared INCOMPATIBLE rather than refused: native BeliefRevision
+    // belief_revision is archived rather than asserted as native history: BeliefRevision
     // requires trace_id and transition_type that the hosted row does not carry, and
     // synthesising either would fabricate provenance.
     let revisions = family(&outcome, "belief_revision");
     assert_eq!(revisions.rows_converted, 0);
     assert!(
-        matches!(revisions.disposition, Disposition::Incompatible { .. }),
-        "belief_revision must be declared incompatible, got {:?}",
+        matches!(revisions.disposition, Disposition::Archived { .. }),
+        "belief_revision must be archived, got {:?}",
         revisions.disposition
     );
 
-    // Four families have no native home and are named, with counts.
-    for (d1_table, rows) in [
-        ("remember_idempotency", 1),
-        ("mutation_receipt", 1),
-        ("access_idempotency", 1),
-        ("source_alias", 1),
-    ] {
+    assert_eq!(revisions.rows_archived, 2);
+    let legacy_receipt = family(&outcome, "mutation_receipt");
+    assert!(matches!(
+        legacy_receipt.disposition,
+        Disposition::Archived { .. }
+    ));
+    assert_eq!(legacy_receipt.rows_archived, 1);
+    let unprovable_replay = family(&outcome, "remember_idempotency");
+    assert_eq!(unprovable_replay.rows_archived, 1);
+    assert_eq!(
+        unprovable_replay.refused["noncanonical_hosted_scope_hash"],
+        1
+    );
+    for (d1_table, rows) in [("access_idempotency", 1), ("source_alias", 1)] {
         let entry = family(&outcome, d1_table);
         assert!(
             matches!(entry.disposition, Disposition::Incompatible { .. }),
@@ -188,6 +276,8 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         outcome.report.rows_converted
             + outcome.report.rows_refused
             + outcome.report.rows_incompatible
+            + revisions.rows_archived
+            + legacy_receipt.rows_archived
             + family(&outcome, "schema_meta").rows_read
     );
 

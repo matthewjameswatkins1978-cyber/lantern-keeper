@@ -227,19 +227,19 @@ fn h3_incompatible_does_not_block_complete() {
         outcome.report.rows_converted,
         outcome.report.rows_read
     );
-    // TRANSFORM HEAD (4d8a5678): claims/beliefs/memory convert; belief_revision
-    // is the declared permanent incompatible gap; nothing is refused; the six
-    // incompatible rows still block --require-complete.
+    // History is archived. The synthetic legacy replay lacks canonical scope proof,
+    // and the synthetic alias and access replay still block full conversion.
     assert!(
         !outcome.is_complete(),
         "incompatible families must block --require-complete"
     );
     assert_eq!(
-        outcome.report.rows_incompatible, 6,
+        outcome.report.rows_incompatible, 2,
         "{:?}",
         outcome.report.families
     );
-    assert_eq!(outcome.report.rows_refused, 0);
+    assert_eq!(outcome.report.rows_refused, 1);
+    assert_eq!(outcome.report.rows_archived, 6);
     assert_eq!(outcome.report.rows_converted, 16);
 }
 
@@ -252,12 +252,13 @@ fn a2_refused_family_smuggling_attempts() {
     let outcome = convert(sql);
     let entry = family(&outcome, "mutation_receipt");
     assert!(
-        matches!(entry.disposition, Disposition::Incompatible { .. }),
+        matches!(entry.disposition, Disposition::Archived { .. }),
         "{:?}",
         entry.disposition
     );
     assert_eq!(entry.rows_read, 1);
     assert_eq!(entry.rows_converted, 0);
+    assert_eq!(entry.refused["unrecognised_history_layout"], 1);
     assert!(
         outcome.records.is_empty(),
         "A2(i): receipt row must never become a record"
@@ -724,9 +725,9 @@ async fn f1_native_read_decodeability_matrix() -> Result<(), Box<dyn std::error:
     assert!(
         matches!(
             family(&outcome, "belief_revision").disposition,
-            lighting_migrate::Disposition::Incompatible { .. }
+            lighting_migrate::Disposition::Archived { .. }
         ),
-        "belief_revision stays the declared permanent gap"
+        "belief_revision stays distinct from native provenance"
     );
     eprintln!(
         "F1 belief family warnings (consumed_columns lag probe): {:?}",
