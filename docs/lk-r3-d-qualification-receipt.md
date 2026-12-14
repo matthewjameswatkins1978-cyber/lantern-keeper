@@ -189,3 +189,104 @@ the executable seam test and the bootstrap fix; this branch additionally
 carries the generator commit `fe99754`, not yet in integration. Remaining
 gates: merge decisions (Lucy), PR #59 vs #58 supersession (peer's call to
 Lucy), and the monotone-bootstrap product finding.
+
+---
+
+## LK-R3-CLOUD-READINESS-001 — SurrealDB Cloud target readiness (read-only inspection)
+
+**Status: BLOCKED — no isolated authorised test instance confirmed and no
+read-only control-plane access from this host. Nothing was provisioned, no
+cloud target was written, no token was read or printed, and no proof is
+claimed about a real instance.** · Date: 2026-12-14 · Lane:
+LK-R3-CLOUD-READINESS-001 (attempt 1) · Baseline: `e51feb38` (PR #59 head) ·
+Commission: Lucy · Issue: #61.
+
+The owner's native-first directive (#61 comments, 13 Dec) is applied here:
+capabilities come from official target documentation first; target-side
+verification is explicitly pending access. No provisioning, spend, production
+write, live grant or deployment was performed or authorised by this
+inspection.
+
+### What is PROVEN from this host (checked, not assumed)
+
+| Fact | Evidence |
+| --- | --- |
+| No cloud CLI path exists locally | `surreal.exe` 3.3.0 (`%LOCALAPPDATA%\surrealdb`) AND pinned 4.0.1 (`D:\AgentTools\bin\surreal-4.0.1\surreal.exe`, prints `4.0.1 for windows on x86_64`) both reject `cloud` as an unrecognized subcommand |
+| No control-plane credentials or profile | `SURREALDB_URL` / `SURREAL_USER` unset; no `~/.surrealdb`, `%APPDATA%\surreal` or profile material (binary directory only). Names checked only — no value was read or printed |
+| No instance is referenced anywhere accessible | no `surrealdb.cloud` endpoint, instance id/slug or plan in repo docs/scripts/config, in any of the ~90 local LK worktrees (`git worktree list`), or in issues/PRs (`gh search`) — the only hits are the official doc URLs inside #61 |
+| LK "cloud" production is a different system | #45 LK-REL-030 covers the Cloudflare Worker/D1 hosted-3 release (wrangler); its gates do not transfer to SurrealDB Cloud |
+| Local qualification is explicitly local | this receipt's header: "LOCAL SERVER QUALIFICATION. The deployment gate (real cloud …) remains explicitly OPEN and unclaimed"; local pinned server is SurrealDB 4.0.1 and `Cargo.toml` pins `surrealdb = "=4.0.1"` |
+| Tooling gap blocks us even with future credentials | official `surreal cloud` docs are `surrealdb_version: 4.x`, yet neither host binary implements the subcommand — this host cannot query the control plane today |
+
+### Capability matrix — DOCUMENTED (official refs), NOT target-verified
+
+Sources: `surrealdb.com/docs/reference/cli/guides/cloud/instances` (last
+modified 2026-11-19) and `surrealdb.com/docs/operate/instances/monitoring`
+(2026-12-07), both cited in #61. Every row must be confirmed against the
+actual instance once access exists.
+
+| Area | Earth (serverless) | Dedicated (Start = 1 node / Scale = 3+ nodes) |
+| --- | --- | --- |
+| Instance / version | residency + location-hint + cells; always platform-latest | region, `--type`, chosen `--version`, storage GB, node count |
+| Connection / auth | `instance endpoint`; guest access via capabilities `--allow-guests`/`--deny-guests` | same, plus `--access-type public\|private\|dual`; database tokens via `instance token` (refuses to print to a terminal) and `instance jwks` |
+| Namespace / database | required by `instance sql/import/export` (both kinds) | same |
+| Backup / restore | none — backup commands refuse an Earth instance | native snapshots: `backup list/create/policy get/set` (tier retention and ≤24h frequency by plan); restore = new instance `--restore-from <instance>/<snapshot>` |
+| Metrics / usage | usage counters only (request units, active time, requests, records read/written, storage); `metrics`/`logs` refuse | native `metrics` (free-form series, e.g. cpu/memory/disk; hour→month windows), `logs` (level/source/message filters, bounded retention), `status` (phase + restorable snapshots) |
+| Isolation / write-fence | immutable residency, network policy (allow/deny CIDRs), capabilities (scripting, net, guests, functions, RPC) | `--access-type` public/private/dual plus capabilities (no CIDR network policy) |
+| Observability limits | — | server-side observability (slow-query, OTLP, Prometheus `/metrics`) is NOT configurable on Cloud and instance audit logs are not yet available (monitoring doc) — matching the owner's "do not assume availability" note |
+| Preflight catalogues | `cloud catalog residencies` | `catalog regions/instance-types/instance-versions/storage-types` plus `org plans` (the one to trust before a dedicated deploy) |
+
+### Proven vs assumed ledger
+
+- **Proven on this host:** the absence/tooling facts above; the local
+  4.0.1 embedded-vs-remote measurements and integrity suites recorded earlier
+  in this receipt.
+- **Documented only, not yet true of any target:** every matrix row above.
+- **Assumed-from-local and NOT transferable:** connect/write/read/search
+  timings, export/restore throughput and embedded-vs-remote ratios — local
+  single-host numbers; cloud plan/network realities differ and must be
+  re-measured under #61's baseline gate before any comparison.
+
+### Cutover rehearsal / rollback checklist (for the authorised run, later)
+
+1. **Preconditions (all required):** owner decides instance kind / plan /
+   region / version (spend decision); operator installs a cloud-capable
+   `surreal` CLI, signs in to a named org with a READ-ONLY role; an isolated
+   test instance id is confirmed or explicitly commissioned; backup policy
+   set; source export prepared with record count and `export_hash`; #61
+   baseline inventory started with sampling periods recorded.
+2. **Read-only baseline phase first:** target receives only SELECT /
+   EXPLAIN FULL diagnostics and native metrics reads — no writes until
+   scoped-identity verification passes.
+3. **Scoped identity verification:** grant/scope parity — permitted read
+   with exact readback, denied cross-scope, revoked/non-steward refusal,
+   replay/CAS/no-partial-change (reuse the identity_boundary suite shape
+   against the target's access controls).
+4. **Counts and hash:** record source count + `export_hash` before any
+   transfer; verify target import by count and hash equality (export/restore
+   suite semantics).
+5. **Latency/usage sampling:** native windows only (dashboard/metrics
+   ranges, `instance usage`) plus one request-boundary aggregate for gaps
+   (end-to-end latency, payload bytes, retries) per #61 — no duplicated
+   polling or parallel ledgers.
+6. **Rollback triggers (any one):** count/hash mismatch; scope-parity
+   failure; sustained error or latency above the pre-cutover baseline;
+   quota/cost signal; backup older than the agreed RPO.
+7. **Rollback action:** the old host keeps serving unchanged; the target is
+   left untouched or paused for inspection; no traffic shift occurs until
+   every gate passes.
+8. **Evidence refs:** this section, issue #61, the two official docs above,
+   and the local R3-D receipt in this file.
+9. **Human decisions / access required:** (a) instance kind/plan/region/
+   version approval (spend); (b) operator-run cloud CLI install, sign-in,
+   org selection and read-only role grant (credential provisioning is
+   operator-only; no token is ever handled by this lane); (c) explicit
+   confirmation whether an isolated test instance already exists; (d)
+   traffic-shift authorisation after all gates pass.
+
+### Gate verdict
+
+**CLOUD READINESS: BLOCKED — the real target cannot be verified from this
+host.** The inspection packet is complete and reproducible; no target claim
+is made. The gate unblocks when (a), (b) and (c) are supplied; provisioning
+remains out of scope for this issue by its own terms.
