@@ -269,6 +269,16 @@ below; binary = target/release/lighting.exe from this branch):
    states included), bridge claim returns `Existing`, and the replay obeys
    `created == 0 AND skipped == 11 AND verified == true`.
 
+Reviewer-accepted fixture deviation (recorded at his request): the roundtrip
+uses an inline in-process builder with `Utc::now()` timestamps rather than
+the committed deterministic generator. Correct here — this test asserts state
+fidelity, not cross-run byte-identity, and no assertion depends on
+determinism (no `export_hash` equality across runs). The doctrine boundary
+stays clean: the committed generator (the r3d paired fixture) is where
+byte-reproducibility is load-bearing; an inline builder is fine where it is
+not asserted. Any future roundtrip that asserts regeneration reproducibility
+MUST use the committed generator.
+
 Also landed and verified by the tests above: the restore path now runs the
 FULL canonical chain (bridge_intent + identity — identity V13 is the sole
 access-plane DDL owner, confirmed against authority V10), the input is
