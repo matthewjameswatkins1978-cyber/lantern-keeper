@@ -30,8 +30,9 @@ pub use connection::{StoreError, SurrealStore};
 pub use envelope_native::{NATIVE_PARTIAL_COMMIT_RISK, NativeStagedEnvelopeWriter};
 pub use epistemic_store::{SurrealEpistemicError, SurrealEpistemicRepository};
 pub use export::{
-    CHANGE_REPORT_LIMIT, ChangeSet, ExportError, ExportSummary, RestoreSummary,
-    RestoreVerification, SnapshotDescriptor, describe_snapshot, diff_snapshots, record_in_snapshot,
+    CHANGE_REPORT_LIMIT, ChangeSet, ExportError, ExportSummary, RESTORE_BATCH_RECORDS,
+    RestoreBatchProgress, RestoreSummary, RestoreVerification, SnapshotDescriptor,
+    describe_snapshot, diff_snapshots, record_in_snapshot,
 };
 pub use identity_store::{SurrealIdentityError, SurrealIdentityRepository, identity_record_key};
 pub use ledger_store::SurrealLedgerRepository;
