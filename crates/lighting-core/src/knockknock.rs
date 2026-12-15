@@ -316,6 +316,8 @@ pub struct JoinRequest {
     pub identity_key: String,
     pub channel: VerifiedChannel,
     pub requested_grants: Vec<ScopeGrant>,
+    pub approved_grants: Option<Vec<ScopeGrant>>,
+    pub machine_proof_expires_at: Option<i64>,
     /// Reference to the broker-prepared credential, never the credential itself.
     pub binding_ref: String,
     pub state: JoinState,
@@ -374,6 +376,8 @@ impl JoinRequest {
             identity_key: recipient.identity_key(),
             channel: recipient.channel(),
             requested_grants,
+            approved_grants: None,
+            machine_proof_expires_at: None,
             binding_ref,
             state: JoinState::Pending,
             principal: None,
@@ -389,7 +393,9 @@ impl JoinRequest {
     /// Effective authority. Empty until approved — this is the whole point of the pending state.
     pub fn effective_grants(&self) -> &[ScopeGrant] {
         if self.state == JoinState::Approved {
-            &self.requested_grants
+            self.approved_grants
+                .as_deref()
+                .unwrap_or(&self.requested_grants)
         } else {
             &[]
         }
@@ -480,7 +486,7 @@ impl JoinRequest {
                         });
                     }
                 }
-                self.requested_grants = grants;
+                self.approved_grants = Some(grants);
                 self.state = JoinState::Approved;
                 self.decided_by = Some(decided_by);
                 self.decided_at = Some(now);

@@ -21,14 +21,14 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
-use lighting_core::identity::{AccessPrincipal, PrincipalRole, ScopeGrant};
-use lighting_core::knockknock::{JoinRequest, resume_verdict};
+use lighting_core::identity::{AccessPrincipal, PrincipalRole, ScopeGrant, credential_fingerprint};
+use lighting_core::knockknock::{JoinRequest, VerifiedChannel, VerifiedRecipient, resume_verdict};
 use lighting_core::{PrincipalId, Scope};
-use lighting_store_surreal::knockknock_store::JoinStoreError;
+use lighting_store_surreal::knockknock_store::{JoinStoreError, MachineBinding};
 use serde_json::{Map, Value};
 
 use crate::identity::{AuthFailure, IdentityService, caller_from_headers};
-use crate::join_facade::{DecisionAuthority, JoinRefusal};
+use crate::join_facade::{DecisionAuthority, JoinRefusal, approve_machine_join};
 use crate::state::AppState;
 
 type ApiResult = (StatusCode, Json<Value>);
@@ -42,6 +42,19 @@ fn error(status: StatusCode, code: &str, message: &str) -> ApiResult {
 
 fn store_error(failure: JoinStoreError) -> ApiResult {
     match &failure {
+        JoinStoreError::BindingUnverified => refusal_error(JoinRefusal::BindingUnverified),
+        JoinStoreError::BindingConflict => error(
+            StatusCode::CONFLICT,
+            "join_binding_conflict",
+            "proof or fingerprint already reserved",
+        ),
+        JoinStoreError::Domain(
+            lighting_core::knockknock::KnockknockError::OutsideStewardCeiling { .. },
+        ) => error(
+            StatusCode::FORBIDDEN,
+            "join_outside_ceiling",
+            "approval exceeds the attested request",
+        ),
         JoinStoreError::NotFound { request } => error(
             StatusCode::NOT_FOUND,
             "join_not_found",
@@ -72,10 +85,15 @@ fn store_error(failure: JoinStoreError) -> ApiResult {
             "join_not_pending",
             &format!("join is {}, not pending", state.as_str()),
         ),
-        other => error(
+        JoinStoreError::Domain(_) => error(
+            StatusCode::BAD_REQUEST,
+            "join_request_invalid",
+            "invalid or expired join intent",
+        ),
+        _ => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "join_store_unavailable",
-            &format!("join store failure: {other}"),
+            "join store unavailable",
         ),
     }
 }
@@ -236,6 +254,16 @@ fn parse_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, ApiResult> {
                 "each grant must be an object",
             )
         })?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "scope" | "can_read" | "can_write"))
+        {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "join_request_invalid",
+                "unknown grant field",
+            ));
+        }
         let scope_value = object.get("scope").ok_or_else(|| {
             error(
                 StatusCode::BAD_REQUEST,
@@ -304,6 +332,7 @@ fn join_json(join: &JoinRequest) -> Value {
             "scope": g.scope, "can_read": g.can_read, "can_write": g.can_write,
         })).collect::<Vec<_>>(),
         "binding_ref": join.binding_ref,
+        "machine_proof_expires_at": join.machine_proof_expires_at,
         "created_at": join.created_at,
         "expires_at": join.expires_at,
         "revision": join.revision,
@@ -353,6 +382,150 @@ pub async fn open_join(
         return refusal_error(refusal);
     }
     refusal_error(JoinRefusal::BindingUnverified)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineEnrollment {
+    request_id: String,
+    label: String,
+    subject: String,
+    proof_id: String,
+    credential_fingerprint: String,
+    proof_expires_at: i64,
+    requested_grants: Value,
+}
+
+fn stable_machine_key(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+/// Machine-only ingress. The broker must obtain the stable subject from its host
+/// and compute the fingerprint from the bearer it has already stored in its vault.
+pub async fn enroll_machine_recipient(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<MachineEnrollment>,
+) -> ApiResult {
+    let caller = match load_caller(&state, &headers).await {
+        Ok(caller) => caller,
+        Err(failure) => return failure,
+    };
+    let authority = DecisionAuthority::new(&caller.principal, &caller.grants);
+    if let Err(refusal) = authority.may_enrol(&[]) {
+        return refusal_error(refusal);
+    }
+    let now = now_secs();
+    if !stable_machine_key(&input.request_id)
+        || !stable_machine_key(&input.subject)
+        || !stable_machine_key(&input.proof_id)
+        || input.label.trim().is_empty()
+        || input.label.len() > 128
+        || input.label.chars().any(char::is_control)
+        || input.credential_fingerprint.len() != 64
+        || !input
+            .credential_fingerprint
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || input.proof_expires_at > now + 600
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "join_request_invalid",
+            "invalid machine enrollment intent",
+        );
+    }
+    let mut requested = match parse_grants(Some(&input.requested_grants)) {
+        Ok(grants) => grants,
+        Err(failure) => return failure,
+    };
+    if requested.is_empty()
+        || requested
+            .iter()
+            .any(|grant| grant.scope.is_empty() || (!grant.can_read && !grant.can_write))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "join_request_invalid",
+            "enrollment requires nonempty exact grants",
+        );
+    }
+    if let Err(refusal) = authority.may_enrol(&requested) {
+        return refusal_error(refusal);
+    }
+    requested.sort_by(|a, b| a.scope.cmp(&b.scope));
+    let issuer = caller.principal.id.to_string();
+    let recipient =
+        match VerifiedRecipient::new(&issuer, &input.subject, VerifiedChannel::EnrollerMachine) {
+            Ok(recipient) => recipient,
+            Err(_) => return refusal_error(JoinRefusal::BindingUnverified),
+        };
+    let request = match JoinRequest::open(
+        &input.request_id,
+        input.label.trim(),
+        &recipient,
+        requested,
+        &input.proof_id,
+        now,
+    ) {
+        Ok(request) => request,
+        Err(failure) => return store_error(failure.into()),
+    };
+    let binding = MachineBinding {
+        issuer,
+        proof_id: input.proof_id,
+        fingerprint: input.credential_fingerprint,
+        expires_at: input.proof_expires_at,
+    };
+    let intent = serde_json::json!([
+        request.request_id,
+        request.identity_key,
+        request.label,
+        request.requested_grants,
+        binding,
+    ]);
+    let intent_hash =
+        credential_fingerprint(&intent.to_string()).expect("serialized intent is nonblank");
+    let repo = match join_repo(&state) {
+        Ok(repo) => repo,
+        Err(failure) => return failure,
+    };
+    if let Err(failure) = repo.expire_due(now).await {
+        return store_error(failure);
+    }
+    match repo.request(&request.request_id).await {
+        Ok(None) => {
+            if binding.expires_at <= now {
+                return refusal_error(JoinRefusal::BindingUnverified);
+            }
+            match caller
+                .identity
+                .repository()
+                .credential(&binding.fingerprint)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => return store_error(JoinStoreError::BindingConflict),
+                Err(_) => return refusal_error(JoinRefusal::IdentityUnavailable),
+            }
+        }
+        Ok(Some(_)) => {}
+        Err(failure) => return store_error(failure),
+    }
+    if let Err(failure) = repo.open_machine(&request, &intent_hash, &binding).await {
+        return store_error(failure);
+    }
+    match repo.request(&request.request_id).await {
+        Ok(Some((_, stored))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"join": join_json(&stored)})),
+        ),
+        Ok(None) => refusal_error(JoinRefusal::IdentityUnavailable),
+        Err(failure) => store_error(failure),
+    }
 }
 
 pub async fn get_join(
@@ -532,7 +705,36 @@ pub async fn decide_join(
             if let Err(refusal) = authority.may_decide(&grants) {
                 return refusal_error(refusal);
             }
-            refusal_error(JoinRefusal::BindingUnverified)
+            if object.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "decision" | "expected_revision" | "idempotency_key" | "grants"
+                )
+            }) {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "join_request_invalid",
+                    "unknown approval field",
+                );
+            }
+            let key = match required_text(&object, "idempotency_key") {
+                Ok(key) => key,
+                Err(failure) => return failure,
+            };
+            match approve_machine_join(
+                caller.identity.repository(),
+                repo,
+                &stored,
+                expected_revision,
+                &key,
+                &actor,
+                grants,
+            )
+            .await
+            {
+                Ok(receipt) => (StatusCode::OK, Json(receipt)),
+                Err(failure) => store_error(failure),
+            }
         }
         "deny" => {
             let reason = match required_text(&object, "reason") {

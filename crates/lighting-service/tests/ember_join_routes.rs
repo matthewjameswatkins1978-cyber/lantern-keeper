@@ -300,7 +300,7 @@ async fn j1_ordinary_cannot_decide_and_unverified_binding_cannot_provision()
     assert_eq!(status, StatusCode::FORBIDDEN, "enroller decide: {body}");
     assert_eq!(code(&body), "join_not_administrator");
 
-    // A well-formed digest cannot establish proof, even for a steward.
+    // A legacy pending row cannot be approved, even by a steward.
     let (status, body) = call(
         &harness,
         "POST",
@@ -309,7 +309,6 @@ async fn j1_ordinary_cannot_decide_and_unverified_binding_cannot_provision()
             "decision": "approve",
             "expected_revision": 0,
             "idempotency_key": "j1-stew",
-            "binding_digest": digest("bearer-muse-1"),
         })),
         Some(&bearer("join-steward-secret")),
     )
@@ -574,5 +573,260 @@ async fn j4_enroller_needs_verified_binding_and_denied_slot_releases()
     assert_eq!(code(&body), "join_not_found");
 
     let _ = std::fs::remove_dir_all(&harness._path);
+    Ok(())
+}
+
+fn machine_intent(request: &str, subject: &str, proof: &str, secret: &str) -> Value {
+    serde_json::json!({
+        "request_id": request, "subject": subject, "proof_id": proof, "label": "Synthetic recipient",
+        "credential_fingerprint": digest(secret), "proof_expires_at": Utc::now().timestamp() + 120,
+        "requested_grants": [{"scope": lantern(), "can_read": true, "can_write": true}]
+    })
+}
+
+#[tokio::test]
+async fn machine_attestation_delivers_one_scoped_bearer() -> Result<(), Box<dyn std::error::Error>>
+{
+    let harness = harness("machine-pairing").await?;
+    let secret = "synthetic-pairing-bearer-0123456789abcdef";
+    let agent = bearer(secret);
+    let machine = bearer("join-enroller-secret");
+    let steward = bearer("join-steward-secret");
+    let machine_uri = "/api/v1/machine-enrollment";
+    let decide_uri = "/api/v1/joins/req-machine/decide";
+    let intent = machine_intent("req-machine", "agents:stable-muse", "proof-machine", secret);
+    let approval = serde_json::json!({
+        "decision": "approve", "expected_revision": 0, "idempotency_key": "machine-approve"
+    });
+
+    for caller in [
+        "join-ordinary-secret",
+        "join-steward-secret",
+        "join-owner-secret",
+    ] {
+        let (status, body) = call(
+            &harness,
+            "POST",
+            machine_uri,
+            Some(intent.clone()),
+            Some(&bearer(caller)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(harness.joins.request("req-machine").await?.is_none());
+    }
+    let mut wrong_scope = intent.clone();
+    wrong_scope["requested_grants"][0]["scope"] = serde_json::json!({"workshop": "elsewhere"});
+    let (status, body) = call(
+        &harness,
+        "POST",
+        machine_uri,
+        Some(wrong_scope),
+        Some(&machine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let mut expired = intent.clone();
+    expired["proof_expires_at"] = Utc::now().timestamp().into();
+    let (status, body) = call(&harness, "POST", machine_uri, Some(expired), Some(&machine)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(harness.joins.request("req-machine").await?.is_none());
+
+    let (status, body) = call(
+        &harness,
+        "POST",
+        machine_uri,
+        Some(intent.clone()),
+        Some(&machine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["join"]["state"], "pending");
+    assert!(body["join"]["principal"].is_null());
+    assert!(!body.to_string().contains(&digest(secret)));
+    assert!(harness.identity.authenticate(secret).await.is_err());
+
+    for (field, value) in [
+        ("subject", Value::from("agents:someone-else")),
+        (
+            "credential_fingerprint",
+            Value::from(digest("synthetic-wrong-recipient-bearer")),
+        ),
+        ("request_id", Value::from("req-proof-replay")),
+    ] {
+        let mut changed = intent.clone();
+        changed[field] = value;
+        let (status, body) =
+            call(&harness, "POST", machine_uri, Some(changed), Some(&machine)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{field}: {body}");
+    }
+    let mut transplanted = intent.clone();
+    transplanted["request_id"] = "req-transplant".into();
+    transplanted["subject"] = "agents:someone-else".into();
+    transplanted["credential_fingerprint"] = digest("synthetic-unused-transplant-bearer").into();
+    let (status, body) = call(
+        &harness,
+        "POST",
+        machine_uri,
+        Some(transplanted),
+        Some(&machine),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(harness.joins.request("req-transplant").await?.is_none());
+    let mut override_digest = approval.clone();
+    override_digest["binding_digest"] = digest("synthetic-wrong-recipient-bearer").into();
+    let (status, body) = call(
+        &harness,
+        "POST",
+        decide_uri,
+        Some(override_digest),
+        Some(&steward),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let enroller_id = PrincipalId::new("enroller")?;
+    harness
+        .identity
+        .set_grant(&enroller_id, &ScopeGrant::new(lantern(), true, false)?)
+        .await?;
+    let (status, body) = call(
+        &harness,
+        "POST",
+        decide_uri,
+        Some(approval.clone()),
+        Some(&steward),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(harness.identity.authenticate(secret).await.is_err());
+    harness
+        .identity
+        .set_grant(&enroller_id, &ScopeGrant::new(lantern(), true, true)?)
+        .await?;
+
+    let mut second_approval = approval.clone();
+    second_approval["idempotency_key"] = "machine-approve-race".into();
+    let (first, second) = tokio::join!(
+        call(
+            &harness,
+            "POST",
+            decide_uri,
+            Some(approval.clone()),
+            Some(&steward)
+        ),
+        call(
+            &harness,
+            "POST",
+            decide_uri,
+            Some(second_approval.clone()),
+            Some(&steward)
+        ),
+    );
+    let (winner, loser, winning_intent) = if first.0 == StatusCode::OK {
+        (first, second, approval)
+    } else {
+        (second, first, second_approval)
+    };
+    assert_eq!(winner.0, StatusCode::OK, "winner: {:?}", winner.1);
+    assert_eq!(loser.0, StatusCode::CONFLICT, "loser: {:?}", loser.1);
+    assert_eq!(winner.1["outcome"], "APPLIED");
+    let id = PrincipalId::new(winner.1["principal"].as_str().expect("approved principal"))?;
+    assert_eq!(harness.identity.authenticate(secret).await?.principal, id);
+    let (status, replay) = call(
+        &harness,
+        "POST",
+        decide_uri,
+        Some(winning_intent),
+        Some(&steward),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["outcome"], "UNCHANGED");
+    let (status, resumed) = call(&harness, "POST", machine_uri, Some(intent), Some(&machine)).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["join"]["principal"], id.as_str());
+
+    let write = serde_json::json!({
+        "holder_key": "muse", "subject_key": "paired-agent-fixture",
+        "predicate_key": "status", "current_value": "paired-green", "scope": lantern()
+    });
+    let read = serde_json::json!({
+        "query": "paired agent fixture", "scope": lantern(), "actor": "muse", "item_budget": 16
+    });
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/beliefs",
+        Some(write.clone()),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/epistemic/context",
+        Some(read.clone()),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("paired-green"), "{body}");
+
+    let mut cross_scope = read.clone();
+    cross_scope["scope"] = serde_json::json!({"workshop": "elsewhere"});
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/epistemic/context",
+        Some(cross_scope),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    harness
+        .identity
+        .set_grant(&id, &ScopeGrant::new(lantern(), true, false)?)
+        .await?;
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/beliefs",
+        Some(write),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/epistemic/context",
+        Some(read.clone()),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let revoke_uri = format!("/api/v1/principals/{id}/credentials/revoke");
+    let (status, body) = call(
+        &harness,
+        "POST",
+        &revoke_uri,
+        Some(serde_json::json!({"token_sha256": digest(secret)})),
+        Some(&steward),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &harness,
+        "POST",
+        "/api/v1/epistemic/context",
+        Some(read),
+        Some(&agent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     Ok(())
 }

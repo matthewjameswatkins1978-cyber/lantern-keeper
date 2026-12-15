@@ -23,6 +23,75 @@ use lighting_core::PrincipalId;
 use lighting_core::identity::{AccessPrincipal, PrincipalRole, ScopeGrant};
 use lighting_core::knockknock::{JoinRequest, within_ceiling};
 use lighting_store_surreal::SurrealIdentityRepository;
+use lighting_store_surreal::knockknock_store::{
+    JoinStoreError, ProvisionPlan, SurrealJoinRepository,
+};
+use serde_json::{Value, json};
+
+/// Both steward transports resolve the fingerprint from the immutable machine attestation.
+pub async fn approve_machine_join(
+    identity: &SurrealIdentityRepository,
+    repo: &SurrealJoinRepository,
+    stored: &JoinRequest,
+    expected_revision: i64,
+    idempotency_key: &str,
+    actor: &str,
+    mut grants: Vec<ScopeGrant>,
+) -> Result<Value, JoinStoreError> {
+    let binding = repo
+        .machine_binding(&stored.request_id)
+        .await?
+        .ok_or(JoinStoreError::BindingUnverified)?;
+    if stored.state == lighting_core::knockknock::JoinState::Pending {
+        let enroller =
+            PrincipalId::new(binding.issuer).map_err(|_| JoinStoreError::BindingUnverified)?;
+        let machine = identity
+            .principal(&enroller)
+            .await
+            .map_err(|_| JoinStoreError::Query("enroller authority unavailable".into()))?
+            .filter(AccessPrincipal::active)
+            .ok_or(JoinStoreError::BindingUnverified)?;
+        let ceiling = identity
+            .grants_for(&enroller)
+            .await
+            .map_err(|_| JoinStoreError::Query("enroller ceiling unavailable".into()))?;
+        DecisionAuthority::new(&machine, &ceiling)
+            .may_enrol(&stored.requested_grants)
+            .map_err(|_| JoinStoreError::BindingUnverified)?;
+    }
+    grants.sort_by(|a, b| a.scope.cmp(&b.scope));
+    let actor_key = lighting_core::identity::credential_fingerprint(actor)
+        .map_err(|_| JoinStoreError::BindingUnverified)?;
+    let principal = format!(
+        "kk-{}",
+        lighting_core::identity::credential_fingerprint(&stored.identity_key)
+            .map_err(|_| JoinStoreError::BindingUnverified)?
+    );
+    let intent = json!([stored.request_id, expected_revision, grants]);
+    let intent_hash = lighting_core::identity::credential_fingerprint(&intent.to_string())
+        .map_err(|_| JoinStoreError::BindingUnverified)?;
+    let key = format!("{actor_key}:{idempotency_key}");
+    let receipt = repo
+        .approve_authenticated(&ProvisionPlan {
+            request_id: &stored.request_id,
+            expected_revision,
+            principal_id: &principal,
+            credential_fingerprint: &binding.fingerprint,
+            grants: &grants,
+            actor,
+            idempotency_key: &key,
+            intent_hash: &intent_hash,
+            now_secs: chrono::Utc::now().timestamp(),
+        })
+        .await?;
+    Ok(json!({
+        "request_id": receipt.request_id, "principal": receipt.principal,
+        "actor": actor, "state": receipt.state.as_str(), "revision": receipt.revision,
+        "outcome": receipt.outcome, "effective_verified": receipt.effective_verified,
+        "before_grants": [], "after_grants": grants,
+        "binding_status": "bound", "next_action": "authenticate_with_recipient_bearer",
+    }))
+}
 
 /// Why a caller may not perform an administrative join action.
 ///
@@ -188,7 +257,7 @@ impl<'a> DecisionAuthority<'a> {
     /// so a machine cannot enrol an agent with more access than the machine itself holds.
     pub fn may_enrol(&self, requested: &[ScopeGrant]) -> Result<(), JoinRefusal> {
         match self.principal.role {
-            PrincipalRole::Enroller => {
+            PrincipalRole::Enroller if self.principal.active() => {
                 for grant in requested {
                     if !within_ceiling(grant, self.grants) {
                         return Err(JoinRefusal::OutsideCeiling {

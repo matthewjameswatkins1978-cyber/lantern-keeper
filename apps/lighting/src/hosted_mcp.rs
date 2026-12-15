@@ -27,7 +27,7 @@ use lighting_core::{
 };
 use lighting_service::{
     identity::{AuthFailure, CallerContext, IdentityMode, IdentityService},
-    join_facade::{DecisionAuthority, JoinRefusal},
+    join_facade::{DecisionAuthority, JoinRefusal, approve_machine_join},
 };
 use lighting_store_surreal::{
     SurrealIdentityRepository, SurrealStore,
@@ -1080,7 +1080,30 @@ impl HostedMcp {
                             None => stored.requested_grants.clone(),
                         };
                         authority.may_decide(&effective).map_err(join_refusal)?;
-                        Err(join_refusal(JoinRefusal::BindingUnverified))
+                        if object.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "request_id"
+                                    | "decision"
+                                    | "expected_revision"
+                                    | "idempotency_key"
+                                    | "grants"
+                            )
+                        }) {
+                            return Err(CoreError::Invalid("unknown approval field".into()));
+                        }
+                        let key = required_arg(object, "idempotency_key")?;
+                        approve_machine_join(
+                            self.identity.repository(),
+                            &self.joins,
+                            &stored,
+                            expected_revision,
+                            &key,
+                            &actor,
+                            effective,
+                        )
+                        .await
+                        .map_err(join_store_error)
                     }
                     "deny" => {
                         let reason = required_arg(object, "reason")?;
@@ -1250,6 +1273,12 @@ fn parse_steward_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, CoreEr
         let obj = item
             .as_object()
             .ok_or_else(|| CoreError::Invalid("each grant must be an object".into()))?;
+        if obj
+            .keys()
+            .any(|key| !matches!(key.as_str(), "scope" | "can_read" | "can_write"))
+        {
+            return Err(CoreError::Invalid("unknown grant field".into()));
+        }
         let scope: Scope = serde_json::from_value(
             obj.get("scope")
                 .cloned()
@@ -1287,6 +1316,7 @@ fn join_summary(join: &JoinRequest) -> Value {
             "scope": g.scope, "can_read": g.can_read, "can_write": g.can_write,
         })).collect::<Vec<_>>(),
         "binding_ref": join.binding_ref,
+        "machine_proof_expires_at": join.machine_proof_expires_at,
         "revision": join.revision,
         "expires_at": join.expires_at,
         "decided_by": join.decided_by,
@@ -1307,6 +1337,11 @@ fn join_store_error(err: JoinStoreError) -> CoreError {
     match err {
         JoinStoreError::Conflict { .. } => CoreError::RevisionConflict,
         JoinStoreError::IdempotencyConflict => CoreError::IdempotencyConflict,
+        JoinStoreError::BindingUnverified => join_refusal(JoinRefusal::BindingUnverified),
+        JoinStoreError::BindingConflict => CoreError::RevisionConflict,
+        JoinStoreError::Domain(
+            lighting_core::knockknock::KnockknockError::OutsideStewardCeiling { .. },
+        ) => CoreError::Forbidden("approval exceeds the attested request".into()),
         JoinStoreError::DuplicateIdentity { .. } | JoinStoreError::Domain(_) => {
             CoreError::Invalid(format!("{err:?}"))
         }
@@ -1345,7 +1380,7 @@ fn steward_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "lantern_steward_decide_join",
-            "description": "Steward/Owner only: deny a pending Knockknock join. Approval requires a trusted recipient binding integration.",
+            "description": "Steward/Owner only: approve or narrow a machine-verified join, or deny a pending join. Approval requires an idempotency key.",
             "inputSchema": {
                 "type": "object",
                 "required": ["request_id", "expected_revision", "decision"],
@@ -1353,7 +1388,6 @@ fn steward_tool_schemas() -> Vec<Value> {
                     "request_id": { "type": "string" },
                     "expected_revision": { "type": "integer" },
                     "decision": { "type": "string", "enum": ["approve", "deny"] },
-                    "binding_digest": { "type": "string" },
                     "idempotency_key": { "type": "string" },
                     "grants": { "type": "array" },
                     "reason": { "type": "string" }

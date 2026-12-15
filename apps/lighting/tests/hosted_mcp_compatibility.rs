@@ -1243,7 +1243,6 @@ async fn ordinary_agent_access_knockknock_journey_on_single_port_mount()
         .json(&json!({
             "decision": "approve",
             "expected_revision": 0,
-            "binding_digest": "0".repeat(64),
             "idempotency_key": "approve-agent-ember-1"
         }))
         .send()
@@ -1482,6 +1481,35 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
             )?,
         )
         .await?;
+    let machine_token = "synthetic-k08-machine-bearer-00000000";
+    let paired_token = "synthetic-k08-recipient-bearer-000000";
+    let machine_id = PrincipalId::new("k08-enroller")?;
+    id_repo
+        .upsert_principal(&AccessPrincipal::new(
+            machine_id.clone(),
+            PrincipalState::Active,
+            PrincipalRole::Enroller,
+        ))
+        .await?;
+    id_repo
+        .bind_credential(&Credential {
+            token_sha256: credential_fingerprint(machine_token)?,
+            principal: machine_id.clone(),
+            state: CredentialState::Active,
+            created_at: now,
+            revoked_at: None,
+        })
+        .await?;
+    id_repo
+        .set_grant(
+            &machine_id,
+            &ScopeGrant::new(
+                Scope::from([("project".to_owned(), "workshop".to_owned())]),
+                true,
+                true,
+            )?,
+        )
+        .await?;
     let agent_principal = "agent-k08";
     seed_join_test_identity(
         &store,
@@ -1660,7 +1688,6 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
                     "request_id": "join-k08-pending",
                     "expected_revision": 0,
                     "decision": "approve",
-                    "binding_digest": "0".repeat(64),
                     "idempotency_key": "approve-k08-1"
                 }
             }
@@ -1671,6 +1698,77 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
         approved.to_string().contains("server-verified binding"),
         "{approved}"
     );
+
+    let pairing_grants =
+        json!([{"scope": {"project": "workshop"}, "can_read": true, "can_write": true}]);
+    let pending = client
+        .post(format!("http://127.0.0.1:{port}/api/v1/machine-enrollment"))
+        .bearer_auth(machine_token)
+        .json(&json!({
+            "request_id": "join-k08-machine",
+            "label": "Synthetic K08 recipient",
+            "subject": "agents:k08",
+            "proof_id": "proof-k08-machine",
+            "credential_fingerprint": credential_fingerprint(paired_token)?,
+            "proof_expires_at": chrono::Utc::now().timestamp() + 120,
+            "requested_grants": pairing_grants,
+        }))
+        .send()
+        .await?;
+    assert_eq!(pending.status().as_u16(), 200);
+    assert_eq!(pending.json::<Value>().await?["join"]["state"], "pending");
+
+    let (_, decision) = mcp_post(&client, port, Some(lucy_token), json!({
+        "jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {
+            "name": "lantern_steward_decide_join",
+            "arguments": {
+                "request_id": "join-k08-machine", "expected_revision": 0, "decision": "approve",
+                "idempotency_key": "approve-k08-machine",
+                "grants": [{"scope": {"project": "workshop"}, "can_read": true, "can_write": false}]
+            }
+        }
+    })).await?;
+    let receipt = parse_tool_payload(&decision);
+    assert_eq!(receipt["outcome"], "APPLIED", "{decision}");
+    assert!(
+        !decision
+            .to_string()
+            .contains(&credential_fingerprint(paired_token)?)
+    );
+    let (status, own_tools) = mcp_post(
+        &client,
+        port,
+        Some(paired_token),
+        json!({
+            "jsonrpc": "2.0", "id": 82, "method": "tools/list", "params": {}
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        own_tools["result"]["tools"]
+            .as_array()
+            .expect("own tools")
+            .len(),
+        9
+    );
+
+    let (_, narrowed_write) = mcp_post(
+        &client,
+        port,
+        Some(paired_token),
+        json!({
+            "jsonrpc": "2.0", "id": 83, "method": "tools/call", "params": {
+                "name": "lantern_remember",
+                "arguments": {
+                    "scope": {"project": "workshop"}, "content": "synthetic narrowing probe",
+                    "idempotency_key": "k08-machine-write-refused"
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(parse_tool_payload(&narrowed_write)["typed"], "forbidden");
 
     for target in ["alice", "lucy-steward"] {
         for (tool, args) in [

@@ -15,13 +15,13 @@ use std::path::PathBuf;
 use chrono::Utc;
 use lighting_core::identity::{ScopeGrant, credential_fingerprint};
 use lighting_core::knockknock::{
-    JoinRequest, JoinState, KnockknockError, VerifiedChannel, VerifiedRecipient,
+    JoinOutcome, JoinRequest, JoinState, KnockknockError, VerifiedChannel, VerifiedRecipient,
 };
 use lighting_core::{PrincipalId, Scope};
 use lighting_store_surreal::StoreConfig;
 use lighting_store_surreal::identity_store::SurrealIdentityRepository;
 use lighting_store_surreal::knockknock_store::{
-    JoinStoreError, ProvisionPlan, SurrealJoinRepository,
+    JoinStoreError, MachineBinding, ProvisionPlan, SurrealJoinRepository,
 };
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ fn grant(can_write: bool) -> ScopeGrant {
 
 fn request(request_id: &str, subject: &str) -> JoinRequest {
     let recipient =
-        VerifiedRecipient::new("host:issuer", subject, VerifiedChannel::StewardInvitation)
+        VerifiedRecipient::new("host:issuer", subject, VerifiedChannel::EnrollerMachine)
             .expect("verified recipient");
     JoinRequest::open(
         request_id,
@@ -63,6 +63,25 @@ fn request(request_id: &str, subject: &str) -> JoinRequest {
         Utc::now().timestamp(),
     )
     .expect("opens")
+}
+
+async fn open_attested(
+    repo: &SurrealJoinRepository,
+    pending: &JoinRequest,
+    intent: &str,
+    bearer: &str,
+) -> Result<JoinOutcome, JoinStoreError> {
+    repo.open_machine(
+        pending,
+        intent,
+        &MachineBinding {
+            issuer: "host:issuer".into(),
+            proof_id: format!("proof-{}", pending.request_id),
+            fingerprint: credential_fingerprint(bearer).expect("synthetic bearer"),
+            expires_at: pending.expires_at,
+        },
+    )
+    .await
 }
 
 async fn repository() -> (SurrealJoinRepository, SurrealIdentityRepository) {
@@ -111,9 +130,14 @@ async fn a_pending_join_persists_and_grants_nothing() {
 #[tokio::test]
 async fn approval_provisions_everything_in_one_transaction() {
     let (join, identity) = repository().await;
-    join.open(&request("req-approve", "agent:muse"), "intent:approve")
-        .await
-        .expect("opens");
+    open_attested(
+        &join,
+        &request("req-approve", "agent:muse"),
+        "intent:approve",
+        "synthetic-bearer",
+    )
+    .await
+    .expect("opens");
 
     let grants = vec![grant(true)];
     let fingerprint = credential_fingerprint("synthetic-bearer").expect("fingerprint");
@@ -174,9 +198,14 @@ async fn approval_provisions_everything_in_one_transaction() {
 #[tokio::test]
 async fn a_stale_revision_leaves_nothing_behind() {
     let (join, identity) = repository().await;
-    join.open(&request("req-stale", "agent:muse"), "intent:stale")
-        .await
-        .expect("opens");
+    open_attested(
+        &join,
+        &request("req-stale", "agent:muse"),
+        "intent:stale",
+        "synthetic-bearer-stale",
+    )
+    .await
+    .expect("opens");
 
     let grants = vec![grant(false)];
     let fingerprint = credential_fingerprint("synthetic-bearer-stale").expect("fingerprint");
@@ -238,9 +267,14 @@ async fn a_stale_revision_leaves_nothing_behind() {
 #[tokio::test]
 async fn replay_is_idempotent_and_a_different_intent_conflicts() {
     let (join, identity) = repository().await;
-    join.open(&request("req-replay", "agent:muse"), "intent:replay")
-        .await
-        .expect("opens");
+    open_attested(
+        &join,
+        &request("req-replay", "agent:muse"),
+        "intent:replay",
+        "synthetic-bearer-replay",
+    )
+    .await
+    .expect("opens");
 
     let grants = vec![grant(true)];
     let fingerprint = credential_fingerprint("synthetic-bearer-replay").expect("fingerprint");
@@ -474,9 +508,14 @@ async fn an_expired_join_is_settled_by_the_sweep_and_releases_its_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_approvals_produce_exactly_one_winner() {
     let (join, identity) = repository().await;
-    join.open(&request("req-race", "agent:muse"), "intent:race")
-        .await
-        .expect("opens");
+    open_attested(
+        &join,
+        &request("req-race", "agent:muse"),
+        "intent:race",
+        "synthetic-bearer-race",
+    )
+    .await
+    .expect("opens");
 
     let grants = vec![grant(true)];
     let fingerprint = credential_fingerprint("synthetic-bearer-race").expect("fingerprint");
@@ -541,6 +580,86 @@ async fn two_concurrent_approvals_produce_exactly_one_winner() {
     assert_eq!(row.revision, 1, "the join advances exactly once");
 }
 
+#[tokio::test]
+async fn expired_machine_proof_cannot_approve_an_unexpired_join() {
+    let (repo, identity) = repository().await;
+    let pending = request("req-proof-expired", "agent:muse");
+    let fingerprint = credential_fingerprint("synthetic-proving-bearer").expect("fingerprint");
+    let expires_at = pending.created_at + 30;
+    repo.open_machine(
+        &pending,
+        "intent:proof-expiry",
+        &MachineBinding {
+            issuer: "host:issuer".into(),
+            proof_id: "proof-expired-on-approval".into(),
+            fingerprint: fingerprint.clone(),
+            expires_at,
+        },
+    )
+    .await
+    .expect("opens with live proof");
+
+    assert!(expires_at < pending.expires_at);
+    let outside = [ScopeGrant::new(scope("outside"), true, false).expect("scope")];
+    let widened = repo
+        .approve(&ProvisionPlan {
+            request_id: &pending.request_id,
+            expected_revision: 0,
+            principal_id: "principal:muse",
+            credential_fingerprint: &fingerprint,
+            grants: &outside,
+            actor: "principal:lucy",
+            idempotency_key: "key-widened-proof",
+            intent_hash: "intent:widened-decision",
+            now_secs: pending.created_at,
+        })
+        .await;
+    assert!(matches!(
+        widened,
+        Err(JoinStoreError::Domain(
+            KnockknockError::OutsideStewardCeiling { .. }
+        ))
+    ));
+
+    let refused = repo
+        .approve(&ProvisionPlan {
+            request_id: &pending.request_id,
+            expected_revision: 0,
+            principal_id: "principal:muse",
+            credential_fingerprint: &fingerprint,
+            grants: &pending.requested_grants,
+            actor: "principal:lucy",
+            idempotency_key: "key-expired-proof",
+            intent_hash: "intent:expire-decision",
+            now_secs: expires_at,
+        })
+        .await;
+    assert!(matches!(refused, Err(JoinStoreError::BindingUnverified)));
+    assert!(
+        identity
+            .principals()
+            .await
+            .expect("reads principals")
+            .is_empty()
+    );
+    assert!(
+        identity
+            .credential(&fingerprint)
+            .await
+            .expect("reads credential")
+            .is_none()
+    );
+    assert_eq!(
+        repo.request(&pending.request_id)
+            .await
+            .expect("reads join")
+            .expect("pending row")
+            .1
+            .revision,
+        0
+    );
+}
+
 // Lucy acceptance regressions: disposable embedded database only. No live identities.
 #[tokio::test]
 async fn denied_or_expired_join_cannot_provision_at_current_revision() {
@@ -549,7 +668,9 @@ async fn denied_or_expired_join_cannot_provision_at_current_revision() {
     let fingerprint = credential_fingerprint("synthetic-closed-join").expect("fingerprint");
     let pending = request("req-closed", "agent:closed");
     let now = pending.created_at + 1;
-    join.open(&pending, "intent:closed").await.expect("opens");
+    open_attested(&join, &pending, "intent:closed", "synthetic-closed-join")
+        .await
+        .expect("opens");
     join.deny("req-closed", 0, "principal:lucy", "denied", now)
         .await
         .expect("denies");
@@ -574,7 +695,9 @@ async fn denied_or_expired_join_cannot_provision_at_current_revision() {
             .is_none()
     );
     let expired = request("req-expiry-guard", "agent:expiry-guard");
-    join.open(&expired, "intent:expiry").await.expect("opens");
+    open_attested(&join, &expired, "intent:expiry", "synthetic-expiry-join")
+        .await
+        .expect("opens");
     let expiry_plan = ProvisionPlan {
         request_id: "req-expiry-guard",
         expected_revision: 0,
@@ -582,6 +705,7 @@ async fn denied_or_expired_join_cannot_provision_at_current_revision() {
         idempotency_key: "key-expiry-guard",
         intent_hash: "intent:expiry-approval",
         now_secs: expired.expires_at,
+        credential_fingerprint: &credential_fingerprint("synthetic-expiry-join").expect("digest"),
         ..plan.clone()
     };
     assert!(join.approve(&expiry_plan).await.is_err());
@@ -602,9 +726,11 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
     let fingerprint = credential_fingerprint("synthetic-original-credential").expect("fingerprint");
     let new_fingerprint = credential_fingerprint("synthetic-new-credential").expect("fingerprint");
     let now = Utc::now().timestamp();
-    join.open(
+    open_attested(
+        &join,
         &request("req-original", "agent:original"),
         "intent:original",
+        "synthetic-original-credential",
     )
     .await
     .expect("opens");
@@ -625,9 +751,24 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
         ..original.clone()
     };
     assert!(join.approve(&other_actor).await.is_err());
-    join.open(&request("req-other", "agent:other"), "intent:other")
-        .await
-        .expect("opens");
+    assert!(matches!(
+        open_attested(
+            &join,
+            &request("req-duplicate", "agent:duplicate"),
+            "intent:duplicate",
+            "synthetic-original-credential"
+        )
+        .await,
+        Err(JoinStoreError::BindingConflict)
+    ));
+    open_attested(
+        &join,
+        &request("req-other", "agent:other"),
+        "intent:other",
+        "synthetic-new-credential",
+    )
+    .await
+    .expect("opens");
     let other = ProvisionPlan {
         request_id: "req-other",
         principal_id: "principal:other",
