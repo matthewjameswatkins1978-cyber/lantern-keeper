@@ -515,7 +515,10 @@ pub async fn enroll_machine_recipient(
         Ok(Some(_)) => {}
         Err(failure) => return store_error(failure),
     }
-    if let Err(failure) = repo.open_machine(&request, &intent_hash, &binding).await {
+    if let Err(failure) = repo
+        .open_machine_at(&request, &intent_hash, &binding, now)
+        .await
+    {
         return store_error(failure);
     }
     match repo.request(&request.request_id).await {

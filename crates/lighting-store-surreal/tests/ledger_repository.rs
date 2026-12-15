@@ -53,7 +53,7 @@ async fn replay_is_idempotent_and_survives_reopen() -> Result<(), Box<dyn std::e
     {
         let store = SurrealStore::connect(&config(path.clone())).await?;
         store.initialise_schema().await?;
-        let repo = SurrealLedgerRepository::new(store);
+        let repo = SurrealLedgerRepository::new(store.clone());
         repo.migrate().await?;
         assert!(matches!(
             repo.ingest(first.clone()).await?,
@@ -74,17 +74,14 @@ async fn replay_is_idempotent_and_survives_reopen() -> Result<(), Box<dyn std::e
             LedgerIngestResult::Stored(_)
         ));
         assert_eq!(repo.list(Some("lucy")).await?.len(), 2);
+        drop(repo);
+        store.shutdown().await?;
     }
-
-    // SurrealKV closes its file-backed worker asynchronously after the last
-    // handle drops. This wait makes the lifecycle boundary explicit and is
-    // also part of the qualification evidence for Windows file locking.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     {
         let store = SurrealStore::connect(&config(path.clone())).await?;
         store.initialise_schema().await?;
-        let repo = SurrealLedgerRepository::new(store);
+        let repo = SurrealLedgerRepository::new(store.clone());
         repo.migrate().await?;
         let events = repo.list(Some("lucy")).await?;
         assert_eq!(events.len(), 2);
@@ -93,6 +90,8 @@ async fn replay_is_idempotent_and_survives_reopen() -> Result<(), Box<dyn std::e
             events[0].raw_payload,
             Some(r#"{"id":"event-1"}"#.to_owned())
         );
+        drop(repo);
+        store.shutdown().await?;
     }
 
     let _ = std::fs::remove_dir_all(path);
@@ -108,7 +107,7 @@ async fn concurrent_same_key_returns_winner_and_survives_reopen()
         {
             let store = SurrealStore::connect(&config(path.clone())).await?;
             store.initialise_schema().await?;
-            let repo = SurrealLedgerRepository::new(store);
+            let repo = SurrealLedgerRepository::new(store.clone());
             repo.migrate().await?;
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(writers));
             let mut tasks = Vec::new();
@@ -137,16 +136,18 @@ async fn concurrent_same_key_returns_winner_and_survives_reopen()
                 }
                 results.push(result);
             }
+            drop(repo);
+            store.shutdown().await?;
         }
-        // The last repository/task handle has dropped. Honour SurrealKV's
-        // asynchronous file-worker shutdown before reopening on Windows.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let durable = {
             let store = SurrealStore::connect(&config(path.clone())).await?;
             store.initialise_schema().await?;
-            let repo = SurrealLedgerRepository::new(store);
+            let repo = SurrealLedgerRepository::new(store.clone());
             repo.migrate().await?;
-            repo.list(None).await?
+            let events = repo.list(None).await?;
+            drop(repo);
+            store.shutdown().await?;
+            events
         };
         let stored = results
             .iter()

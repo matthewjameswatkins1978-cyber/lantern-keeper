@@ -142,6 +142,10 @@ impl From<KnockknockError> for JoinStoreError {
     }
 }
 
+/// Maximum revision reachable via bounded machine proof re-attestation
+/// (initial open is revision 1, allowing at most 11 refreshes within the 24h join TTL).
+pub const MAX_MACHINE_REATTESTATIONS: i64 = 12;
+
 /// Attestation from the owner-enrolled machine channel.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct MachineBinding {
@@ -232,7 +236,8 @@ impl SurrealJoinRepository {
         request: &JoinRequest,
         intent_hash: &str,
     ) -> Result<JoinOutcome, JoinStoreError> {
-        self.open_inner(request, intent_hash, None).await
+        self.open_inner(request, intent_hash, None, request.created_at)
+            .await
     }
 
     pub async fn open_machine(
@@ -241,7 +246,22 @@ impl SurrealJoinRepository {
         intent_hash: &str,
         binding: &MachineBinding,
     ) -> Result<JoinOutcome, JoinStoreError> {
-        self.open_inner(request, intent_hash, Some(binding)).await
+        self.open_inner(request, intent_hash, Some(binding), request.created_at)
+            .await
+    }
+
+    /// Persist a pending machine join or perform a bounded re-attestation when
+    /// an existing pending join's short-lived machine proof has expired while
+    /// the join's 24-hour TTL is still live.
+    pub async fn open_machine_at(
+        &self,
+        request: &JoinRequest,
+        intent_hash: &str,
+        binding: &MachineBinding,
+        now_secs: i64,
+    ) -> Result<JoinOutcome, JoinStoreError> {
+        self.open_inner(request, intent_hash, Some(binding), now_secs)
+            .await
     }
 
     async fn open_inner(
@@ -249,15 +269,73 @@ impl SurrealJoinRepository {
         request: &JoinRequest,
         intent_hash: &str,
         binding: Option<&MachineBinding>,
+        now_secs: i64,
     ) -> Result<JoinOutcome, JoinStoreError> {
-        if let Some(existing) = self.request(&request.request_id).await? {
-            if existing.0 == intent_hash
+        if let Some((existing_intent, existing)) = self.request(&request.request_id).await? {
+            if existing_intent == intent_hash
                 && (binding.is_none() || self.machine_binding(&request.request_id).await?.is_some())
             {
                 return Ok(JoinOutcome::Unchanged {
-                    state: existing.1.state,
-                    revision: existing.1.revision,
+                    state: existing.state,
+                    revision: existing.revision,
                 });
+            }
+            if let Some(new_binding) = binding
+                && let Some(old_binding) = self.machine_binding(&request.request_id).await?
+            {
+                let same_subject_and_grants = existing.state == JoinState::Pending
+                    && existing.channel == VerifiedChannel::EnrollerMachine
+                    && existing.expires_at > now_secs
+                    && old_binding.expires_at <= now_secs
+                    && new_binding.expires_at > now_secs
+                    && old_binding.issuer == new_binding.issuer
+                    && old_binding.fingerprint == new_binding.fingerprint
+                    && old_binding.proof_id != new_binding.proof_id
+                    && existing.identity_key == request.identity_key
+                    && existing.label == request.label
+                    && existing.requested_grants == request.requested_grants;
+                if same_subject_and_grants {
+                    if existing.revision >= MAX_MACHINE_REATTESTATIONS {
+                        return Err(JoinStoreError::Domain(KnockknockError::Expired));
+                    }
+                    let next_revision = existing.revision + 1;
+                    let binding_json = serde_json::to_string(new_binding).map_err(query)?;
+                    let sql = "BEGIN TRANSACTION;
+                        CREATE join_cas CONTENT { request: $request, revision: $expected_revision };
+                        CREATE join_cas CONTENT { request: $proof_id, revision: -1 };
+                        UPDATE join_request SET
+                            binding_ref = $proof_id,
+                            machine_binding = $binding,
+                            intent_hash = $intent_hash,
+                            revision = $next_revision
+                        WHERE request = $request AND state = 'pending' AND revision = $expected_revision;
+                        COMMIT TRANSACTION;";
+                    let mut response = self
+                        .store
+                        .query(sql)
+                        .bind(("request", request.request_id.clone()))
+                        .bind(("expected_revision", existing.revision))
+                        .bind(("next_revision", next_revision))
+                        .bind(("proof_id", new_binding.proof_id.clone()))
+                        .bind(("binding", binding_json))
+                        .bind(("intent_hash", intent_hash.to_owned()))
+                        .await
+                        .map_err(store_failure)?;
+                    match self.refuse(&mut response, "reattest machine join") {
+                        Ok(()) => {
+                            return Ok(JoinOutcome::Pending {
+                                revision: next_revision,
+                                expires_at: existing.expires_at,
+                            });
+                        }
+                        Err(JoinStoreError::StatementRejected { detail, .. })
+                            if detail.contains("join_cas_unique") =>
+                        {
+                            return Err(JoinStoreError::BindingConflict);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             return Err(JoinStoreError::IdempotencyConflict);
         }

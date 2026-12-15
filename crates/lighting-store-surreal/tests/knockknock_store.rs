@@ -824,3 +824,102 @@ async fn approval_cannot_rebind_or_revive_a_credential_or_overwrite_a_principal(
     assert_eq!(stored.state, JoinState::Pending);
     assert_eq!(stored.revision, 0);
 }
+
+#[tokio::test]
+async fn bounded_reattestation_after_proof_expiry_enables_approval() {
+    let (repo, identity) = repository().await;
+    let pending = request("req-reattest", "agent:parked");
+    let fingerprint = credential_fingerprint("synthetic-parked-bearer").expect("fingerprint");
+    let other_fingerprint =
+        credential_fingerprint("synthetic-other-bearer").expect("other fingerprint");
+    let initial_proof_exp = pending.created_at + 30;
+
+    repo.open_machine_at(
+        &pending,
+        "intent:reattest-1",
+        &MachineBinding {
+            issuer: "host:issuer".into(),
+            proof_id: "proof-reattest-1".into(),
+            fingerprint: fingerprint.clone(),
+            expires_at: initial_proof_exp,
+        },
+        pending.created_at,
+    )
+    .await
+    .expect("initial open succeeds");
+
+    // Attempting re-attestation BEFORE proof expiry is refused as idempotency conflict.
+    let early = repo
+        .open_machine_at(
+            &pending,
+            "intent:reattest-early",
+            &MachineBinding {
+                issuer: "host:issuer".into(),
+                proof_id: "proof-reattest-early".into(),
+                fingerprint: fingerprint.clone(),
+                expires_at: pending.created_at + 120,
+            },
+            pending.created_at + 10,
+        )
+        .await;
+    assert!(matches!(early, Err(JoinStoreError::IdempotencyConflict)));
+
+    // Attempting re-attestation after expiry with a DIFFERENT fingerprint is refused.
+    let swap = repo
+        .open_machine_at(
+            &pending,
+            "intent:reattest-swap",
+            &MachineBinding {
+                issuer: "host:issuer".into(),
+                proof_id: "proof-reattest-swap".into(),
+                fingerprint: other_fingerprint,
+                expires_at: initial_proof_exp + 300,
+            },
+            initial_proof_exp,
+        )
+        .await;
+    assert!(matches!(swap, Err(JoinStoreError::IdempotencyConflict)));
+
+    // Legitimate re-attestation after proof expiry with the exact same subject, grants,
+    // issuer and vault fingerprint advances revision from 0 to 1.
+    let outcome = repo
+        .open_machine_at(
+            &pending,
+            "intent:reattest-2",
+            &MachineBinding {
+                issuer: "host:issuer".into(),
+                proof_id: "proof-reattest-2".into(),
+                fingerprint: fingerprint.clone(),
+                expires_at: initial_proof_exp + 300,
+            },
+            initial_proof_exp,
+        )
+        .await
+        .expect("bounded re-attestation succeeds");
+    assert!(matches!(outcome, JoinOutcome::Pending { revision: 1, .. }));
+
+    // Approval at revision 1 succeeds atomically with the refreshed proof.
+    let receipt = repo
+        .approve(&ProvisionPlan {
+            request_id: &pending.request_id,
+            expected_revision: 1,
+            principal_id: "principal:parked",
+            credential_fingerprint: &fingerprint,
+            grants: &pending.requested_grants,
+            actor: "principal:lucy",
+            idempotency_key: "key-reattest-approve",
+            intent_hash: "intent:reattest-approve",
+            now_secs: initial_proof_exp + 10,
+        })
+        .await
+        .expect("approval succeeds after re-attestation");
+    assert_eq!(receipt.state, JoinState::Approved);
+    assert_eq!(receipt.revision, 2);
+    assert!(
+        identity
+            .credential(&fingerprint)
+            .await
+            .expect("reads credential")
+            .is_some()
+    );
+}
