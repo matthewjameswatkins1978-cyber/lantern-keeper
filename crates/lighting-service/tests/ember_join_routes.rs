@@ -749,7 +749,7 @@ async fn machine_attestation_delivers_one_scoped_bearer() -> Result<(), Box<dyn 
     assert_eq!(resumed["join"]["principal"], id.as_str());
 
     let write = serde_json::json!({
-        "holder_key": "muse", "subject_key": "paired-agent-fixture",
+        "holder_key": "shared:lantern", "subject_key": "paired-agent-fixture",
         "predicate_key": "status", "current_value": "paired-green", "scope": lantern()
     });
     let read = serde_json::json!({
@@ -773,7 +773,14 @@ async fn machine_attestation_delivers_one_scoped_bearer() -> Result<(), Box<dyn 
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.to_string().contains("paired-green"), "{body}");
+    assert!(
+        body["context"]["shared_beliefs"]
+            .as_array()
+            .is_some_and(|beliefs| beliefs
+                .iter()
+                .any(|belief| belief["current_value"] == "paired-green")),
+        "{body}"
+    );
 
     let mut cross_scope = read.clone();
     cross_scope["scope"] = serde_json::json!({"workshop": "elsewhere"});
