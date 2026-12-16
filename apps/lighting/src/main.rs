@@ -21,6 +21,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 mod bridge_github;
+mod hosted_mcp;
 mod mcp;
 mod mcp_http;
 mod trust_console;
@@ -28,6 +29,17 @@ mod trust_console;
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 4317;
 const EXPECTED_SURREALDB_VERSION: &str = "4.0.1";
+/// SurrealDB server versions explicitly qualified for this release.
+/// Keep this an exact allowlist (never a blanket `4.0.*` wildcard).
+const QUALIFIED_SURREALDB_VERSIONS: &[&str] = &["4.0.1", "4.0.2"];
+
+fn is_qualified_surrealdb_version(version: &str) -> bool {
+    let normalized = version
+        .trim()
+        .strip_prefix("surrealdb-")
+        .unwrap_or(version.trim());
+    QUALIFIED_SURREALDB_VERSIONS.contains(&normalized)
+}
 // Doctor accepts any store whose recorded schema version is not ahead of this
 // build's native version: a partial store (a CLI-path store at 10 or 12) is
 // healthy and migratable, so equality with one constant would report it as a
@@ -854,10 +866,70 @@ async fn serve() -> anyhow::Result<()> {
         info!("Local M6 Trust Console enabled at /console");
     }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("Lighting server failed")?;
+    let hosted_mount = env::var("LIGHTING_HOSTED_MCP_MOUNT").ok().as_deref() == Some("1");
+    let hosted_port = match env::var("LIGHTING_HOSTED_MCP_PORT") {
+        Ok(port) => Some(
+            port.parse::<u16>()
+                .context("invalid LIGHTING_HOSTED_MCP_PORT")?,
+        ),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("invalid LIGHTING_HOSTED_MCP_PORT"),
+    };
+    if hosted_mount && hosted_port.is_some() {
+        bail!("LIGHTING_HOSTED_MCP_MOUNT=1 and LIGHTING_HOSTED_MCP_PORT are mutually exclusive");
+    }
+    if hosted_mount {
+        if public_demo || identity_mode != lighting_service::identity::IdentityMode::Require {
+            bail!(
+                "LIGHTING_HOSTED_MCP_MOUNT=1 requires WARDEN_PUBLIC_DEMO=0 and LIGHTING_AUTH_MODE=require"
+            );
+        }
+        let hosted = hosted_mcp::router(store).await?;
+        app = app.merge(hosted);
+        info!(%address, "Hosted MCP mounted on single authenticated listener at /mcp");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("Lighting server failed")?;
+    } else if let Some(port) = hosted_port {
+        if port == 0
+            || public_demo
+            || identity_mode != lighting_service::identity::IdentityMode::Require
+        {
+            bail!("hosted MCP requires a nonzero port and private service in require-auth mode");
+        }
+        let hosted_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .context("failed to bind the private hosted MCP listener")?;
+        let hosted = hosted_mcp::router(store).await?;
+        info!(%port, "Hosted MCP qualification listener enabled on loopback");
+        let (stop, mut hosted_stop) = tokio::sync::watch::channel(false);
+        let native_stop = async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+        };
+        let hosted_stop = async move {
+            let _ = hosted_stop.wait_for(|stopping| *stopping).await;
+        };
+        tokio::try_join!(
+            async {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(native_stop)
+                    .await
+            },
+            async {
+                axum::serve(hosted_listener, hosted)
+                    .with_graceful_shutdown(hosted_stop)
+                    .await
+            },
+        )
+        .context("Lighting servers failed")?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("Lighting server failed")?;
+    }
 
     Ok(())
 }
@@ -1034,6 +1106,7 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         "rust_toolchain": "1.98.1",
         "edition": "2024",
         "expected_surrealdb": EXPECTED_SURREALDB_VERSION,
+        "qualified_surrealdb_versions": QUALIFIED_SURREALDB_VERSIONS,
         "storage": config.storage,
         "endpoint": config.endpoint,
         "namespace": config.namespace,
@@ -1124,7 +1197,7 @@ async fn doctor(json_output: bool) -> anyhow::Result<()> {
         .unwrap_or(serde_json::Value::Null);
     let server_matches = server_version
         .as_deref()
-        .is_some_and(|version| version.contains(EXPECTED_SURREALDB_VERSION));
+        .is_some_and(is_qualified_surrealdb_version);
     let native = lighting_store_surreal::schema::NATIVE_SCHEMA_VERSION;
     let missing_canonical_tables = store.missing_canonical_tables().await?;
     let missing_canonical_indexes = store.missing_canonical_indexes().await?;
@@ -1202,8 +1275,21 @@ fn service_address() -> anyhow::Result<SocketAddr> {
 
     let public_container_bind =
         env::var("WARDEN_PUBLIC_DEMO").ok().as_deref() == Some("1") && host == "0.0.0.0";
-    if host != "127.0.0.1" && host != "localhost" && !public_container_bind {
-        bail!("Lighting supports localhost binding, or 0.0.0.0 only in WARDEN_PUBLIC_DEMO mode");
+    let authenticated_container_bind = env::var("LIGHTING_ALLOW_NON_LOOPBACK_AUTH").ok().as_deref()
+        == Some("1")
+        && host == "0.0.0.0"
+        && env::var("WARDEN_PUBLIC_DEMO").ok().as_deref() != Some("1")
+        && env::var("LIGHTING_AUTH_MODE")
+            .ok()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("require"));
+    if host != "127.0.0.1"
+        && host != "localhost"
+        && !public_container_bind
+        && !authenticated_container_bind
+    {
+        bail!(
+            "Lighting supports localhost binding, or 0.0.0.0 only in WARDEN_PUBLIC_DEMO=1 or LIGHTING_ALLOW_NON_LOOPBACK_AUTH=1 with LIGHTING_AUTH_MODE=require"
+        );
     }
 
     format!("{host}:{port}")
@@ -1214,5 +1300,23 @@ fn service_address() -> anyhow::Result<SocketAddr> {
 async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::error!(%error, "Failed to listen for shutdown signal");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_qualified_surrealdb_version;
+
+    #[test]
+    fn surrealdb_version_allowlist_is_exact() {
+        assert!(is_qualified_surrealdb_version("4.0.1"));
+        assert!(is_qualified_surrealdb_version("4.0.2"));
+        assert!(is_qualified_surrealdb_version("surrealdb-4.0.1"));
+        assert!(is_qualified_surrealdb_version("surrealdb-4.0.2"));
+        assert!(!is_qualified_surrealdb_version("4.0.3"));
+        assert!(!is_qualified_surrealdb_version("4.0.10"));
+        assert!(!is_qualified_surrealdb_version("4.0.1-beta"));
+        assert!(!is_qualified_surrealdb_version("3.0.0"));
+        assert!(!is_qualified_surrealdb_version(""));
     }
 }

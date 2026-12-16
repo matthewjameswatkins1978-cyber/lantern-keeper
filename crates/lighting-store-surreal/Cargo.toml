@@ -9,12 +9,14 @@ license.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 lighting-core = { path = "../lighting-core" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 surrealdb.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+webpki-roots = "1"
 
 [dev-dependencies]
 dotenvy.workspace = true

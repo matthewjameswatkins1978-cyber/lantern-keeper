@@ -1,0 +1,46 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lantern-keeper-earth-qual",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": false
+  },
+  "containers": [
+    {
+      "class_name": "LanternContainer",
+      "image": "../../Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "LANTERN_CONTAINER",
+        "class_name": "LanternContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["LanternContainer"]
+    }
+  ],
+  "vars": {
+    "WARDEN_PUBLIC_DEMO": "0",
+    "LIGHTING_HOST": "0.0.0.0",
+    "LIGHTING_PORT": "4317",
+    "LIGHTING_ALLOW_NON_LOOPBACK_AUTH": "1",
+    "LIGHTING_HOSTED_MCP_MOUNT": "1",
+    "LIGHTING_AUTH_MODE": "require",
+    "LIGHTING_STORAGE": "remote-surreal",
+    "LIGHTING_SURREAL_AUTH_LEVEL": "database",
+    "LIGHTING_SURREAL_ENDPOINT": "wss://<earth-instance-id>.surrealdb.earth",
+    "LIGHTING_SURREAL_NAMESPACE": "lk_home_001_qual",
+    "LIGHTING_SURREAL_DATABASE": "lantern_qual",
+    "LIGHTING_SURREAL_USERNAME": "<qualification-db-user>",
+    "RUST_LOG": "info"
+  }
+}

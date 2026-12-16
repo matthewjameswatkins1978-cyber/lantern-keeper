@@ -60,6 +60,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let store_config = StoreConfig {
         storage: "embedded-surrealkv".to_owned(),
+        auth_level: "root".to_owned(),
         path: env::var("LANTERN_M4_AUTHORITY_STORE")?.into(),
         endpoint: "ws://127.0.0.1:8000".to_owned(),
         namespace: "lantern_m4".to_owned(),

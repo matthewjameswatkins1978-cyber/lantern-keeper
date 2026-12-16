@@ -37,6 +37,9 @@ pub const EXPORT_GROUPS: [(&str, &[&str]); 5] = [
             "bounded_receipt",
             "bounded_cas",
             "bridge_intent",
+            "hosted_remember_replay",
+            "hosted_history",
+            "hosted_source_alias",
             // The access plane. Without these a native backup loses every
             // credential and grant, and a migrated enrolment arrives inert.
             "access_principal",
@@ -55,6 +58,7 @@ pub const EXPORT_GROUPS: [(&str, &[&str]); 5] = [
             "epistemic_claim",
             "belief",
             "memory_item",
+            "hosted_note",
             "memory_relation",
             "trace",
             "proposal",

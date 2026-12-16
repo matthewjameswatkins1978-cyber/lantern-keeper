@@ -103,10 +103,12 @@ async fn ember_cli_journey() -> Result<(), Box<dyn std::error::Error>> {
         printed["conversion"], report,
         "printed report must equal the report file"
     );
-    // mutation_receipt is declared incompatible, so the run is honestly incomplete.
+    // mutation_receipt now archives known hosted layouts; this minimal row lacks
+    // envelope_version/scope_hash so it is refused (unrecognised_history_layout)
+    // and --require-complete still fails honestly.
     assert_eq!(printed["complete"], false, "{printed}");
-    assert_eq!(report["rows_incompatible"], 1, "{report}");
-    assert_eq!(report["rows_refused"], 0, "{report}");
+    assert_eq!(report["rows_incompatible"], 0, "{report}");
+    assert_eq!(report["rows_refused"], 1, "{report}");
     let converted_hash = printed["export"]["export_hash"]
         .as_str()
         .expect("export hash")

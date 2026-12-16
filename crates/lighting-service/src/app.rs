@@ -184,12 +184,20 @@ pub fn build_router(state: AppState) -> Router {
                     axum::routing::get(crate::join_routes::get_join),
                 )
                 .route(
+                    "/api/v1/machine-enrollment",
+                    axum::routing::post(crate::join_routes::enroll_machine_recipient),
+                )
+                .route(
                     "/api/v1/joins/{request_id}/decide",
                     axum::routing::post(crate::join_routes::decide_join),
                 )
                 .route(
                     "/api/v1/principals/{principal_id}/role",
                     axum::routing::post(crate::join_routes::change_role),
+                )
+                .route(
+                    "/api/v1/principals/{principal_id}/credentials/revoke",
+                    axum::routing::post(crate::join_routes::revoke_credential),
                 )
                 .route(
                     "/api/v1/foreman/queue",

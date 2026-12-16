@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use lighting_core::identity::{Access, Caller, IdentityError, authorize};
 use lighting_migrate::{
     D1ImportError, Disposition, convert_d1_export, convert_d1_file_to_logical_export,
-    parse_d1_export, write_logical_export,
+    parse_d1_export, semantic_canonical_hash, write_logical_export,
 };
 use lighting_store_surreal::{
     StoreConfig, SurrealEpistemicRepository, SurrealIdentityRepository, SurrealLedgerRepository,
@@ -101,6 +101,90 @@ fn flushes(report: &lighting_migrate::ConversionReport) {
     }
 }
 
+#[test]
+fn hosted_notes_preserve_exact_scope_and_replay_without_inventing_holders() {
+    let scope = lighting_core::Scope::from([("project".to_owned(), "fictional".to_owned())]);
+    let scope_hash = lighting_core::scope_hash(&scope);
+    let principal = "fixture-agent";
+    let caller_key = "note-1";
+    let key = lighting_store_d1::idempotency_composite_key(principal, &scope_hash, caller_key);
+    let body = "A fictional note: O'Brien\r\n雪";
+    let content_hash = lantern_mcp_core::sha256_hex(body);
+    let source_id = &content_hash[..32];
+    let envelope = lighting_store_d1::WRITE_ENVELOPE_VERSION;
+    let payload_hash = lantern_mcp_core::remember_payload_hash(envelope, &key, &content_hash);
+    let memory_id = lantern_mcp_core::deterministic_id("memory", &key, &payload_hash);
+    let receipt_id = lantern_mcp_core::deterministic_id("receipt", &key, &payload_hash);
+    let at = "2026-12-14T00:00:00.000000000Z";
+    let result = serde_json::json!({
+        "receipt_id": receipt_id, "source_id": source_id, "memory_id": memory_id,
+        "envelope_version": envelope, "accepted_at": at, "scope_hash": scope_hash, "replayed": false,
+    }).to_string();
+    let sql_body = body.replace('\'', "''");
+    let source_and_notes = format!(
+        "INSERT INTO source (id,kind,title,content,fingerprint,created_at) VALUES ('{source_id}','note','fixture','{sql_body}','{content_hash}','{at}');
+        INSERT INTO memory_item (id,scope_hash,content,kind,salience,archived,payload,created_at,source_id,actor) VALUES
+        ('{memory_id}','{scope_hash}','{sql_body}','note',0,0,'{sql_body}','{at}','{source_id}','{principal}'),
+        ('seed-fixture','{scope_hash}','{sql_body}','note',0,0,'{sql_body}','{at}','{source_id}','import:hosted-seed-sql-v1');"
+    );
+    let replay_sql = format!(
+        "INSERT INTO remember_idempotency (key,principal,scope_hash,idempotency_key,payload_hash,result_json,created_at)
+         VALUES ('{key}','{principal}','{scope_hash}','{caller_key}','{payload_hash}','{result}','{at}');"
+    );
+    let source_alias_sql = format!(
+        "INSERT INTO source_alias (scope_hash,alias_norm,source_id,created_at) VALUES ('{scope_hash}','fictional alias','{source_id}','{at}');"
+    );
+    let input = format!("{source_and_notes}\n{replay_sql}\n{source_alias_sql}");
+    let outcome = convert_d1_export(&parse_d1_export(&input).unwrap());
+    assert!(outcome.is_complete(), "{:?}", outcome.report);
+    for (record_id, actor) in [
+        (format!("hosted_note:{memory_id}"), principal),
+        (
+            "hosted_note:`seed-fixture`".to_owned(),
+            "import:hosted-seed-sql-v1",
+        ),
+    ] {
+        let note = outcome
+            .records
+            .iter()
+            .find(|r| r.record["id"] == record_id)
+            .unwrap();
+        assert_eq!(note.record["content"], body);
+        assert_eq!(note.record["payload"], body);
+        assert_eq!(note.record["scope_hash"], scope_hash);
+        assert_eq!(note.record["source_id"], source_id);
+        assert_eq!(note.record["actor"], actor);
+        assert!(note.record.get("holder_actor_id").is_none());
+    }
+    let replay = outcome
+        .records
+        .iter()
+        .find(|r| r.table == "hosted_remember_replay")
+        .unwrap();
+    assert_eq!(replay.record["key"], key);
+    assert_eq!(replay.record["payload_hash"], payload_hash);
+    assert_eq!(replay.record["result_json"], result);
+
+    let bad_replay = replay_sql.replace(&payload_hash, &"0".repeat(64));
+    let refused =
+        convert_d1_export(&parse_d1_export(&format!("{source_and_notes}\n{bad_replay}")).unwrap());
+    assert!(!refused.is_complete());
+    assert_eq!(family(&refused, "remember_idempotency").rows_archived, 1);
+    assert!(
+        refused
+            .records
+            .iter()
+            .all(|r| r.table != "hosted_remember_replay")
+    );
+
+    let bogus_scope = input.replace(&scope_hash, "unbound");
+    let refused = convert_d1_export(&parse_d1_export(&bogus_scope).unwrap());
+    assert_eq!(
+        family(&refused, "memory_item").refused["noncanonical_hosted_scope_hash"],
+        2
+    );
+}
+
 #[tokio::test]
 async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::error::Error>> {
     let sql = tokio::fs::read_to_string(fixture()).await?;
@@ -148,33 +232,50 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         claims.refused
     );
 
-    // belief_revision is declared INCOMPATIBLE rather than refused: native BeliefRevision
+    // belief_revision is archived rather than asserted as native history: BeliefRevision
     // requires trace_id and transition_type that the hosted row does not carry, and
     // synthesising either would fabricate provenance.
     let revisions = family(&outcome, "belief_revision");
     assert_eq!(revisions.rows_converted, 0);
     assert!(
-        matches!(revisions.disposition, Disposition::Incompatible { .. }),
-        "belief_revision must be declared incompatible, got {:?}",
+        matches!(revisions.disposition, Disposition::Archived { .. }),
+        "belief_revision must be archived, got {:?}",
         revisions.disposition
     );
 
-    // Four families have no native home and are named, with counts.
-    for (d1_table, rows) in [
-        ("remember_idempotency", 1),
-        ("mutation_receipt", 1),
-        ("access_idempotency", 1),
-        ("source_alias", 1),
-    ] {
-        let entry = family(&outcome, d1_table);
-        assert!(
-            matches!(entry.disposition, Disposition::Incompatible { .. }),
-            "{d1_table} must be declared incompatible, got {:?}",
-            entry.disposition
-        );
-        assert_eq!(entry.rows_read, rows);
-        assert_eq!(entry.rows_converted, 0);
-    }
+    assert_eq!(revisions.rows_archived, 2);
+    let legacy_receipt = family(&outcome, "mutation_receipt");
+    assert!(matches!(
+        legacy_receipt.disposition,
+        Disposition::Archived { .. }
+    ));
+    assert_eq!(legacy_receipt.rows_archived, 1);
+    let unprovable_replay = family(&outcome, "remember_idempotency");
+    assert_eq!(unprovable_replay.rows_archived, 1);
+    assert_eq!(
+        unprovable_replay.refused["noncanonical_hosted_scope_hash"],
+        1
+    );
+    let access_idem = family(&outcome, "access_idempotency");
+    assert!(
+        matches!(access_idem.disposition, Disposition::Incompatible { .. }),
+        "access_idempotency must be declared incompatible, got {:?}",
+        access_idem.disposition
+    );
+    assert_eq!(access_idem.rows_read, 1);
+    assert_eq!(access_idem.rows_converted, 0);
+
+    let alias_entry = family(&outcome, "source_alias");
+    assert_eq!(
+        alias_entry.disposition,
+        Disposition::Converted {
+            native_table: "hosted_source_alias".to_owned()
+        }
+    );
+    assert_eq!(alias_entry.rows_read, 1);
+    assert_eq!(alias_entry.rows_converted, 0);
+    assert_eq!(alias_entry.rows_archived, 1);
+    assert_eq!(alias_entry.refused["noncanonical_hosted_scope_hash"], 1);
 
     assert!(matches!(
         family(&outcome, "schema_meta").disposition,
@@ -188,6 +289,8 @@ async fn every_family_is_either_converted_or_named() -> Result<(), Box<dyn std::
         outcome.report.rows_converted
             + outcome.report.rows_refused
             + outcome.report.rows_incompatible
+            + revisions.rows_archived
+            + legacy_receipt.rows_archived
             + family(&outcome, "schema_meta").rows_read
     );
 
@@ -361,7 +464,13 @@ async fn schema_mismatch_refuses_the_record_and_names_the_column()
         !outcome.is_complete(),
         "a refusal makes the conversion incomplete"
     );
-    assert!(outcome.records.is_empty());
+    // LK-CUTOVER-MIGRATION-DELTA-001 preservation rule: a refused claim/belief row
+    // is also carried verbatim as hosted_history evidence - counted archived and
+    // refused, never dropped, never converted.
+    assert_eq!(entry.rows_archived, 1);
+    assert!(outcome.records.iter().any(|r| r.table == "hosted_history"
+        && r.record["family"] == "epistemic_claim"
+        && r.record["source_row"]["id"] == "claim_x"));
     Ok(())
 }
 
@@ -555,4 +664,419 @@ fn equivalent(field: &str, expected: &Value, actual: &Value) -> bool {
         }
     }
     expected == actual
+}
+
+#[tokio::test]
+async fn native_unmapped_claim_packed_graph_relation_and_active_belief_convert_verbatim()
+-> Result<(), Box<dyn std::error::Error>> {
+    let claim_payload = serde_json::json!({
+        "id": "claim-native-unmapped-1",
+        "episode_id": null,
+        "source_id": "src-1",
+        "evidence_span": null,
+        "subject_key": "legacy:note.md",
+        "predicate_key": null,
+        "predicate_candidate": "rule",
+        "predicate_status": "unmapped",
+        "value": "Never store secrets.",
+        "scope": {},
+        "scope_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "polarity": true,
+        "originator_actor_id": "basic-memory",
+        "speaker_actor_id": "basic-memory",
+        "transmitter_actor_id": "basic-memory",
+        "holder_actor_id": "legacy:shared",
+        "stance": "unobserved",
+        "framing_path": [],
+        "confidence": 0.35,
+        "known_at": "2026-11-26T21:56:43.647894700Z",
+        "valid_from": null,
+        "valid_to": null,
+        "extractor": "basic-memory-import",
+        "extractor_version": "1",
+        "created_at": "2026-11-26T21:56:43.647894700Z",
+        "dedupe_key": "legacy:note.md||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|Never store secrets."
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let relation_payload = serde_json::json!({
+        "id": "rel-native-packed-1",
+        "in_id": "src-1",
+        "out_id": "basic-memory:Target",
+        "relation_type": "replaces",
+        "origin": "basic-memory-cloud",
+        "confidence": 1.0,
+        "resolved": false,
+        "created_at": "2026-11-26T21:54:41.496553600Z",
+        "dedupe_key": "src-1|replaces|basic-memory:Target"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let bad_claim_payload = serde_json::json!({
+        "id": "claim-bad-status",
+        "episode_id": null,
+        "source_id": null,
+        "evidence_span": null,
+        "subject_key": "subj-a",
+        "predicate_key": null,
+        "predicate_candidate": "rule",
+        "predicate_status": "unmapped",
+        "value": "val",
+        "scope": {},
+        "scope_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "polarity": true,
+        "originator_actor_id": "basic-memory",
+        "speaker_actor_id": "basic-memory",
+        "transmitter_actor_id": null,
+        "holder_actor_id": null,
+        "stance": "unobserved",
+        "framing_path": [],
+        "confidence": 0.5,
+        "known_at": "2026-11-26T21:56:43Z",
+        "valid_from": null,
+        "valid_to": null,
+        "extractor": "basic-memory-import",
+        "extractor_version": "1",
+        "created_at": "2026-11-26T21:56:43Z",
+        "dedupe_key": "d-bad"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let active_belief_payload = serde_json::json!({
+        "id": "belief-native-active-1",
+        "holder_key": "matthew",
+        "subject_key": "workshop.topic",
+        "predicate_key": "preference",
+        "current_value": "uses earth",
+        "scope": {"project": "workshop"},
+        "scope_hash": "6e472aac89ab96515920db03a1991f6bcd5f7051d41c25ae9fb1e619d0c538e2",
+        "state": "active",
+        "confidence": 0.9,
+        "trust_class": "migrated_canonical",
+        "known_from": "2026-11-25T00:00:00Z",
+        "known_to": null,
+        "valid_from": null,
+        "valid_to": null,
+        "stale": false,
+        "stale_since": null,
+        "stale_reason": null,
+        "dependency_generation": 0,
+        "created_at": "2026-11-25T00:00:00Z",
+        "updated_at": "2026-11-25T00:00:00Z"
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let sql = format!(
+        "INSERT INTO epistemic_claim (id,scope_hash,subject_key,predicate_key,predicate_candidate,predicate_status,value,polarity,speaker_actor_id,holder_actor_id,dedupe_key,episode_id,source_id,payload,known_at,created_at) VALUES \
+         ('claim-native-unmapped-1','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','legacy:note.md',NULL,'rule','unmapped','Never store secrets.',1,'basic-memory','legacy:shared','d1',NULL,'src-1','{claim_payload}','2026-11-26T21:56:43.647894700Z','2026-11-26T21:56:43.647894700Z'),\
+         ('rel-native-packed-1','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','src-1','replaces',NULL,'resolved','basic-memory:Target',1,NULL,NULL,'rel-k',NULL,NULL,'{relation_payload}','2026-11-26T21:54:41.496553600Z','2026-11-26T21:54:41.496553600Z'),\
+         ('claim-bad-status','e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855','subj-a',NULL,'rule','resolved','val',1,'basic-memory',NULL,'d-bad',NULL,NULL,'{bad_claim_payload}','2026-11-26T21:56:43Z','2026-11-26T21:56:43Z');\n\
+         INSERT INTO belief (id,scope_hash,scope,holder_key,subject_key,predicate_key,current_value,state,stale,stale_since,stale_reason,dependency_generation,updated_at,payload) VALUES \
+         ('belief-native-active-1','6e472aac89ab96515920db03a1991f6bcd5f7051d41c25ae9fb1e619d0c538e2','{{\"project\":\"workshop\"}}','matthew','workshop.topic','preference','uses earth','Active',0,NULL,NULL,0,'2026-11-25T00:00:00Z','{active_belief_payload}');"
+    );
+
+    let export = lighting_migrate::parse_d1_export(&sql)?;
+    let outcome = lighting_migrate::convert_d1_export(&export);
+
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(claims.rows_read, 3);
+    assert_eq!(claims.rows_converted, 2, "{claims:?}");
+    assert_eq!(claims.refused.get("status_key_disagreement"), Some(&1));
+    assert_eq!(claims.warnings.get("routed_to_memory_relation"), Some(&1));
+
+    let beliefs = family(&outcome, "belief");
+    assert_eq!(beliefs.rows_read, 1);
+    assert_eq!(beliefs.rows_converted, 1, "{beliefs:?}");
+
+    assert!(outcome.records.iter().any(|r| r.table == "epistemic_claim"
+        && r.record["id"] == "epistemic_claim:`claim-native-unmapped-1`"));
+    assert!(outcome.records.iter().any(|r| r.table == "memory_relation"
+        && r.record["id"] == "memory_relation:`rel-native-packed-1`"));
+    assert!(
+        outcome
+            .records
+            .iter()
+            .any(|r| r.table == "belief" && r.record["id"] == "belief:`belief-native-active-1`")
+    );
+
+    // Restore into SurrealDB to prove native readability of both Claim and GraphRelation.
+    let dir = std::env::temp_dir().join(format!(
+        "lk-mig-claim-rel-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let export_dir = dir.join("export");
+    lighting_migrate::write_logical_export(&sql, &export_dir, None).await?;
+    let mut cfg = lighting_store_surreal::StoreConfig::from_env();
+    cfg.storage = "embedded-surrealkv".to_owned();
+    cfg.auth_level = "root".to_owned();
+    cfg.path = dir.join("kv");
+    cfg.namespace = "test_mig".to_owned();
+    cfg.database = "test_mig".to_owned();
+    let store = lighting_store_surreal::SurrealStore::connect(&cfg).await?;
+    store.initialise_schema().await?;
+    let summary = store.restore_from(&export_dir).await?;
+    // 3 native records + the status-disagreeing claim preserved verbatim as
+    // hosted_history (migration-delta preservation rule; still counted refused).
+    assert_eq!(summary.created, 4);
+    assert!(summary.verified);
+
+    let repo = lighting_store_surreal::SurrealEpistemicRepository::new(store.clone());
+    let relations = lighting_core::EpistemicRepository::list_relations(&repo).await?;
+    assert_eq!(relations.len(), 1);
+    assert_eq!(relations[0].id.as_str(), "rel-native-packed-1");
+    assert_eq!(relations[0].relation_type, "replaces");
+    store.shutdown().await?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn wrangler_replace_literals_and_trigger_body_parse_losslessly() {
+    // Actual Wrangler shapes, synthetic content only: replace(...,'\n',char(10))
+    // nested with char(13), a doubled quote and Unicode inside the literal, raw
+    // CRLF inside a plain literal, and a CREATE TRIGGER whose body contains ';'
+    // inside both a statement and a string literal.
+    let sql = "CREATE TRIGGER belief_cas_expected AFTER UPDATE ON belief BEGIN SELECT RAISE(ABORT, 'revision;conflict'); END;\r\n\
+INSERT INTO source (id,kind,title,content,fingerprint,created_at) VALUES \
+('s-replace','note','t; x', replace(replace('a\\nb\\r\\nO''Brien \u{96ea}','\\n',char(10)),'\\r',char(13)),'fp1','2026-12-16 03:04:05'),\
+('s-raw','note','raw','x\r\ny','fp2','2026-12-16T03:04:05Z');\r\n";
+    let export = parse_d1_export(sql).expect("wrangler-shaped export parses");
+    assert_eq!(
+        export.ignored_statements, 1,
+        "trigger consumed as one statement"
+    );
+    let rows = export.rows("source");
+    assert_eq!(rows.len(), 2);
+    let content = match &rows[0].values["content"] {
+        lighting_migrate::D1Value::Text(value) => value.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(content, "a\nb\r\nO'Brien \u{96ea}");
+    let raw = match &rows[1].values["content"] {
+        lighting_migrate::D1Value::Text(value) => value.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(
+        raw, "x\r\ny",
+        "raw CRLF inside a literal is preserved byte-exactly"
+    );
+}
+
+#[test]
+fn capitalised_and_synonym_vocabularies_convert_and_unknown_trust_stays_unknown() {
+    let esc = |value: &serde_json::Value| value.to_string().replace('\'', "''");
+    let belief1_payload = esc(&serde_json::json!({
+        "scope": {"project": "workshop"}, "confidence": 0.9, "trust_class": "migrated_canonical"
+    }));
+    let belief2_payload = esc(&serde_json::json!({
+        "scope": {"project": "workshop"}, "confidence": "high", "trust_class": "hosted-legacy"
+    }));
+    let claim_payload = |status_note: &str| {
+        esc(&serde_json::json!({
+            "subject": "subj", "scope": {}, "confidence": 0.5,
+            "originator_actor_id": "speaker1", "note": status_note
+        }))
+    };
+    let sql = format!(
+        "INSERT INTO belief (id,scope_hash,scope,holder_key,subject_key,predicate_key,current_value,state,stale,stale_since,stale_reason,dependency_generation,updated_at,payload) VALUES \
+         ('b-cap','h','{{\"project\":\"workshop\"}}','matthew','workshop.topic','preference','uses earth','Active',0,NULL,NULL,0,'2026-12-16 03:04:05','{belief1_payload}'),\
+         ('b-unknown-trust','h','{{\"project\":\"workshop\"}}','matthew','workshop.other','preference','uses moons','sound',0,NULL,NULL,0,'2026-12-16T04:05:06+00:00','{belief2_payload}');\n\
+         INSERT INTO epistemic_claim (id,subject_key,predicate_key,predicate_candidate,predicate_status,value,polarity,speaker_actor_id,dedupe_key,known_at,created_at,payload) VALUES \
+         ('c-resolved','subj','prefers',NULL,'Resolved','tea',1,'speaker1','dk-resolved','2026-12-16 03:04:05','2026-12-16 03:04:05','{p1}'),\
+         ('c-unmapped','subj',NULL,'rule','Unmapped','coffee',1,'speaker1','dk-unmapped','2026-12-16T03:04:05Z','2026-12-16T03:04:05Z','{p2}'),\
+         ('c-candidate','subj',NULL,'rule','Candidate','water',1,'speaker1','dk-candidate','2026-12-16T03:04:05+00:00','2026-12-16T03:04:05+00:00','{p3}');",
+        p1 = claim_payload("resolved"),
+        p2 = claim_payload("unmapped"),
+        p3 = claim_payload("candidate"),
+    );
+    let export = parse_d1_export(&sql).expect("synthetic export parses");
+    let outcome = convert_d1_export(&export);
+
+    let beliefs = family(&outcome, "belief");
+    assert_eq!(beliefs.rows_converted, 2, "{beliefs:?}");
+    assert_eq!(beliefs.refused.values().sum::<usize>(), 0, "{beliefs:?}");
+    let decoded = |id: &str| -> Value {
+        let record = outcome
+            .records
+            .iter()
+            .find(|r| r.table == "belief" && r.record["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("belief {id} converted"));
+        serde_json::from_str(record.record["payload"].as_str().expect("payload string"))
+            .expect("converted belief payload decodes")
+    };
+    assert_eq!(decoded("belief:`b-cap`")["state"], "active");
+    let unknown = decoded("belief:`b-unknown-trust`");
+    assert_eq!(
+        unknown["trust_class"], "unknown",
+        "unknown trust is never upgraded"
+    );
+    assert_eq!(unknown["confidence"], 0.5);
+
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(claims.rows_converted, 3, "{claims:?}");
+    assert_eq!(claims.refused.values().sum::<usize>(), 0, "{claims:?}");
+    let claim_status = |id: &str| -> String {
+        let record = outcome
+            .records
+            .iter()
+            .find(|r| r.table == "epistemic_claim" && r.record["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("claim {id} converted"));
+        let payload: Value =
+            serde_json::from_str(record.record["payload"].as_str().expect("payload string"))
+                .unwrap();
+        payload["predicate_status"]
+            .as_str()
+            .expect("status")
+            .to_owned()
+    };
+    assert_eq!(claim_status("epistemic_claim:`c-resolved`"), "resolved");
+    assert_eq!(claim_status("epistemic_claim:`c-unmapped`"), "unmapped");
+    assert_eq!(claim_status("epistemic_claim:`c-candidate`"), "candidate");
+}
+
+#[test]
+fn unconvertible_belief_is_preserved_verbatim_not_dropped() {
+    // Scope values the native string->string Scope cannot carry: the row must
+    // survive whole as hosted evidence, counted, never silently dropped.
+    let payload = serde_json::json!({
+        "scope": {"project": 123}, "confidence": 0.5, "trust_class": "migrated_canonical"
+    })
+    .to_string()
+    .replace('\'', "''");
+    let sql = format!(
+        "INSERT INTO belief (id,scope_hash,scope,holder_key,subject_key,predicate_key,current_value,state,stale,dependency_generation,updated_at,payload) VALUES \
+         ('b-scope','h','{{\"project\":123}}','matthew','workshop.topic','preference','uses earth','sound',0,0,'2026-12-16T03:04:05Z','{payload}');"
+    );
+    let export = parse_d1_export(&sql).expect("synthetic export parses");
+    let outcome = convert_d1_export(&export);
+    let beliefs = family(&outcome, "belief");
+    assert_eq!(beliefs.rows_read, 1);
+    assert_eq!(beliefs.rows_converted, 0, "{beliefs:?}");
+    assert_eq!(beliefs.rows_archived, 1, "preserved verbatim: {beliefs:?}");
+    assert_eq!(
+        beliefs.refused.get("belief_scope_unrepresentable"),
+        Some(&1),
+        "{beliefs:?}"
+    );
+    assert!(outcome.records.iter().any(|r| r.table == "hosted_history"
+        && r.record["family"] == "belief"
+        && r.record["source_row"]["id"] == "b-scope"
+        && r.record["source_row"]["current_value"] == "uses earth"));
+}
+
+#[test]
+fn semantic_canonical_hash_ignores_order_and_utc_encoding_not_material_differences() {
+    let record = |table: &str, value: Value| lighting_store_surreal::LogicalRecord {
+        table: table.to_owned(),
+        record: value,
+    };
+    let a = vec![
+        record(
+            "belief",
+            serde_json::json!({
+                "id": "b1",
+                "updated_at": "2026-12-16T03:04:05+00:00",
+                "payload": "{\"known_at\":\"2026-12-16T03:04:05.000+00:00\",\"x\":1}",
+                "confidence": 1.0
+            }),
+        ),
+        record(
+            "source",
+            serde_json::json!({"id": "s1", "created_at": "2026-12-16 03:04:05"}),
+        ),
+    ];
+    // Same instants in Z form, payload keys reordered, space-form timestamp in
+    // SQLite form, integer 1 for 1.0, and record order permuted.
+    let b = vec![
+        record(
+            "source",
+            serde_json::json!({"id": "s1", "created_at": "2026-12-16T03:04:05Z"}),
+        ),
+        record(
+            "belief",
+            serde_json::json!({
+                "confidence": 1,
+                "payload": "{\"x\":1,\"known_at\":\"2026-12-16T03:04:05Z\"}",
+                "updated_at": "2026-12-16T03:04:05Z",
+                "id": "b1"
+            }),
+        ),
+    ];
+    assert_eq!(semantic_canonical_hash(&a), semantic_canonical_hash(&b));
+
+    let mut material = a.clone();
+    material[0].record["confidence"] = serde_json::json!(0.5);
+    assert_ne!(
+        semantic_canonical_hash(&a),
+        semantic_canonical_hash(&material)
+    );
+
+    let mut instant = a.clone();
+    instant[0].record["updated_at"] = serde_json::json!("2026-12-16T03:04:06+00:00");
+    assert_ne!(
+        semantic_canonical_hash(&a),
+        semantic_canonical_hash(&instant)
+    );
+
+    let mut missing = a.clone();
+    missing[0]
+        .record
+        .as_object_mut()
+        .expect("object")
+        .remove("confidence");
+    assert_ne!(
+        semantic_canonical_hash(&a),
+        semantic_canonical_hash(&missing)
+    );
+}
+
+#[test]
+fn ddl_comments_with_apostrophes_and_semicolons_do_not_swallow_inserts() {
+    // Regression (Mimo rerun at b4ce2c4): an apostrophe inside a -- comment in
+    // real DDL opened a fake string in consume_statement and swallowed every
+    // following access_* INSERT (4065 rows read instead of 4088).
+    let sql = "-- request's unique receipt; seeded prose\n\
+CREATE TABLE access_principal (id TEXT);\n\
+/* don't; break */\n\
+CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT RAISE(ABORT, 'x;y'); END;\n\
+INSERT INTO access_principal (id) VALUES ('p1'), ('p2');\n";
+    let export = parse_d1_export(sql).expect("comment-bearing DDL parses");
+    assert_eq!(export.ignored_statements, 2, "table + trigger consumed");
+    assert_eq!(export.row_count("access_principal"), 2);
+}
+
+#[test]
+fn hosted_claim_payload_hardening_keeps_native_decodeability() {
+    // Non-number confidence, unknown stance and a non-string scope entry must
+    // not sink the row to payload_not_native_*: confidence falls back to the
+    // documented 0.5, stance to unobserved, scope keeps its string entries
+    // (the same entries scope_hash is computed from).
+    let payload = serde_json::json!({
+        "subject": "subj", "scope": {"project": "workshop", "rank": 3},
+        "confidence": "high", "stance": "bogus", "originator_actor_id": "speaker1"
+    })
+    .to_string()
+    .replace('\'', "''");
+    let sql = format!(
+        "INSERT INTO epistemic_claim (id,subject_key,predicate_key,predicate_candidate,predicate_status,value,polarity,speaker_actor_id,dedupe_key,known_at,created_at,payload) VALUES \
+         ('c-hardened','subj',NULL,'rule','proposed','tea',1,'speaker1','dk-hardened','2026-12-16 03:04:05','2026-12-16 03:04:05','{payload}');"
+    );
+    let export = parse_d1_export(&sql).expect("synthetic export parses");
+    let outcome = convert_d1_export(&export);
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(claims.rows_converted, 1, "{claims:?}");
+    let record = outcome
+        .records
+        .iter()
+        .find(|r| r.table == "epistemic_claim")
+        .expect("claim converted");
+    let decoded: Value =
+        serde_json::from_str(record.record["payload"].as_str().expect("payload string")).unwrap();
+    assert_eq!(decoded["confidence"], 0.5);
+    assert_eq!(decoded["stance"], "unobserved");
+    assert_eq!(decoded["scope"], serde_json::json!({"project": "workshop"}));
 }

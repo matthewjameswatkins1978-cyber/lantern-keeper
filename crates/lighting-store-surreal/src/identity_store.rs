@@ -354,12 +354,15 @@ impl SurrealIdentityRepository {
         let mut response = self
             .store
             .query(
-                "UPSERT type::record('access_grant', $id) CONTENT {
+                "BEGIN TRANSACTION;
+                 DELETE access_grant WHERE principal = $principal AND scope = $scope;
+                 UPSERT type::record('access_grant', $id) CONTENT {
                     principal: $principal,
                     scope: $scope,
                     can_read: $can_read,
                     can_write: $can_write
-                 };",
+                 };
+                 COMMIT TRANSACTION;",
             )
             .bind(("id", id))
             .bind(("principal", principal.to_string()))

@@ -8,62 +8,59 @@
 //!
 //! The drill:
 //!
-//! 1. build a 600-record logical export of `trace` rows (the cheapest real family);
-//! 2. a child process restores it into an empty store;
-//! 3. the parent kills the child with `TerminateProcess` while it is still writing;
+//! 1. build a multi-batch logical export of `trace` rows (the cheapest real family);
+//! 2. a child process restores it into an empty store, signals stdout after its first
+//!    committed transaction batch, and parks;
+//! 3. the parent observes the committed-batch signal and abruptly kills the child
+//!    (`TerminateProcess` / `SIGKILL`) before any further batch can run;
 //! 4. the parent reopens the store, asserts it holds **some but not all** records
-//!    (otherwise the kill missed and the run proves nothing);
-//! 5. the parent re-runs the same restore and asserts it completes, verifies, and
-//!    creates exactly the records that were missing.
-//!
-//! Step 4 is the load-bearing one. A drill that kills too late finds a complete store
-//! and would otherwise look like a pass.
+//!    and that the committed checkpoint survived termination;
+//! 5. the parent re-runs the same restore and asserts it completes, verifies, skips
+//!    the surviving records, creates exactly the missing records, and matches a clean
+//!    restore's content hash and record counts.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use lighting_store_surreal::{
-    LogicalRecord, StoreConfig, SurrealEpistemicRepository, SurrealStore,
+    LogicalRecord, RESTORE_BATCH_RECORDS, StoreConfig, SurrealEpistemicRepository, SurrealStore,
     schema::NATIVE_SCHEMA_VERSION, write_logical_export,
 };
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+use tokio::process::Command;
 use uuid::Uuid;
 
 const CHILD_MARKER: &str = "LK_RESTORE_CHILD";
 const EXPORT_MARKER: &str = "LK_RESTORE_EXPORT";
 const STORE_MARKER: &str = "LK_RESTORE_STORE";
-// Raised from 600 after a hosted fast-runner completed all 600 inside kill_after() and the drill
-// failed with "this run proves nothing about interruption". That failure was correct: a drill that
-// only sometimes lands mid-restore is a check that sometimes proves nothing. 2000 records at the
-// measured ~2 ms/record means the kill lands mid-restore even on the fastest runner we have seen.
-/// Default record count. Debug runs 2000; release needs more headroom because the same work
-/// completes far faster there (observed: a release run finished all 2000 inside 4 s, which makes the
-/// drill prove nothing). Environment override: LK_RESTORE_DRILL_RECORDS.
+const READY_SIGNAL_PREFIX: &str = "LK_RESTORE_BATCH_COMMITTED:";
+
+/// Default record count: 6 restore batches (600 rows) so the first committed batch
+/// leaves substantial remaining work across multiple resumed batches while keeping
+/// both debug and release runs fast and deterministic.
+/// Environment override: LK_RESTORE_DRILL_RECORDS (must exceed RESTORE_BATCH_RECORDS).
 fn total_records() -> usize {
-    std::env::var("LK_RESTORE_DRILL_RECORDS")
+    let records = std::env::var("LK_RESTORE_DRILL_RECORDS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(if cfg!(debug_assertions) {
-            2_000
-        } else {
-            20_000
-        })
+        .unwrap_or(RESTORE_BATCH_RECORDS * 6);
+    assert!(
+        records > RESTORE_BATCH_RECORDS,
+        "LK_RESTORE_DRILL_RECORDS ({records}) must exceed RESTORE_BATCH_RECORDS ({RESTORE_BATCH_RECORDS}) so the drill spans multiple batches"
+    );
+    records
 }
-/// Long enough that a debug-build restore of 600 trace rows is still running; the
-/// assertion in step 4 fails loudly if it is not.
-/// Known edge, documented rather than hidden: if the kill lands before the child has initialised the
-/// store, the parent's later schema read fails with a manifest error ("Expected int, got none")
-/// instead of the drill's own "left nothing behind" message. Observed at 800 ms on this host. The
-/// guard still refuses to pass - it just refuses less legibly - and the fix is a pre-check, not a
-/// looser bound.
-////// Delay before the child is killed. Debug 4 s; release 2 s because the same work is faster there.
-/// Environment override: LK_RESTORE_DRILL_KILL_MS.
-fn kill_after() -> Duration {
-    let millis = std::env::var("LK_RESTORE_DRILL_KILL_MS")
+
+/// Maximum time the parent waits for the child to open the store and commit its
+/// first restore batch. Environment override: LK_RESTORE_DRILL_READY_TIMEOUT_MS.
+fn ready_timeout() -> Duration {
+    let millis = std::env::var("LK_RESTORE_DRILL_READY_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(if cfg!(debug_assertions) { 4_000 } else { 2_000 });
+        .unwrap_or(60_000);
     Duration::from_millis(millis)
 }
 
@@ -139,13 +136,23 @@ async fn an_interrupted_restore_resumes_and_never_loses_an_exported_record()
     let export_dir = scratch("export");
     let store_path = scratch("store");
 
-    // The child re-enters this binary and performs the restore that gets killed.
+    // The child re-enters this binary, commits the first restore batch, signals
+    // the parent, and parks until the parent abruptly terminates it.
     if std::env::var(CHILD_MARKER).is_ok() {
         let export_dir = PathBuf::from(std::env::var(EXPORT_MARKER)?);
         let store_path = PathBuf::from(std::env::var(STORE_MARKER)?);
         let store = open_migrated(&store_path).await?;
-        // Restore until killed. Any summary it would have produced is irrelevant.
-        store.restore_from(&export_dir).await?;
+        store
+            .restore_from_with_observer(&export_dir, |progress| {
+                if progress.total_created > 0 {
+                    println!("\n{READY_SIGNAL_PREFIX}{}", progress.total_created);
+                    let _ = std::io::stdout().flush();
+                    loop {
+                        std::thread::park();
+                    }
+                }
+            })
+            .await?;
         return Ok(());
     }
 
@@ -161,30 +168,94 @@ async fn an_interrupted_restore_resumes_and_never_loses_an_exported_record()
         .env(CHILD_MARKER, "1")
         .env(EXPORT_MARKER, &export_dir)
         .env(STORE_MARKER, &store_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
 
-    std::thread::sleep(kill_after());
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("restore child stdout was not piped")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("restore child stderr was not piped")?;
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+
+    let timeout = ready_timeout();
+    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut observed_stdout = Vec::new();
+    let committed_before_kill = match tokio::time::timeout(timeout, async {
+        while let Some(line) = stdout_lines.next_line().await? {
+            if let Some((_, raw_count)) = line.split_once(READY_SIGNAL_PREFIX) {
+                let count = raw_count.trim().parse::<usize>().map_err(|error| {
+                    format!("invalid committed batch count {raw_count:?}: {error}")
+                })?;
+                return Ok::<Option<usize>, Box<dyn std::error::Error>>(Some(count));
+            }
+            observed_stdout.push(line);
+        }
+        Ok(None)
+    })
+    .await
+    {
+        Ok(Ok(Some(count))) => count,
+        Ok(Ok(None)) => {
+            let status = child.wait().await?;
+            let stderr_output = stderr_task.await.unwrap_or_default();
+            return Err(format!(
+                "restore child exited ({status}) before committing a batch.\nstdout:\n{}\nstderr:\n{stderr_output}",
+                observed_stdout.join("\n")
+            )
+            .into());
+        }
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_output = stderr_task.await.unwrap_or_default();
+            return Err(format!(
+                "failed reading restore child signal: {error}\nstdout:\n{}\nstderr:\n{stderr_output}",
+                observed_stdout.join("\n")
+            )
+            .into());
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_output = stderr_task.await.unwrap_or_default();
+            return Err(format!(
+                "timed out after {timeout:?} waiting for restore child to commit its first batch.\nstdout:\n{}\nstderr:\n{stderr_output}",
+                observed_stdout.join("\n")
+            )
+            .into());
+        }
+    };
 
     // Abrupt: the restore has no chance to finish, flush or tidy up.
-    child.kill()?;
-    let _ = child.wait();
+    child.kill().await?;
+    let _ = child.wait().await;
+    let _ = stderr_task.await;
 
     let partial = trace_count(&store_path).await?;
     eprintln!(
-        "drill: interrupted restore left {partial} of {} trace records",
+        "drill: interrupted restore left {partial} of {} trace records (checkpoint signalled {committed_before_kill})",
         total_records()
     );
     assert!(
         partial > 0,
-        "the interrupted restore left nothing behind, so it never got as far as writing; \
-         raise LK_RESTORE_DRILL_KILL_MS"
+        "the interrupted restore left nothing behind after signalling {committed_before_kill} committed records"
+    );
+    assert_eq!(
+        partial, committed_before_kill,
+        "the committed checkpoint ({committed_before_kill} records) must survive abrupt termination intact"
     );
     assert!(
         partial < total_records(),
-        "the restore completed all {} records before it was killed, so this run \
-         proves nothing about interruption; raise LK_RESTORE_DRILL_RECORDS or lower LK_RESTORE_DRILL_KILL_MS",
+        "the restore completed all {} records before it was killed, so this run proves nothing about interruption",
         total_records()
     );
 

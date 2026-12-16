@@ -99,6 +99,15 @@ pub const MISSING_SAMPLE_LIMIT: usize = 20;
 /// rollback unit.
 pub const RESTORE_BATCH_RECORDS: usize = 100;
 
+/// Progress reported immediately after a restore transaction batch commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreBatchProgress {
+    pub table: String,
+    pub batch_committed: usize,
+    pub total_created: usize,
+    pub total_skipped: usize,
+}
+
 /// One record read back from an export directory.
 /// Refuse an access principal that carries no role, by name, before any write.
 ///
@@ -252,6 +261,23 @@ impl SurrealStore {
         &self,
         directory: impl AsRef<Path>,
     ) -> Result<RestoreSummary, ExportError> {
+        self.restore_from_with_observer(directory, |_| {}).await
+    }
+
+    /// Restore a logical export while invoking `on_batch_committed` after each
+    /// transaction batch commits cleanly.
+    ///
+    /// Behaviour is identical to [`Self::restore_from`]; the observer only
+    /// observes committed checkpoints so callers and recovery drills can
+    /// synchronise deterministically without wall-clock sleeps.
+    pub async fn restore_from_with_observer<F>(
+        &self,
+        directory: impl AsRef<Path>,
+        mut on_batch_committed: F,
+    ) -> Result<RestoreSummary, ExportError>
+    where
+        F: FnMut(RestoreBatchProgress),
+    {
         let directory = directory.as_ref();
         let contents = SurrealStore::read_export(directory).await?;
 
@@ -271,6 +297,21 @@ impl SurrealStore {
                 .entry(record.table.as_str())
                 .or_default()
                 .push(record);
+        }
+
+        for (table, records) in &grouped {
+            require_principal_roles(table, records)?;
+        }
+        if grouped.keys().any(|table| {
+            matches!(
+                *table,
+                "hosted_note" | "hosted_remember_replay" | "hosted_history" | "hosted_source_alias"
+            )
+        }) {
+            crate::hosted_notes::HostedNoteStore::new(self.clone())
+                .migrate()
+                .await
+                .map_err(ExportError::Query)?;
         }
 
         for (table, records) in grouped {
@@ -330,6 +371,12 @@ impl SurrealStore {
                     });
                 }
                 created += batch.len();
+                on_batch_committed(RestoreBatchProgress {
+                    table: table.to_owned(),
+                    batch_committed: batch.len(),
+                    total_created: created,
+                    total_skipped: skipped,
+                });
             }
         }
 
@@ -607,6 +654,7 @@ impl SurrealStore {
 
 fn json_to_surreal(value: &Value, key: Option<&str>) -> SurrealValue {
     match value {
+        Value::Object(_) if key == Some("source_row") => value.clone().into_value(),
         Value::Object(object) => SurrealValue::Object(Object::from_iter(
             object
                 .iter()
@@ -686,6 +734,10 @@ fn is_export_table(table: &str) -> bool {
             | "bounded_receipt"
             | "bounded_cas"
             | "bridge_intent"
+            | "hosted_note"
+            | "hosted_remember_replay"
+            | "hosted_history"
+            | "hosted_source_alias"
             | "memory"
     )
 }

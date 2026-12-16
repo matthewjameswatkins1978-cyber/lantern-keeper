@@ -38,6 +38,8 @@ pub enum Disposition {
     Converted { native_table: String },
     /// No native home exists. Rows are counted and preserved in the source export.
     Incompatible { reason: String },
+    /// Preserved as hosted evidence without asserting native provenance.
+    Archived { reason: String },
     /// Recognised, but not a record family.
     Informational { reason: String },
     /// Not a family this converter knows. Treated as a refusal to convert.
@@ -50,6 +52,8 @@ pub struct FamilyReport {
     pub disposition: Disposition,
     pub rows_read: usize,
     pub rows_converted: usize,
+    /// Rows also carried as verbatim hosted evidence in the recovery export.
+    pub rows_archived: usize,
     /// Reason -> count. Non-zero means records were NOT converted.
     pub refused: BTreeMap<String, usize>,
     /// Reason -> count. Non-zero means records WERE converted with a stated limit.
@@ -69,6 +73,7 @@ pub struct ConversionReport {
     pub rows_converted: usize,
     pub rows_refused: usize,
     pub rows_incompatible: usize,
+    pub rows_archived: usize,
     pub ignored_statements: usize,
 }
 
@@ -108,6 +113,8 @@ impl ConversionOutcome {
 pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
     let mut records = Vec::new();
     let mut families = Vec::new();
+    let sources = index_rows(export.rows("source"), "id");
+    let scoped_notes = index_rows(export.rows("memory_item"), "id");
 
     let mut d1_tables: Vec<&String> = export.tables.keys().collect();
     d1_tables.sort();
@@ -120,6 +127,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 disposition,
                 rows_read: rows.len(),
                 rows_converted: 0,
+                rows_archived: 0,
                 refused: BTreeMap::new(),
                 warnings: BTreeMap::new(),
             },
@@ -128,6 +136,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                 disposition: Disposition::Unrecognised,
                 rows_read: rows.len(),
                 rows_converted: 0,
+                rows_archived: 0,
                 refused: BTreeMap::new(),
                 warnings: BTreeMap::new(),
             },
@@ -135,7 +144,19 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
 
         if let Disposition::Converted { native_table } = family.disposition.clone() {
             for row in rows {
-                match convert_row(&native_table, row) {
+                let target = if d1_table == "memory_item" && text(row, "kind") == Some("note") {
+                    "hosted_note"
+                } else {
+                    &native_table
+                };
+                let result = match target {
+                    "hosted_note" => convert_hosted_note(row, &sources),
+                    "hosted_remember_replay" => convert_hosted_replay(row, &scoped_notes, &sources),
+                    "hosted_source_alias" => convert_hosted_source_alias(row, &sources),
+                    "epistemic_claim" => convert_epistemic_claim_or_relation(row),
+                    _ => convert_row(target, row),
+                };
+                match result {
                     Ok(outcome) => {
                         for warning in outcome.warnings {
                             *family.warnings.entry(warning.to_owned()).or_default() += 1;
@@ -144,7 +165,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         // hosted column, and the converter reads a subset. Naming the
                         // unread ones turns "we mapped what we know" into a visible list
                         // instead of an assumption.
-                        let consumed = consumed_columns(&native_table);
+                        let consumed = consumed_columns(target);
                         for column in row.values.keys() {
                             if !consumed.contains(&column.as_str()) {
                                 let reason = format!("unmodelled_column:{column}");
@@ -155,8 +176,36 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         family.rows_converted += 1;
                     }
                     Err(reason) => {
+                        if matches!(
+                            target,
+                            "hosted_remember_replay"
+                                | "hosted_source_alias"
+                                | "belief"
+                                | "epistemic_claim"
+                        ) {
+                            // Also carried verbatim as hosted evidence (and still counted
+                            // refused): a row the native model cannot carry losslessly is
+                            // evidence to preserve whole, never a row to drop silently.
+                            records.push(archive_hosted_row(d1_table, row));
+                            family.rows_archived += 1;
+                        }
                         *family.refused.entry(reason).or_default() += 1;
                     }
+                }
+            }
+        } else if matches!(
+            family.disposition,
+            Disposition::Archived { .. } | Disposition::Incompatible { .. }
+        ) {
+            for row in rows {
+                if is_known_history_row(d1_table, row) {
+                    records.push(archive_hosted_row(d1_table, row));
+                    family.rows_archived += 1;
+                } else if matches!(family.disposition, Disposition::Archived { .. }) {
+                    *family
+                        .refused
+                        .entry("unrecognised_history_layout".to_owned())
+                        .or_default() += 1;
                 }
             }
         } else if matches!(family.disposition, Disposition::Unrecognised) && !rows.is_empty() {
@@ -249,13 +298,26 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
         } else {
             if let Some(family) = families
                 .iter_mut()
-                .find(|family| family.d1_table == record.table)
+                .find(|family| match record.table.as_str() {
+                    "hosted_note" => family.d1_table == "memory_item",
+                    "hosted_remember_replay" => family.d1_table == "remember_idempotency",
+                    "hosted_source_alias" => family.d1_table == "source_alias",
+                    "memory_relation" => family.d1_table == "epistemic_claim",
+                    "hosted_history" => {
+                        record.record["family"].as_str() == Some(family.d1_table.as_str())
+                    }
+                    _ => family.d1_table == record.table,
+                })
             {
                 *family
                     .refused
                     .entry("duplicate_identity".to_owned())
                     .or_default() += 1;
-                family.rows_converted = family.rows_converted.saturating_sub(1);
+                if record.table == "hosted_history" {
+                    family.rows_archived = family.rows_archived.saturating_sub(1);
+                } else {
+                    family.rows_converted = family.rows_converted.saturating_sub(1);
+                }
             }
         }
     }
@@ -270,6 +332,7 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
             .filter(|family| matches!(family.disposition, Disposition::Incompatible { .. }))
             .map(|family| family.rows_read)
             .sum(),
+        rows_archived: families.iter().map(|family| family.rows_archived).sum(),
         ignored_statements: export.ignored_statements,
         families,
     };
@@ -289,6 +352,12 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         })
     };
 
+    let archived = |reason: &str| {
+        Some(Disposition::Archived {
+            reason: reason.to_owned(),
+        })
+    };
+
     match d1_table {
         "source" => converted("source"),
         "episode" => converted("episode"),
@@ -296,21 +365,16 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
         "belief" => converted("belief"),
         // Native BeliefRevision requires a trace_id and a transition_type that the hosted
         // row simply does not carry. Inventing them would fabricate provenance - the exact
-        // thing identity-verbatim exists to prevent - so this family is declared
-        // incompatible rather than converted from guesswork.
-        "belief_revision" => incompatible(
+        // thing identity-verbatim exists to prevent. Preserve its original evidence.
+        "belief_revision" => archived(
             "native BeliefRevision requires trace_id and transition_type; the hosted row
              carries neither, and synthesising them would fabricate provenance",
         ),
         "trace" => converted("trace"),
         "memory_item" => converted("memory_item"),
         "correction_idempotency" => converted("correction_idempotency"),
-        "remember_idempotency" => incompatible(
-            "native has no remember-kind idempotency family; it separates correction \
-             idempotency from bounded transitions, so mapping this row into either \
-             one would change what a replay is compared against",
-        ),
-        "mutation_receipt" => incompatible(
+        "remember_idempotency" => converted("hosted_remember_replay"),
+        "mutation_receipt" => archived(
             "native receipt is a hash-chained record (receipt_hash plus \
              previous_receipt_hash); the hosted row carries no hashes, and \
              synthesising them would fabricate tamper evidence",
@@ -321,12 +385,323 @@ fn disposition_for(d1_table: &str) -> Option<Disposition> {
              guard is a grant mutation, and inventing a receipt chain for it would \
              claim tamper evidence the hosted row never carried",
         ),
-        "source_alias" => incompatible("native has no source alias family"),
+        "source_alias" => converted("hosted_source_alias"),
         "schema_meta" => Some(Disposition::Informational {
             reason: "a schema marker, not a record family".to_owned(),
         }),
         _ => None,
     }
+}
+
+fn index_rows<'a>(rows: &'a [D1Row], column: &str) -> BTreeMap<&'a str, Option<&'a D1Row>> {
+    let mut indexed = BTreeMap::new();
+    for row in rows {
+        if let Some(id) = text(row, column) {
+            indexed
+                .entry(id)
+                .and_modify(|record| *record = None)
+                .or_insert(Some(row));
+        }
+    }
+    indexed
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hosted_scope_hash(row: &D1Row) -> Result<String, String> {
+    let scope = required_text(row, "scope_hash")?;
+    if !is_sha256(&scope) {
+        return Err("noncanonical_hosted_scope_hash".to_owned());
+    }
+    Ok(scope)
+}
+
+fn hosted_record(table: &str, key: &str, mut object: Map<String, Value>) -> RowOutcome {
+    object.insert("id".to_owned(), record_id_string(table, key).into());
+    RowOutcome {
+        record: LogicalRecord {
+            table: table.to_owned(),
+            record: Value::Object(object),
+        },
+        warnings: Vec::new(),
+    }
+}
+
+fn host_note_bytes(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<(String, String), String> {
+    let content = required_text(row, "content")?;
+    if text(row, "payload") != Some(&content) {
+        return Err("hosted_note_payload_content_disagreement".to_owned());
+    }
+    let source = required_text(row, "source_id")?;
+    let source_row = sources
+        .get(source.as_str())
+        .copied()
+        .flatten()
+        .ok_or_else(|| "hosted_note_source_unresolved".to_owned())?;
+    if !restore_safe(&source)
+        || text(source_row, "content") != Some(&content)
+        || convert_row("source", source_row).is_err()
+    {
+        return Err("hosted_note_source_unverified".to_owned());
+    }
+    Ok((source, content))
+}
+
+fn convert_hosted_note(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let id = required_text(row, "id")?;
+    if !restore_safe(&id) {
+        return Err("hosted_note_id_not_restore_safe".to_owned());
+    }
+    let (source, content) = host_note_bytes(row, sources)?;
+    let mut object = Map::new();
+    object.insert("scope_hash".to_owned(), hosted_scope_hash(row)?.into());
+    object.insert("content".to_owned(), content.clone().into());
+    object.insert("payload".to_owned(), content.into());
+    object.insert("kind".to_owned(), "note".into());
+    object.insert("actor".to_owned(), required_text(row, "actor")?.into());
+    object.insert("source_id".to_owned(), source.into());
+    object.insert(
+        "salience".to_owned(),
+        required_float(row, "salience")?.into(),
+    );
+    object.insert(
+        "archived".to_owned(),
+        required_bool(row, "archived")?.into(),
+    );
+    object.insert(
+        "created_at".to_owned(),
+        required_timestamp(row, "created_at")?.into(),
+    );
+    Ok(hosted_record("hosted_note", &id, object))
+}
+
+fn convert_hosted_replay(
+    row: &D1Row,
+    notes: &BTreeMap<&str, Option<&D1Row>>,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let scope = hosted_scope_hash(row)?;
+    let principal = required_text(row, "principal")?;
+    let caller_key = required_text(row, "idempotency_key")?;
+    let key = required_text(row, "key")?;
+    let payload_hash = required_text(row, "payload_hash")?;
+    let result_json = required_text(row, "result_json")?;
+    let created_at = required_timestamp(row, "created_at")?;
+    if key != lighting_store_d1::idempotency_composite_key(&principal, &scope, &caller_key) {
+        return Err("hosted_replay_key_disagreement".to_owned());
+    }
+    let envelope = lighting_store_d1::WRITE_ENVELOPE_VERSION;
+    let result: Value = serde_json::from_str(&result_json)
+        .map_err(|_| "hosted_replay_result_not_json".to_owned())?;
+    let memory_id = lantern_mcp_core::deterministic_id("memory", &key, &payload_hash);
+    let receipt_id = lantern_mcp_core::deterministic_id("receipt", &key, &payload_hash);
+    if result["memory_id"].as_str() != Some(&memory_id)
+        || result["receipt_id"].as_str() != Some(&receipt_id)
+        || result["scope_hash"].as_str() != Some(&scope)
+        || result["envelope_version"].as_str() != Some(envelope)
+        || result["accepted_at"]
+            .as_str()
+            .and_then(normalize_timestamp)
+            .as_ref()
+            != Some(&created_at)
+        || result["replayed"].as_bool() != Some(false)
+    {
+        return Err("hosted_replay_envelope_disagreement".to_owned());
+    }
+    let note = notes
+        .get(memory_id.as_str())
+        .copied()
+        .flatten()
+        .filter(|note| text(note, "kind") == Some("note"))
+        .ok_or_else(|| "hosted_replay_note_unresolved".to_owned())?;
+    let projection = convert_hosted_note(note, sources)?.record.record;
+    let content_hash = lantern_mcp_core::sha256_hex(
+        projection["content"]
+            .as_str()
+            .expect("validated note content"),
+    );
+    if projection["scope_hash"].as_str() != Some(&scope)
+        || projection["actor"].as_str() != Some(&principal)
+        || projection["created_at"].as_str() != Some(&created_at)
+        || projection["source_id"] != result["source_id"]
+        || projection["source_id"].as_str() != Some(&content_hash[..32])
+        || lantern_mcp_core::remember_payload_hash(envelope, &key, &content_hash) != payload_hash
+    {
+        return Err("hosted_replay_note_disagreement".to_owned());
+    }
+    let id = lantern_mcp_core::sha256_hex(&key);
+    let object = serde_json::json!({
+        "key": key, "principal": principal, "scope_hash": scope, "idempotency_key": caller_key,
+        "payload_hash": payload_hash, "result_json": result_json, "created_at": created_at,
+    });
+    Ok(hosted_record(
+        "hosted_remember_replay",
+        &id,
+        object.as_object().expect("literal object").clone(),
+    ))
+}
+
+fn convert_epistemic_claim_or_relation(row: &D1Row) -> Result<RowOutcome, String> {
+    if let Some(raw_payload) = text(row, "payload")
+        && let Ok(row_id) = required_text(row, "id")
+    {
+        if let Ok(claim) = serde_json::from_str::<lighting_core::Claim>(raw_payload)
+            && claim.id.as_str() == row_id
+        {
+            if let Some(col_subject) = text(row, "subject_key")
+                && !col_subject.is_empty()
+                && col_subject != claim.subject_key
+            {
+                return Err("semantic_key_disagreement".to_owned());
+            }
+            if let Some(col_status) = text(row, "predicate_status") {
+                let matches = matches!(
+                    (
+                        col_status.to_ascii_lowercase().as_str(),
+                        claim.predicate_status
+                    ),
+                    ("unmapped", lighting_core::PredicateStatus::Unmapped)
+                        | (
+                            "candidate" | "proposed",
+                            lighting_core::PredicateStatus::Candidate
+                        )
+                        | (
+                            "resolved" | "accepted",
+                            lighting_core::PredicateStatus::Resolved
+                        )
+                );
+                if !matches {
+                    return Err("status_key_disagreement".to_owned());
+                }
+            }
+            let object = serde_json::json!({
+                "id": record_id_string("epistemic_claim", claim.id.as_str()),
+                "payload": raw_payload,
+                "dedupe_key": claim.dedupe_key,
+                "created_at": claim.created_at.to_rfc3339(),
+            });
+            return Ok(RowOutcome {
+                record: LogicalRecord {
+                    table: "epistemic_claim".to_owned(),
+                    record: object,
+                },
+                warnings: Vec::new(),
+            });
+        }
+        if let Ok(relation) = serde_json::from_str::<lighting_core::GraphRelation>(raw_payload)
+            && relation.id.as_str() == row_id
+        {
+            let object = serde_json::json!({
+                "id": record_id_string("memory_relation", relation.id.as_str()),
+                "payload": raw_payload,
+                "dedupe_key": relation.dedupe_key,
+                "in_id": relation.in_id,
+                "out_id": relation.out_id,
+                "resolved": relation.resolved,
+                "created_at": relation.created_at.to_rfc3339(),
+            });
+            return Ok(RowOutcome {
+                record: LogicalRecord {
+                    table: "memory_relation".to_owned(),
+                    record: object,
+                },
+                warnings: vec!["routed_to_memory_relation"],
+            });
+        }
+    }
+    convert_row("epistemic_claim", row)
+}
+
+fn convert_hosted_source_alias(
+    row: &D1Row,
+    sources: &BTreeMap<&str, Option<&D1Row>>,
+) -> Result<RowOutcome, String> {
+    let scope_hash = hosted_scope_hash(row)?;
+    let alias_norm = lighting_store_d1::normalize_alias(&required_text(row, "alias_norm")?);
+    if alias_norm.is_empty() {
+        return Err("hosted_source_alias_empty".to_owned());
+    }
+    let source_id = required_text(row, "source_id")?;
+    if !restore_safe(&source_id)
+        || !sources
+            .get(source_id.as_str())
+            .copied()
+            .flatten()
+            .is_some_and(|source_row| convert_row("source", source_row).is_ok())
+    {
+        return Err("hosted_source_alias_source_unresolved".to_owned());
+    }
+    let created_at = required_timestamp(row, "created_at")?;
+    let id = lantern_mcp_core::sha256_hex(&format!("{scope_hash}|{alias_norm}|{source_id}"));
+    let object = serde_json::json!({
+        "scope_hash": scope_hash,
+        "alias_norm": alias_norm,
+        "source_id": source_id,
+        "created_at": created_at,
+    });
+    Ok(hosted_record(
+        "hosted_source_alias",
+        &id,
+        object.as_object().expect("literal object").clone(),
+    ))
+}
+
+fn archive_hosted_row(family: &str, row: &D1Row) -> LogicalRecord {
+    let source_row: Map<String, Value> = row
+        .values
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_json()))
+        .collect();
+    let id =
+        lantern_mcp_core::sha256_hex(&format!("{family}:{}", Value::Object(source_row.clone())));
+    let object = Map::from_iter([
+        ("family".to_owned(), family.into()),
+        ("source_row".to_owned(), Value::Object(source_row)),
+    ]);
+    hosted_record("hosted_history", &id, object).record
+}
+
+fn is_known_history_row(family: &str, row: &D1Row) -> bool {
+    let shape: &[&str] = match family {
+        "belief_revision" => &[
+            "id",
+            "belief_id",
+            "from_updated_at",
+            "payload",
+            "created_at",
+        ],
+        "mutation_receipt" => &[
+            "receipt_id",
+            "envelope_version",
+            "principal",
+            "scope_hash",
+            "payload_hash",
+            "staged",
+            "accepted_at",
+        ],
+        "access_idempotency" => &[
+            "key",
+            "principal",
+            "request_kind",
+            "payload_hash",
+            "result_json",
+            "created_at",
+        ],
+        "source_alias" => &["scope_hash", "alias_norm", "source_id", "created_at"],
+        _ => return false,
+    };
+    shape.iter().all(|name| row.values.contains_key(*name))
 }
 
 struct RowOutcome {
@@ -367,6 +742,37 @@ fn require_decodes(payload: String, family: &str) -> Result<String, String> {
 ///
 /// Unknown hosted state vocabulary refuses by name rather than defaulting: a belief is a
 /// truth claim, and inventing its state is the one thing this converter must not do.
+/// Native `Scope` is string->string. A payload/column scope that is an object of
+/// strings carries over verbatim; a present-but-unrepresentable scope (non-object,
+/// or non-string values) refuses by name so the caller preserves the row verbatim
+/// instead of silently dropping scope entries. Absent scope stays the empty object.
+fn belief_scope_value(payload: &Value, row: &D1Row) -> Result<Value, String> {
+    fn string_object(value: &Value) -> Option<Value> {
+        let object = value.as_object()?;
+        if object.values().all(|entry| entry.is_string()) {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+    if let Some(scope) = payload.get("scope")
+        && let Some(object) = string_object(scope)
+    {
+        return Ok(object);
+    }
+    if let Some(raw) = text(row, "scope")
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(object) = string_object(&parsed)
+    {
+        return Ok(object);
+    }
+    let payload_present = payload.get("scope").is_some_and(|scope| !scope.is_null());
+    if payload_present || text(row, "scope").is_some() {
+        return Err("belief_scope_unrepresentable".to_owned());
+    }
+    Ok(Value::Object(serde_json::Map::new()))
+}
+
 fn transform_belief(row: &D1Row) -> Result<String, String> {
     let hosted = required_text(row, "payload")?;
     let payload: Value =
@@ -386,18 +792,18 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     let id = required_text(row, "id")?;
     let hosted_state = required_text(row, "state")?;
     let column_stale = required_bool(row, "stale").unwrap_or(false);
-    let (state, stale) = match hosted_state.as_str() {
+    // Hosted exports capitalise this vocabulary ("Active"); the native-payload
+    // path already matches case-insensitively. Same words, case only - mapping
+    // them is lossless, inventing a state for genuinely unknown words is not.
+    let state_key = hosted_state.to_ascii_lowercase();
+    let (state, stale) = match state_key.as_str() {
         "sound" => ("active", column_stale),
         "stale" => ("active", true),
-        "active" | "superseded" | "archived" => (hosted_state.as_str(), column_stale),
-        other => return Err(format!("belief_state_unmapped:{other}")),
+        "active" | "superseded" | "archived" => (state_key.as_str(), column_stale),
+        _ => return Err(format!("belief_state_unmapped:{hosted_state}")),
     };
 
-    let scope = payload
-        .get("scope")
-        .cloned()
-        .or_else(|| text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok()))
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let scope = belief_scope_value(&payload, row)?;
     let scope_hash = {
         let normalised: Scope = scope
             .as_object()
@@ -414,11 +820,18 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     };
 
     let updated_at = required_timestamp(row, "updated_at")?;
-    let known_from = payload
-        .get("known_from")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| updated_at.clone());
+    let known_from = match payload.get("known_from").and_then(Value::as_str) {
+        Some(raw) => {
+            normalize_timestamp(raw).ok_or_else(|| "belief_known_from_unparseable".to_owned())?
+        }
+        None => updated_at.clone(),
+    };
+    let created_at = match payload.get("created_at").and_then(Value::as_str) {
+        Some(raw) => {
+            normalize_timestamp(raw).ok_or_else(|| "belief_created_at_unparseable".to_owned())?
+        }
+        None => updated_at.clone(),
+    };
     // Hosted has no trust-class column. The honest value for a record that arrived BY
     // MIGRATION is native `TrustClass::MigratedCanonical` — the enum's own encoding for
     // exactly that, and a marker a consumer can CHECK instead of inferring provenance from
@@ -426,14 +839,29 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     // native revision graph must never be read as "this key never changed", so a migrated
     // belief has to be identifiable as migrated rather than indistinguishable from an
     // ordinary belief that simply has no history.
-    let trust_class = payload
-        .get("trust_class")
-        .cloned()
-        .unwrap_or_else(|| Value::String("migrated_canonical".to_owned()));
-    let confidence = payload
-        .get("confidence")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!(0.5));
+    // A hosted trust_class outside the native vocabulary becomes native
+    // `unknown` - uncertainty preserved explicitly, never upgraded to trust.
+    let trust_class = match payload.get("trust_class").and_then(Value::as_str) {
+        Some(raw)
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "direct"
+                    | "derived"
+                    | "migrated_canonical"
+                    | "historical"
+                    | "hypothesis"
+                    | "unknown"
+            ) =>
+        {
+            Value::String(raw.to_ascii_lowercase())
+        }
+        Some(_) => Value::String("unknown".to_owned()),
+        None => Value::String("migrated_canonical".to_owned()),
+    };
+    let confidence = match payload.get("confidence") {
+        Some(value) if value.is_number() => value.clone(),
+        _ => serde_json::json!(0.5),
+    };
 
     let native = serde_json::json!({
         "id": id,
@@ -456,11 +884,7 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
             .map(Value::String),
         "stale_reason": text(row, "stale_reason"),
         "dependency_generation": required_int(row, "dependency_generation").unwrap_or(0),
-        "created_at": payload
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| updated_at.clone()),
+        "created_at": created_at,
         "updated_at": updated_at,
     });
     Ok(native.to_string())
@@ -565,10 +989,21 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         .or(column_subject)
         .ok_or_else(|| "missing_subject_key".to_owned())?;
 
-    let scope = payload
-        .get("scope")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    // Native scope is string->string (and scope_hash below already hashes only
+    // the string entries): keep exactly those entries. A present non-object
+    // scope cannot be represented without inventing keys, so it refuses by
+    // name and the caller preserves the row verbatim.
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::Object(object)) => Value::Object(
+            object
+                .iter()
+                .filter(|(_, value)| value.is_string())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        Some(_) => return Err("claim_scope_unrepresentable".to_owned()),
+    };
     let scope_hash = {
         let normalised: Scope = scope
             .as_object()
@@ -589,23 +1024,34 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
     // actually carries a confirmed registry key (native semantics are Resolved iff a
     // registry predicate_key is present). A row whose columns contradict its own status
     // is refused by name rather than mapped to whichever field happens to be populated.
-    let predicate_status = match text(row, "predicate_status") {
-        Some("accepted") => {
-            if predicate_key.as_deref().map(str::is_empty).unwrap_or(true) {
-                return Err("status_key_disagreement".to_owned());
+    // Both documented vocabularies (hosted proposed/accepted and native
+    // candidate/resolved/unmapped - the pairing the native-payload path above
+    // already accepts), matched case-insensitively under the same consistency
+    // guards: resolved requires a registry key, unmapped requires its absence.
+    let predicate_status =
+        match text(row, "predicate_status").map(|status| status.to_ascii_lowercase()) {
+            Some(status) if status == "accepted" || status == "resolved" => {
+                if predicate_key.as_deref().map(str::is_empty).unwrap_or(true) {
+                    return Err("status_key_disagreement".to_owned());
+                }
+                "resolved"
             }
-            "resolved"
-        }
-        Some("proposed") => {
-            if predicate_key.is_none() && text(row, "predicate_candidate").is_none() {
-                return Err("status_candidate_missing".to_owned());
+            Some(status) if status == "proposed" || status == "candidate" => {
+                if predicate_key.is_none() && text(row, "predicate_candidate").is_none() {
+                    return Err("status_candidate_missing".to_owned());
+                }
+                "candidate"
             }
-            "candidate"
-        }
-        // Unknown or absent hosted vocabulary is a refusal, never a silent default:
-        // guessing here would write a status the host never asserted.
-        _ => return Err("predicate_status_unmapped".to_owned()),
-    };
+            Some(status) if status == "unmapped" => {
+                if predicate_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                    return Err("status_key_disagreement".to_owned());
+                }
+                "unmapped"
+            }
+            // Unknown or absent hosted vocabulary is a refusal, never a silent default:
+            // guessing here would write a status the host never asserted.
+            _ => return Err("predicate_status_unmapped".to_owned()),
+        };
     let dedupe_key = format!(
         "{}|{}|{}|{}",
         subject_key,
@@ -622,6 +1068,22 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         .or_else(|| speaker.clone())
         .ok_or_else(|| "missing_originator_actor_id".to_owned())?;
     let speaker = speaker.unwrap_or_else(|| originator.clone());
+
+    let confidence = match payload.get("confidence") {
+        Some(value) if value.is_number() => value.clone(),
+        _ => serde_json::json!(0.5),
+    };
+    let stance = match payload.get("stance").and_then(Value::as_str) {
+        Some(raw)
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "neutral" | "endorsing" | "rejecting" | "unobserved" | "uncertain"
+            ) =>
+        {
+            Value::String(raw.to_ascii_lowercase())
+        }
+        _ => Value::String("unobserved".to_owned()),
+    };
 
     let native = serde_json::json!({
         "id": id,
@@ -640,9 +1102,9 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         "speaker_actor_id": speaker,
         "transmitter_actor_id": text(row, "transmitter_actor_id"),
         "holder_actor_id": text(row, "holder_actor_id"),
-        "stance": payload.get("stance").cloned().unwrap_or_else(|| Value::String("unobserved".to_owned())),
+        "stance": stance,
         "framing_path": [],
-        "confidence": payload.get("confidence").cloned().unwrap_or_else(|| serde_json::json!(0.5)),
+        "confidence": confidence,
         "known_at": required_timestamp(row, "known_at")
             .or_else(|_| required_timestamp(row, "created_at"))?,
         "valid_from": Value::Null,
@@ -753,6 +1215,28 @@ fn consumed_columns(native_table: &str) -> &'static [&'static str] {
             "revoked_at",
         ],
         "access_grant" => &["principal", "scope_json", "can_read", "can_write"],
+        "hosted_note" => &[
+            "id",
+            "scope_hash",
+            "content",
+            "kind",
+            "salience",
+            "archived",
+            "payload",
+            "created_at",
+            "source_id",
+            "actor",
+        ],
+        "hosted_remember_replay" => &[
+            "key",
+            "principal",
+            "scope_hash",
+            "idempotency_key",
+            "payload_hash",
+            "result_json",
+            "created_at",
+        ],
+        "hosted_source_alias" => &["scope_hash", "alias_norm", "source_id", "created_at"],
         _ => &[],
     }
 }
@@ -812,19 +1296,63 @@ fn convert_row(native_table: &str, row: &D1Row) -> Result<RowOutcome, String> {
             );
         }
         "belief" => {
-            // Hosted belief payloads are not native-shaped and the state vocabulary
-            // differs. Rebuild under Mimo's decision, then derive the projection columns
-            // FROM the transformed payload so the row cannot disagree with itself.
-            let payload = require_decodes(transform_belief(row)?, "belief")?;
-            let decoded: Value =
-                serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
-            if let Some(scope) = payload_scope(&payload) {
-                object.insert("scope".to_owned(), scope);
+            if let Some(raw_payload) = text(row, "payload")
+                && let Ok(id) = required_text(row, "id")
+                && let Ok(belief) = serde_json::from_str::<lighting_core::Belief>(raw_payload)
+                && belief.id.as_str() == id
+            {
+                if let Some(column_scope) =
+                    text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    && let Ok(native_scope) = serde_json::to_value(&belief.scope)
+                    && column_scope != native_scope
+                {
+                    return Err("scope_disagreement".to_owned());
+                }
+                if let Some(hosted_state) = text(row, "state") {
+                    let state_ok = match hosted_state.to_ascii_lowercase().as_str() {
+                        "active" | "sound" => belief.state == lighting_core::BeliefState::Active,
+                        "stale" => {
+                            belief.state == lighting_core::BeliefState::Active && belief.stale
+                        }
+                        "superseded" => belief.state == lighting_core::BeliefState::Superseded,
+                        "archived" => belief.state == lighting_core::BeliefState::Archived,
+                        "disputed" => belief.state == lighting_core::BeliefState::Disputed,
+                        _ => return Err(format!("belief_state_unmapped:{hosted_state}")),
+                    };
+                    if !state_ok {
+                        return Err(format!("belief_state_unmapped:{hosted_state}"));
+                    }
+                }
+                if !belief.scope.is_empty()
+                    && let Ok(scope_value) = serde_json::to_value(&belief.scope)
+                {
+                    object.insert("scope".to_owned(), scope_value);
+                }
+                object.insert("payload".to_owned(), raw_payload.into());
+                object.insert(
+                    "state".to_owned(),
+                    serde_json::to_value(belief.state).map_err(|_| "payload_not_json")?,
+                );
+                object.insert("stale".to_owned(), belief.stale.into());
+                object.insert(
+                    "updated_at".to_owned(),
+                    belief.updated_at.to_rfc3339().into(),
+                );
+            } else {
+                // Hosted belief payloads are not native-shaped and the state vocabulary
+                // differs. Rebuild under Mimo's decision, then derive the projection columns
+                // FROM the transformed payload so the row cannot disagree with itself.
+                let payload = require_decodes(transform_belief(row)?, "belief")?;
+                let decoded: Value =
+                    serde_json::from_str(&payload).map_err(|_| "payload_not_json".to_owned())?;
+                if let Some(scope) = payload_scope(&payload) {
+                    object.insert("scope".to_owned(), scope);
+                }
+                object.insert("payload".to_owned(), payload.into());
+                object.insert("state".to_owned(), decoded["state"].clone());
+                object.insert("stale".to_owned(), decoded["stale"].clone());
+                object.insert("updated_at".to_owned(), decoded["updated_at"].clone());
             }
-            object.insert("payload".to_owned(), payload.into());
-            object.insert("state".to_owned(), decoded["state"].clone());
-            object.insert("stale".to_owned(), decoded["stale"].clone());
-            object.insert("updated_at".to_owned(), decoded["updated_at"].clone());
         }
         "belief_revision" => {
             let payload = checked_payload(native_table, row, &mut warnings)?;
@@ -1282,4 +1810,104 @@ fn normalize_grant_scope(scope: &Scope) -> Result<Scope, String> {
     ScopeGrant::new(scope.clone(), false, false)
         .map(|grant| grant.scope)
         .map_err(|error| format!("scope_invalid: {error}"))
+}
+
+/// Semantic canonical hash of a logical record set: the acceptance-grade parity
+/// rule between a converter export and a native re-export of the same data.
+///
+/// Canonicalisation, and only this:
+/// * records are sorted (input order is not material);
+/// * object keys are sorted recursively (key order is not material);
+/// * JSON-payload strings are parsed and canonicalised recursively, so a
+///   timestamp inside a `payload` string is treated like a timestamp field;
+/// * timestamp strings denoting the same instant in equivalent UTC encodings
+///   (`+00:00` vs `Z`, fractional trailing zeros, SQLite space form) collapse
+///   to one RFC 3339 UTC rendering via [`normalize_timestamp`].
+///
+/// Everything else is material and changes the hash: different instants,
+/// different values, array order, missing/extra fields, non-timestamp strings.
+/// A date-only string is never widened to midnight (see `normalize_timestamp`).
+pub fn semantic_canonical_hash(records: &[LogicalRecord]) -> String {
+    let mut lines: Vec<String> = records
+        .iter()
+        .map(|record| format!("{}\t{}", record.table, canonical_json(&record.record)))
+        .collect();
+    lines.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(lines.join("\n").as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                integer.to_string()
+            } else if let Some(unsigned) = number.as_u64() {
+                unsigned.to_string()
+            } else if let Some(float) = number.as_f64() {
+                // 1.0 and 1 are the same JSON number value; converter and native
+                // writers legitimately differ on which form they emit.
+                if float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0 {
+                    (float as i64).to_string()
+                } else {
+                    serde_json::Number::from_f64(float)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| number.to_string())
+                }
+            } else {
+                number.to_string()
+            }
+        }
+        Value::String(text) => serde_json::Value::String(canonical_string(text)).to_string(),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(object) => {
+            let mut entries: Vec<(&String, &Value)> = object.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(key, entry)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::String(key.clone()),
+                        canonical_json(entry)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn canonical_string(text: &str) -> String {
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        // Re-emit through canonical_json by way of a marker-free round trip:
+        // parse again on demand in canonical_json itself is recursive, so here
+        // we return the canonical rendering directly.
+        return canonical_json(&parsed);
+    }
+    if is_timestamp_like(text)
+        && let Some(normalised) = normalize_timestamp(text)
+    {
+        return normalised;
+    }
+    text.to_owned()
+}
+
+fn is_timestamp_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[5..7].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[8..10].iter().all(|byte| byte.is_ascii_digit())
 }
