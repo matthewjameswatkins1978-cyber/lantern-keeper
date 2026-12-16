@@ -372,7 +372,37 @@ impl Cursor {
         let mut depth: i32 = 0;
         let mut word = String::new();
         let mut in_string = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
         while let Some(character) = self.bump() {
+            // Comments are skipped whole: an apostrophe or ';' inside a comment
+            // is prose, not a string opener or a statement terminator (a real
+            // DDL comment once swallowed every following access_* INSERT).
+            if in_line_comment {
+                if character == '\n' {
+                    in_line_comment = false;
+                }
+                continue;
+            }
+            if in_block_comment {
+                if character == '*' && self.peek() == Some('/') {
+                    self.bump();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if !in_string && character == '-' && self.peek() == Some('-') {
+                self.bump();
+                word.clear();
+                in_line_comment = true;
+                continue;
+            }
+            if !in_string && character == '/' && self.peek() == Some('*') {
+                self.bump();
+                word.clear();
+                in_block_comment = true;
+                continue;
+            }
             if in_string {
                 if character == '\'' {
                     if self.peek() == Some('\'') {

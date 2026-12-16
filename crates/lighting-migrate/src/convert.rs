@@ -989,10 +989,21 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         .or(column_subject)
         .ok_or_else(|| "missing_subject_key".to_owned())?;
 
-    let scope = payload
-        .get("scope")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    // Native scope is string->string (and scope_hash below already hashes only
+    // the string entries): keep exactly those entries. A present non-object
+    // scope cannot be represented without inventing keys, so it refuses by
+    // name and the caller preserves the row verbatim.
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(Value::Object(object)) => Value::Object(
+            object
+                .iter()
+                .filter(|(_, value)| value.is_string())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        Some(_) => return Err("claim_scope_unrepresentable".to_owned()),
+    };
     let scope_hash = {
         let normalised: Scope = scope
             .as_object()
@@ -1058,6 +1069,22 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         .ok_or_else(|| "missing_originator_actor_id".to_owned())?;
     let speaker = speaker.unwrap_or_else(|| originator.clone());
 
+    let confidence = match payload.get("confidence") {
+        Some(value) if value.is_number() => value.clone(),
+        _ => serde_json::json!(0.5),
+    };
+    let stance = match payload.get("stance").and_then(Value::as_str) {
+        Some(raw)
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "neutral" | "endorsing" | "rejecting" | "unobserved" | "uncertain"
+            ) =>
+        {
+            Value::String(raw.to_ascii_lowercase())
+        }
+        _ => Value::String("unobserved".to_owned()),
+    };
+
     let native = serde_json::json!({
         "id": id,
         "episode_id": text(row, "episode_id"),
@@ -1075,9 +1102,9 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
         "speaker_actor_id": speaker,
         "transmitter_actor_id": text(row, "transmitter_actor_id"),
         "holder_actor_id": text(row, "holder_actor_id"),
-        "stance": payload.get("stance").cloned().unwrap_or_else(|| Value::String("unobserved".to_owned())),
+        "stance": stance,
         "framing_path": [],
-        "confidence": payload.get("confidence").cloned().unwrap_or_else(|| serde_json::json!(0.5)),
+        "confidence": confidence,
         "known_at": required_timestamp(row, "known_at")
             .or_else(|_| required_timestamp(row, "created_at"))?,
         "valid_from": Value::Null,

@@ -1033,3 +1033,50 @@ fn semantic_canonical_hash_ignores_order_and_utc_encoding_not_material_differenc
         semantic_canonical_hash(&missing)
     );
 }
+
+#[test]
+fn ddl_comments_with_apostrophes_and_semicolons_do_not_swallow_inserts() {
+    // Regression (Mimo rerun at b4ce2c4): an apostrophe inside a -- comment in
+    // real DDL opened a fake string in consume_statement and swallowed every
+    // following access_* INSERT (4065 rows read instead of 4088).
+    let sql = "-- request's unique receipt; seeded prose\n\
+CREATE TABLE access_principal (id TEXT);\n\
+/* don't; break */\n\
+CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT RAISE(ABORT, 'x;y'); END;\n\
+INSERT INTO access_principal (id) VALUES ('p1'), ('p2');\n";
+    let export = parse_d1_export(sql).expect("comment-bearing DDL parses");
+    assert_eq!(export.ignored_statements, 2, "table + trigger consumed");
+    assert_eq!(export.row_count("access_principal"), 2);
+}
+
+#[test]
+fn hosted_claim_payload_hardening_keeps_native_decodeability() {
+    // Non-number confidence, unknown stance and a non-string scope entry must
+    // not sink the row to payload_not_native_*: confidence falls back to the
+    // documented 0.5, stance to unobserved, scope keeps its string entries
+    // (the same entries scope_hash is computed from).
+    let payload = serde_json::json!({
+        "subject": "subj", "scope": {"project": "workshop", "rank": 3},
+        "confidence": "high", "stance": "bogus", "originator_actor_id": "speaker1"
+    })
+    .to_string()
+    .replace('\'', "''");
+    let sql = format!(
+        "INSERT INTO epistemic_claim (id,subject_key,predicate_key,predicate_candidate,predicate_status,value,polarity,speaker_actor_id,dedupe_key,known_at,created_at,payload) VALUES \
+         ('c-hardened','subj',NULL,'rule','proposed','tea',1,'speaker1','dk-hardened','2026-12-16 03:04:05','2026-12-16 03:04:05','{payload}');"
+    );
+    let export = parse_d1_export(&sql).expect("synthetic export parses");
+    let outcome = convert_d1_export(&export);
+    let claims = family(&outcome, "epistemic_claim");
+    assert_eq!(claims.rows_converted, 1, "{claims:?}");
+    let record = outcome
+        .records
+        .iter()
+        .find(|r| r.table == "epistemic_claim")
+        .expect("claim converted");
+    let decoded: Value =
+        serde_json::from_str(record.record["payload"].as_str().expect("payload string")).unwrap();
+    assert_eq!(decoded["confidence"], 0.5);
+    assert_eq!(decoded["stance"], "unobserved");
+    assert_eq!(decoded["scope"], serde_json::json!({"project": "workshop"}));
+}
