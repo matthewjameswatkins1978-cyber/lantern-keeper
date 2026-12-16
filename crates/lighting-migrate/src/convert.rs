@@ -176,7 +176,16 @@ pub fn convert_d1_export(export: &D1Export) -> ConversionOutcome {
                         family.rows_converted += 1;
                     }
                     Err(reason) => {
-                        if matches!(target, "hosted_remember_replay" | "hosted_source_alias") {
+                        if matches!(
+                            target,
+                            "hosted_remember_replay"
+                                | "hosted_source_alias"
+                                | "belief"
+                                | "epistemic_claim"
+                        ) {
+                            // Also carried verbatim as hosted evidence (and still counted
+                            // refused): a row the native model cannot carry losslessly is
+                            // evidence to preserve whole, never a row to drop silently.
                             records.push(archive_hosted_row(d1_table, row));
                             family.rows_archived += 1;
                         }
@@ -733,6 +742,37 @@ fn require_decodes(payload: String, family: &str) -> Result<String, String> {
 ///
 /// Unknown hosted state vocabulary refuses by name rather than defaulting: a belief is a
 /// truth claim, and inventing its state is the one thing this converter must not do.
+/// Native `Scope` is string->string. A payload/column scope that is an object of
+/// strings carries over verbatim; a present-but-unrepresentable scope (non-object,
+/// or non-string values) refuses by name so the caller preserves the row verbatim
+/// instead of silently dropping scope entries. Absent scope stays the empty object.
+fn belief_scope_value(payload: &Value, row: &D1Row) -> Result<Value, String> {
+    fn string_object(value: &Value) -> Option<Value> {
+        let object = value.as_object()?;
+        if object.values().all(|entry| entry.is_string()) {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+    if let Some(scope) = payload.get("scope")
+        && let Some(object) = string_object(scope)
+    {
+        return Ok(object);
+    }
+    if let Some(raw) = text(row, "scope")
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(object) = string_object(&parsed)
+    {
+        return Ok(object);
+    }
+    let payload_present = payload.get("scope").is_some_and(|scope| !scope.is_null());
+    if payload_present || text(row, "scope").is_some() {
+        return Err("belief_scope_unrepresentable".to_owned());
+    }
+    Ok(Value::Object(serde_json::Map::new()))
+}
+
 fn transform_belief(row: &D1Row) -> Result<String, String> {
     let hosted = required_text(row, "payload")?;
     let payload: Value =
@@ -752,18 +792,18 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     let id = required_text(row, "id")?;
     let hosted_state = required_text(row, "state")?;
     let column_stale = required_bool(row, "stale").unwrap_or(false);
-    let (state, stale) = match hosted_state.as_str() {
+    // Hosted exports capitalise this vocabulary ("Active"); the native-payload
+    // path already matches case-insensitively. Same words, case only - mapping
+    // them is lossless, inventing a state for genuinely unknown words is not.
+    let state_key = hosted_state.to_ascii_lowercase();
+    let (state, stale) = match state_key.as_str() {
         "sound" => ("active", column_stale),
         "stale" => ("active", true),
-        "active" | "superseded" | "archived" => (hosted_state.as_str(), column_stale),
-        other => return Err(format!("belief_state_unmapped:{other}")),
+        "active" | "superseded" | "archived" => (state_key.as_str(), column_stale),
+        _ => return Err(format!("belief_state_unmapped:{hosted_state}")),
     };
 
-    let scope = payload
-        .get("scope")
-        .cloned()
-        .or_else(|| text(row, "scope").and_then(|raw| serde_json::from_str::<Value>(raw).ok()))
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let scope = belief_scope_value(&payload, row)?;
     let scope_hash = {
         let normalised: Scope = scope
             .as_object()
@@ -780,11 +820,18 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     };
 
     let updated_at = required_timestamp(row, "updated_at")?;
-    let known_from = payload
-        .get("known_from")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| updated_at.clone());
+    let known_from = match payload.get("known_from").and_then(Value::as_str) {
+        Some(raw) => {
+            normalize_timestamp(raw).ok_or_else(|| "belief_known_from_unparseable".to_owned())?
+        }
+        None => updated_at.clone(),
+    };
+    let created_at = match payload.get("created_at").and_then(Value::as_str) {
+        Some(raw) => {
+            normalize_timestamp(raw).ok_or_else(|| "belief_created_at_unparseable".to_owned())?
+        }
+        None => updated_at.clone(),
+    };
     // Hosted has no trust-class column. The honest value for a record that arrived BY
     // MIGRATION is native `TrustClass::MigratedCanonical` — the enum's own encoding for
     // exactly that, and a marker a consumer can CHECK instead of inferring provenance from
@@ -792,14 +839,29 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
     // native revision graph must never be read as "this key never changed", so a migrated
     // belief has to be identifiable as migrated rather than indistinguishable from an
     // ordinary belief that simply has no history.
-    let trust_class = payload
-        .get("trust_class")
-        .cloned()
-        .unwrap_or_else(|| Value::String("migrated_canonical".to_owned()));
-    let confidence = payload
-        .get("confidence")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!(0.5));
+    // A hosted trust_class outside the native vocabulary becomes native
+    // `unknown` - uncertainty preserved explicitly, never upgraded to trust.
+    let trust_class = match payload.get("trust_class").and_then(Value::as_str) {
+        Some(raw)
+            if matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "direct"
+                    | "derived"
+                    | "migrated_canonical"
+                    | "historical"
+                    | "hypothesis"
+                    | "unknown"
+            ) =>
+        {
+            Value::String(raw.to_ascii_lowercase())
+        }
+        Some(_) => Value::String("unknown".to_owned()),
+        None => Value::String("migrated_canonical".to_owned()),
+    };
+    let confidence = match payload.get("confidence") {
+        Some(value) if value.is_number() => value.clone(),
+        _ => serde_json::json!(0.5),
+    };
 
     let native = serde_json::json!({
         "id": id,
@@ -822,11 +884,7 @@ fn transform_belief(row: &D1Row) -> Result<String, String> {
             .map(Value::String),
         "stale_reason": text(row, "stale_reason"),
         "dependency_generation": required_int(row, "dependency_generation").unwrap_or(0),
-        "created_at": payload
-            .get("created_at")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| updated_at.clone()),
+        "created_at": created_at,
         "updated_at": updated_at,
     });
     Ok(native.to_string())
@@ -955,23 +1013,34 @@ fn transform_claim(row: &D1Row) -> Result<String, String> {
     // actually carries a confirmed registry key (native semantics are Resolved iff a
     // registry predicate_key is present). A row whose columns contradict its own status
     // is refused by name rather than mapped to whichever field happens to be populated.
-    let predicate_status = match text(row, "predicate_status") {
-        Some("accepted") => {
-            if predicate_key.as_deref().map(str::is_empty).unwrap_or(true) {
-                return Err("status_key_disagreement".to_owned());
+    // Both documented vocabularies (hosted proposed/accepted and native
+    // candidate/resolved/unmapped - the pairing the native-payload path above
+    // already accepts), matched case-insensitively under the same consistency
+    // guards: resolved requires a registry key, unmapped requires its absence.
+    let predicate_status =
+        match text(row, "predicate_status").map(|status| status.to_ascii_lowercase()) {
+            Some(status) if status == "accepted" || status == "resolved" => {
+                if predicate_key.as_deref().map(str::is_empty).unwrap_or(true) {
+                    return Err("status_key_disagreement".to_owned());
+                }
+                "resolved"
             }
-            "resolved"
-        }
-        Some("proposed") => {
-            if predicate_key.is_none() && text(row, "predicate_candidate").is_none() {
-                return Err("status_candidate_missing".to_owned());
+            Some(status) if status == "proposed" || status == "candidate" => {
+                if predicate_key.is_none() && text(row, "predicate_candidate").is_none() {
+                    return Err("status_candidate_missing".to_owned());
+                }
+                "candidate"
             }
-            "candidate"
-        }
-        // Unknown or absent hosted vocabulary is a refusal, never a silent default:
-        // guessing here would write a status the host never asserted.
-        _ => return Err("predicate_status_unmapped".to_owned()),
-    };
+            Some(status) if status == "unmapped" => {
+                if predicate_key.as_deref().is_some_and(|key| !key.is_empty()) {
+                    return Err("status_key_disagreement".to_owned());
+                }
+                "unmapped"
+            }
+            // Unknown or absent hosted vocabulary is a refusal, never a silent default:
+            // guessing here would write a status the host never asserted.
+            _ => return Err("predicate_status_unmapped".to_owned()),
+        };
     let dedupe_key = format!(
         "{}|{}|{}|{}",
         subject_key,
@@ -1714,4 +1783,104 @@ fn normalize_grant_scope(scope: &Scope) -> Result<Scope, String> {
     ScopeGrant::new(scope.clone(), false, false)
         .map(|grant| grant.scope)
         .map_err(|error| format!("scope_invalid: {error}"))
+}
+
+/// Semantic canonical hash of a logical record set: the acceptance-grade parity
+/// rule between a converter export and a native re-export of the same data.
+///
+/// Canonicalisation, and only this:
+/// * records are sorted (input order is not material);
+/// * object keys are sorted recursively (key order is not material);
+/// * JSON-payload strings are parsed and canonicalised recursively, so a
+///   timestamp inside a `payload` string is treated like a timestamp field;
+/// * timestamp strings denoting the same instant in equivalent UTC encodings
+///   (`+00:00` vs `Z`, fractional trailing zeros, SQLite space form) collapse
+///   to one RFC 3339 UTC rendering via [`normalize_timestamp`].
+///
+/// Everything else is material and changes the hash: different instants,
+/// different values, array order, missing/extra fields, non-timestamp strings.
+/// A date-only string is never widened to midnight (see `normalize_timestamp`).
+pub fn semantic_canonical_hash(records: &[LogicalRecord]) -> String {
+    let mut lines: Vec<String> = records
+        .iter()
+        .map(|record| format!("{}\t{}", record.table, canonical_json(&record.record)))
+        .collect();
+    lines.sort();
+    let mut hasher = Sha256::new();
+    hasher.update(lines.join("\n").as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                integer.to_string()
+            } else if let Some(unsigned) = number.as_u64() {
+                unsigned.to_string()
+            } else if let Some(float) = number.as_f64() {
+                // 1.0 and 1 are the same JSON number value; converter and native
+                // writers legitimately differ on which form they emit.
+                if float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0 {
+                    (float as i64).to_string()
+                } else {
+                    serde_json::Number::from_f64(float)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| number.to_string())
+                }
+            } else {
+                number.to_string()
+            }
+        }
+        Value::String(text) => serde_json::Value::String(canonical_string(text)).to_string(),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(object) => {
+            let mut entries: Vec<(&String, &Value)> = object.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let inner: Vec<String> = entries
+                .into_iter()
+                .map(|(key, entry)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::Value::String(key.clone()),
+                        canonical_json(entry)
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn canonical_string(text: &str) -> String {
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        // Re-emit through canonical_json by way of a marker-free round trip:
+        // parse again on demand in canonical_json itself is recursive, so here
+        // we return the canonical rendering directly.
+        return canonical_json(&parsed);
+    }
+    if is_timestamp_like(text)
+        && let Some(normalised) = normalize_timestamp(text)
+    {
+        return normalised;
+    }
+    text.to_owned()
+}
+
+fn is_timestamp_like(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[5..7].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[8..10].iter().all(|byte| byte.is_ascii_digit())
 }
