@@ -7,9 +7,9 @@
 //! BEGIN
 //!   CREATE join_cas            -- unique (request, revision): the CAS guard
 //!   UPDATE join_request        -- pending -> approved, revision advanced
-//!   UPSERT access_principal
-//!   UPSERT access_credential
-//!   UPSERT access_grant (per exact scope)
+//!   CREATE access_principal
+//!   CREATE access_credential
+//!   CREATE access_grant (per exact scope)
 //!   CREATE join_receipt        -- unique idempotency_key
 //! COMMIT
 //! ```
@@ -60,6 +60,8 @@ DEFINE FIELD IF NOT EXISTS decided_at ON join_request TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS decision_reason ON join_request TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS join_request_unique ON join_request FIELDS request UNIQUE;
 DEFINE INDEX IF NOT EXISTS join_identity_unique ON join_request FIELDS identity_key UNIQUE;
+DEFINE FIELD IF NOT EXISTS machine_binding ON join_request TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS approved_grants_json ON join_request TYPE option<string>;
 DEFINE TABLE IF NOT EXISTS join_cas SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS request ON join_cas TYPE string;
 DEFINE FIELD IF NOT EXISTS revision ON join_cas TYPE int;
@@ -82,15 +84,27 @@ pub enum JoinStoreError {
     /// Storage/query failure. Never treated as "nothing happened".
     Query(String),
     /// A statement was rejected; carries the root cause rather than the transaction cascade.
-    StatementRejected { statement: usize, detail: String },
+    StatementRejected {
+        statement: usize,
+        detail: String,
+    },
     /// Someone else decided this request first.
-    Conflict { expected: i64, actual: Option<i64> },
+    Conflict {
+        expected: i64,
+        actual: Option<i64>,
+    },
     /// The verified subject already has a join record or a principal.
-    DuplicateIdentity { identity_key: String },
+    DuplicateIdentity {
+        identity_key: String,
+    },
     /// Same idempotency key, different normalised intent.
     IdempotencyConflict,
+    BindingUnverified,
+    BindingConflict,
     /// The join does not exist.
-    NotFound { request: String },
+    NotFound {
+        request: String,
+    },
     /// The domain layer refused the operation; nothing was written.
     Domain(KnockknockError),
 }
@@ -112,6 +126,8 @@ impl std::fmt::Display for JoinStoreError {
                 write!(formatter, "duplicate verified identity: {identity_key}")
             }
             Self::IdempotencyConflict => write!(formatter, "idempotency conflict"),
+            Self::BindingUnverified => write!(formatter, "machine binding missing or invalid"),
+            Self::BindingConflict => write!(formatter, "proof or fingerprint already reserved"),
             Self::NotFound { request } => write!(formatter, "join {request} not found"),
             Self::Domain(error) => write!(formatter, "join refused: {error:?}"),
         }
@@ -124,6 +140,19 @@ impl From<KnockknockError> for JoinStoreError {
     fn from(error: KnockknockError) -> Self {
         Self::Domain(error)
     }
+}
+
+/// Maximum revision reachable via bounded machine proof re-attestation
+/// (initial open is revision 1, allowing at most 11 refreshes within the 24h join TTL).
+pub const MAX_MACHINE_REATTESTATIONS: i64 = 12;
+
+/// Attestation from the owner-enrolled machine channel.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct MachineBinding {
+    pub issuer: String,
+    pub proof_id: String,
+    pub fingerprint: String,
+    pub expires_at: i64,
 }
 
 /// Everything a single atomic approval needs. Borrowed rather than owned so the caller keeps the
@@ -207,12 +236,106 @@ impl SurrealJoinRepository {
         request: &JoinRequest,
         intent_hash: &str,
     ) -> Result<JoinOutcome, JoinStoreError> {
-        if let Some(existing) = self.request(&request.request_id).await? {
-            if existing.0 == intent_hash {
+        self.open_inner(request, intent_hash, None, request.created_at)
+            .await
+    }
+
+    pub async fn open_machine(
+        &self,
+        request: &JoinRequest,
+        intent_hash: &str,
+        binding: &MachineBinding,
+    ) -> Result<JoinOutcome, JoinStoreError> {
+        self.open_inner(request, intent_hash, Some(binding), request.created_at)
+            .await
+    }
+
+    /// Persist a pending machine join or perform a bounded re-attestation when
+    /// an existing pending join's short-lived machine proof has expired while
+    /// the join's 24-hour TTL is still live.
+    pub async fn open_machine_at(
+        &self,
+        request: &JoinRequest,
+        intent_hash: &str,
+        binding: &MachineBinding,
+        now_secs: i64,
+    ) -> Result<JoinOutcome, JoinStoreError> {
+        self.open_inner(request, intent_hash, Some(binding), now_secs)
+            .await
+    }
+
+    async fn open_inner(
+        &self,
+        request: &JoinRequest,
+        intent_hash: &str,
+        binding: Option<&MachineBinding>,
+        now_secs: i64,
+    ) -> Result<JoinOutcome, JoinStoreError> {
+        if let Some((existing_intent, existing)) = self.request(&request.request_id).await? {
+            if existing_intent == intent_hash
+                && (binding.is_none() || self.machine_binding(&request.request_id).await?.is_some())
+            {
                 return Ok(JoinOutcome::Unchanged {
-                    state: existing.1.state,
-                    revision: existing.1.revision,
+                    state: existing.state,
+                    revision: existing.revision,
                 });
+            }
+            if let Some(new_binding) = binding
+                && let Some(old_binding) = self.machine_binding(&request.request_id).await?
+            {
+                let same_subject_and_grants = existing.state == JoinState::Pending
+                    && existing.channel == VerifiedChannel::EnrollerMachine
+                    && existing.expires_at > now_secs
+                    && old_binding.expires_at <= now_secs
+                    && new_binding.expires_at > now_secs
+                    && old_binding.issuer == new_binding.issuer
+                    && old_binding.fingerprint == new_binding.fingerprint
+                    && old_binding.proof_id != new_binding.proof_id
+                    && existing.identity_key == request.identity_key
+                    && existing.label == request.label
+                    && existing.requested_grants == request.requested_grants;
+                if same_subject_and_grants {
+                    if existing.revision >= MAX_MACHINE_REATTESTATIONS {
+                        return Err(JoinStoreError::Domain(KnockknockError::Expired));
+                    }
+                    let next_revision = existing.revision + 1;
+                    let binding_json = serde_json::to_string(new_binding).map_err(query)?;
+                    let sql = "BEGIN TRANSACTION;
+                        CREATE join_cas CONTENT { request: $request, revision: $expected_revision };
+                        CREATE join_cas CONTENT { request: $proof_id, revision: -1 };
+                        UPDATE join_request SET
+                            binding_ref = $proof_id,
+                            machine_binding = $binding,
+                            intent_hash = $intent_hash,
+                            revision = $next_revision
+                        WHERE request = $request AND state = 'pending' AND revision = $expected_revision;
+                        COMMIT TRANSACTION;";
+                    let mut response = self
+                        .store
+                        .query(sql)
+                        .bind(("request", request.request_id.clone()))
+                        .bind(("expected_revision", existing.revision))
+                        .bind(("next_revision", next_revision))
+                        .bind(("proof_id", new_binding.proof_id.clone()))
+                        .bind(("binding", binding_json))
+                        .bind(("intent_hash", intent_hash.to_owned()))
+                        .await
+                        .map_err(store_failure)?;
+                    match self.refuse(&mut response, "reattest machine join") {
+                        Ok(()) => {
+                            return Ok(JoinOutcome::Pending {
+                                revision: next_revision,
+                                expires_at: existing.expires_at,
+                            });
+                        }
+                        Err(JoinStoreError::StatementRejected { detail, .. })
+                            if detail.contains("join_cas_unique") =>
+                        {
+                            return Err(JoinStoreError::BindingConflict);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             return Err(JoinStoreError::IdempotencyConflict);
         }
@@ -233,16 +356,14 @@ impl SurrealJoinRepository {
         self.refuse(&mut response, "release closed identity slot")?;
         let grants_json = serde_json::to_string(&request.requested_grants)
             .map_err(|error| JoinStoreError::Query(error.to_string()))?;
-        let mut response = self
-            .store
-            .query(
-                "CREATE join_request CONTENT {
+        let create = "CREATE join_request CONTENT {
                     request: $request,
                     label: $label,
                     identity_key: $identity_key,
                     channel: $channel,
                     grants_json: $grants_json,
                     binding_ref: $binding_ref,
+                    machine_binding: $binding,
                     state: $state,
                     principal: NONE,
                     intent_hash: $intent_hash,
@@ -252,8 +373,28 @@ impl SurrealJoinRepository {
                     decided_by: NONE,
                     decided_at: NONE,
                     decision_reason: NONE
-                 };",
+                 };";
+        // Negative revisions reserve proof IDs and fingerprints permanently.
+        let sql = if binding.is_some() {
+            format!(
+                "BEGIN TRANSACTION; {create}
+                CREATE join_cas CONTENT {{ request: $proof_id, revision: -1 }};
+                CREATE join_cas CONTENT {{ request: $fingerprint, revision: -2 }};
+                COMMIT TRANSACTION;"
             )
+        } else {
+            create.to_owned()
+        };
+        let mut query = self
+            .store
+            .query(sql)
+            .bind((
+                "binding",
+                binding
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(query)?,
+            ))
             .bind(("request", request.request_id.clone()))
             .bind(("label", request.label.clone()))
             .bind(("identity_key", request.identity_key.clone()))
@@ -264,9 +405,13 @@ impl SurrealJoinRepository {
             .bind(("intent_hash", intent_hash.to_owned()))
             .bind(("created_at", request.created_at))
             .bind(("expires_at", request.expires_at))
-            .bind(("revision", request.revision))
-            .await
-            .map_err(query)?;
+            .bind(("revision", request.revision));
+        if let Some(binding) = binding {
+            query = query
+                .bind(("proof_id", binding.proof_id.clone()))
+                .bind(("fingerprint", binding.fingerprint.clone()));
+        }
+        let mut response = query.await.map_err(store_failure)?;
         match self.refuse(&mut response, "open join") {
             Ok(()) => Ok(JoinOutcome::Pending {
                 revision: request.revision,
@@ -275,7 +420,8 @@ impl SurrealJoinRepository {
             // A unique-index violation on the identity key is a duplicate identity, not a
             // generic storage failure: report it as such so the caller can resolve the name.
             Err(JoinStoreError::StatementRejected { detail, .. })
-                if detail.contains("join_identity_unique") =>
+                if detail.contains("join_identity_unique")
+                    && self.request(&request.request_id).await?.is_none() =>
             {
                 Err(JoinStoreError::DuplicateIdentity {
                     identity_key: request.identity_key.clone(),
@@ -283,23 +429,55 @@ impl SurrealJoinRepository {
             }
             // Two concurrent opens for one request: the loser rereads and reports the winner.
             Err(JoinStoreError::StatementRejected { detail, .. })
-                if detail.contains("join_request_unique") =>
+                if detail.contains("join_request_unique")
+                    || detail.contains("join_identity_unique")
+                    || detail.contains("join_cas_unique")
+                    || detail.contains("write conflict")
+                    || detail.contains("Transaction conflict") =>
             {
                 match self.request(&request.request_id).await? {
-                    Some((existing_intent, existing)) if existing_intent == intent_hash => {
+                    Some((existing_intent, existing))
+                        if existing_intent == intent_hash
+                            && (binding.is_none()
+                                || self.machine_binding(&request.request_id).await?.is_some()) =>
+                    {
                         Ok(JoinOutcome::Unchanged {
                             state: existing.state,
                             revision: existing.revision,
                         })
                     }
                     Some(_) => Err(JoinStoreError::IdempotencyConflict),
-                    None => Err(JoinStoreError::Query(
-                        "unique violation but no join record".to_owned(),
-                    )),
+                    None if detail.contains("join_cas_unique") => {
+                        Err(JoinStoreError::BindingConflict)
+                    }
+                    None => Err(JoinStoreError::Conflict {
+                        expected: 0,
+                        actual: None,
+                    }),
                 }
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn machine_binding(
+        &self,
+        request: &str,
+    ) -> Result<Option<MachineBinding>, JoinStoreError> {
+        let rows: Vec<Object> = self
+            .store
+            .query("SELECT machine_binding FROM join_request WHERE request = $request LIMIT 1")
+            .bind(("request", request.to_owned()))
+            .await
+            .map_err(query)?
+            .take(0)
+            .map_err(query)?;
+        rows.first()
+            .and_then(|row| text_field(row, "machine_binding"))
+            .map(|binding| {
+                serde_json::from_str(&binding).map_err(|_| JoinStoreError::BindingUnverified)
+            })
+            .transpose()
     }
 
     /// Read a join and the intent hash it was opened with.
@@ -346,10 +524,35 @@ impl SurrealJoinRepository {
         &self,
         plan: &ProvisionPlan<'_>,
     ) -> Result<ProvisionReceipt, JoinStoreError> {
+        self.approve_inner(plan, false).await
+    }
+
+    /// Provider entry point for authenticated steward decisions.
+    pub async fn approve_authenticated(
+        &self,
+        plan: &ProvisionPlan<'_>,
+    ) -> Result<ProvisionReceipt, JoinStoreError> {
+        self.approve_inner(plan, true).await
+    }
+
+    async fn approve_inner(
+        &self,
+        plan: &ProvisionPlan<'_>,
+        check_authority: bool,
+    ) -> Result<ProvisionReceipt, JoinStoreError> {
+        let binding = self
+            .machine_binding(plan.request_id)
+            .await?
+            .filter(|binding| binding.fingerprint == plan.credential_fingerprint)
+            .ok_or(JoinStoreError::BindingUnverified)?;
         // Replay before writing: same key + same intent returns the original receipt; a different
         // intent under the same key is a conflict, never a second application.
         if let Some(existing) = self.receipt(plan.idempotency_key).await? {
-            if existing.intent_hash == plan.intent_hash {
+            if existing.intent_hash == plan.intent_hash
+                && existing.actor == plan.actor
+                && existing.request == plan.request_id
+                && existing.principal == plan.principal_id
+            {
                 return Ok(ProvisionReceipt {
                     request_id: existing.request,
                     principal: existing.principal,
@@ -379,26 +582,97 @@ impl SurrealJoinRepository {
             });
         }
 
+        if join.state != JoinState::Pending {
+            return Err(JoinStoreError::Domain(KnockknockError::NotPending {
+                state: join.state,
+            }));
+        }
+        if join.expires_at <= plan.now_secs {
+            return Err(JoinStoreError::Domain(KnockknockError::Expired));
+        }
+        if plan.grants.is_empty() {
+            return Err(JoinStoreError::Domain(
+                KnockknockError::ApprovalGrantsNothing,
+            ));
+        }
+
+        if join.channel != VerifiedChannel::EnrollerMachine || binding.expires_at <= plan.now_secs {
+            return Err(JoinStoreError::BindingUnverified);
+        }
+        let mut scopes = std::collections::BTreeSet::new();
+        for grant in plan.grants {
+            if !lighting_core::knockknock::within_ceiling(grant, &join.requested_grants) {
+                return Err(KnockknockError::OutsideStewardCeiling {
+                    scope: format!("{:?}", grant.scope),
+                }
+                .into());
+            }
+            if !scopes.insert(&grant.scope) {
+                return Err(KnockknockError::DuplicateScopeGrant {
+                    scope: format!("{:?}", grant.scope),
+                }
+                .into());
+            }
+        }
+        let binding_json = serde_json::to_string(&binding).map_err(query)?;
+        let grants_json = serde_json::to_string(plan.grants).map_err(query)?;
+
         let mut statements = vec!["BEGIN TRANSACTION".to_owned()];
+        if check_authority {
+            statements.push(
+                "LET $enroller = (SELECT VALUE id FROM access_principal
+                 WHERE principal = $issuer AND state = 'active' AND role = 'enroller' LIMIT 1)"
+                    .into(),
+            );
+            statements.push(
+                "LET $steward = (SELECT VALUE id FROM access_principal
+                 WHERE principal = $actor AND state = 'active' AND (role = 'owner' OR role = 'steward') LIMIT 1)".into(),
+            );
+            statements.push(
+                "IF array::len($enroller) != 1 OR array::len($steward) != 1 { THROW 'join authority changed'; }".into(),
+            );
+            for (actor, prefix, count) in [
+                ("issuer", "requested", join.requested_grants.len()),
+                ("actor", "grant", plan.grants.len()),
+            ] {
+                for index in 0..count {
+                    statements.push(format!(
+                        "LET $ceiling_{actor}_{index} = (SELECT VALUE id FROM access_grant
+                         WHERE principal = ${actor} AND scope = ${prefix}_scope_{index}
+                         AND (can_read OR ${prefix}_can_read_{index} = false)
+                         AND (can_write OR ${prefix}_can_write_{index} = false) LIMIT 1)"
+                    ));
+                    statements.push(format!(
+                        "IF array::len($ceiling_{actor}_{index}) != 1 {{ THROW 'join authority changed'; }}"
+                    ));
+                }
+            }
+        }
         // 1. CAS guard: unique (request, revision).
         statements.push(
             "CREATE join_cas CONTENT { request: $request, revision: $expected_revision }"
                 .to_owned(),
         );
-        // 2. Advance the join. The WHERE clause is belt-and-braces: the CAS row above is the
-        //    actual guard, because an update matching nothing still succeeds.
+        // 2. Advance exactly one still-pending, unexpired join. Denial/expiry can race with
+        //    approval without inserting a CAS row, so a zero-match UPDATE must abort the batch.
         statements.push(
-            "UPDATE join_request SET state = 'approved', revision = $next_revision,
-             principal = $principal, decided_by = $actor, decided_at = $now
-             WHERE request = $request AND revision = $expected_revision AND state = 'pending'"
+            "LET $transition = (UPDATE join_request SET state = 'approved', revision = $next_revision,
+             principal = $principal, decided_by = $actor, decided_at = $now,
+             approved_grants_json = $approved_grants_json
+             WHERE request = $request AND revision = $expected_revision AND state = 'pending'
+             AND machine_binding = $binding AND expires_at > $now
+             AND time::now() < $proof_deadline RETURN AFTER)"
                 .to_owned(),
+        );
+        statements.push(
+            "IF array::len($transition) != 1 { THROW 'join approval state conflict'; }".to_owned(),
         );
         // 3. Principal.
         statements.push(
             // Role is written explicitly and is always Ordinary here: a join admits an ordinary
             // agent. Steward, owner, enroller and broker roles are never created by approval, so a
             // steward cannot mint peers through the join surface.
-            "UPSERT type::record('access_principal', $principal_record) CONTENT {
+            "CREATE type::record('access_principal', $principal_record) CONTENT {
                 principal: $principal, state: 'active', role: 'ordinary', revision: 0,
                 updated_at: $now_datetime
              }"
@@ -406,7 +680,7 @@ impl SurrealJoinRepository {
         );
         // 4. Credential binding (digest only; the raw bearer never reaches storage).
         statements.push(
-            "UPSERT type::record('access_credential', $credential_record) CONTENT {
+            "CREATE type::record('access_credential', $credential_record) CONTENT {
                 token_sha256: $fingerprint, principal: $principal, state: 'active',
                 created_at: $now_datetime, revoked_at: NONE
              }"
@@ -415,7 +689,7 @@ impl SurrealJoinRepository {
         // 5. One grant row per exact scope.
         for index in 0..plan.grants.len() {
             statements.push(format!(
-                "UPSERT type::record('access_grant', $grant_record_{index}) CONTENT {{
+                "CREATE type::record('access_grant', $grant_record_{index}) CONTENT {{
                     principal: $principal, scope: $grant_scope_{index},
                     can_read: $grant_can_read_{index}, can_write: $grant_can_write_{index}
                  }}"
@@ -436,6 +710,8 @@ impl SurrealJoinRepository {
         let next_revision = join.revision + 1;
         let now_datetime =
             DateTime::<Utc>::from_timestamp(plan.now_secs, 0).unwrap_or_else(Utc::now);
+        let deadline = DateTime::<Utc>::from_timestamp(binding.expires_at.min(join.expires_at), 0)
+            .ok_or(JoinStoreError::BindingUnverified)?;
         let mut query = self.store.query(statements.join(";\n"));
         query = query
             .bind(("request", plan.request_id.to_owned()))
@@ -444,18 +720,30 @@ impl SurrealJoinRepository {
             .bind(("principal", plan.principal_id.to_owned()))
             .bind((
                 "principal_record",
-                credential_record_id("principal", plan.principal_id),
+                crate::identity_store::identity_record_key(&["principal", plan.principal_id]),
             ))
             .bind((
                 "credential_record",
                 credential_record_id("credential", plan.credential_fingerprint),
             ))
             .bind(("fingerprint", plan.credential_fingerprint.to_owned()))
+            .bind(("binding", binding_json))
+            .bind(("approved_grants_json", grants_json))
             .bind(("actor", plan.actor.to_owned()))
             .bind(("idempotency_key", plan.idempotency_key.to_owned()))
             .bind(("intent_hash", plan.intent_hash.to_owned()))
             .bind(("now", plan.now_secs))
-            .bind(("now_datetime", now_datetime));
+            .bind(("now_datetime", now_datetime))
+            .bind(("proof_deadline", deadline));
+        if check_authority {
+            query = query.bind(("issuer", binding.issuer));
+            for (index, grant) in join.requested_grants.iter().enumerate() {
+                query = query
+                    .bind((format!("requested_scope_{index}"), grant.scope.clone()))
+                    .bind((format!("requested_can_read_{index}"), grant.can_read))
+                    .bind((format!("requested_can_write_{index}"), grant.can_write));
+            }
+        }
         for (index, grant) in plan.grants.iter().enumerate() {
             query = query
                 .bind((
@@ -469,6 +757,11 @@ impl SurrealJoinRepository {
 
         let mut response = query.await.map_err(store_failure)?;
         match self.refuse(&mut response, "approve join") {
+            Err(JoinStoreError::StatementRejected { detail, .. })
+                if detail.contains("join authority changed") =>
+            {
+                Err(JoinStoreError::BindingUnverified)
+            }
             Ok(()) => Ok(ProvisionReceipt {
                 request_id: plan.request_id.to_owned(),
                 principal: plan.principal_id.to_owned(),
@@ -479,7 +772,9 @@ impl SurrealJoinRepository {
                 effective_verified: true,
             }),
             Err(JoinStoreError::StatementRejected { detail, .. })
-                if detail.contains("write conflict") || detail.contains("Transaction conflict") =>
+                if detail.contains("write conflict")
+                    || detail.contains("Transaction conflict")
+                    || detail.contains("join approval state conflict") =>
             {
                 // The engine refused the commit because a concurrent writer committed first.
                 // Report the live revision so the caller rereads rather than guessing.
@@ -505,6 +800,11 @@ impl SurrealJoinRepository {
                     expected: plan.expected_revision,
                     actual,
                 })
+            }
+            Err(JoinStoreError::StatementRejected { detail, .. })
+                if detail.contains("access_credential_token") =>
+            {
+                Err(JoinStoreError::BindingConflict)
             }
             Err(JoinStoreError::StatementRejected { detail, .. })
                 if detail.contains("join_receipt_key") =>
@@ -627,6 +927,7 @@ pub struct StoredReceipt {
     pub request: String,
     pub principal: String,
     pub intent_hash: String,
+    pub actor: String,
     pub revision: i64,
     pub grants: usize,
     pub outcome: String,
@@ -696,6 +997,10 @@ fn decode_join(object: Object) -> Result<(String, JoinRequest), JoinStoreError> 
             _ => None,
         })
         .ok_or_else(|| JoinStoreError::Query("join_request.channel invalid".to_owned()))?;
+    let approved_grants = text_field(&object, "approved_grants_json")
+        .map(|grants| serde_json::from_str(&grants))
+        .transpose()
+        .map_err(query)?;
     let intent_hash = text_field(&object, "intent_hash").unwrap_or_default();
     Ok((
         intent_hash,
@@ -705,6 +1010,10 @@ fn decode_join(object: Object) -> Result<(String, JoinRequest), JoinStoreError> 
             identity_key: text_field(&object, "identity_key").unwrap_or_default(),
             channel,
             requested_grants,
+            approved_grants,
+            machine_proof_expires_at: text_field(&object, "machine_binding")
+                .and_then(|raw| serde_json::from_str::<MachineBinding>(&raw).ok())
+                .map(|binding| binding.expires_at),
             binding_ref: text_field(&object, "binding_ref").unwrap_or_default(),
             state,
             principal: text_field(&object, "principal"),
@@ -724,6 +1033,7 @@ fn decode_receipt(object: Object) -> Result<StoredReceipt, JoinStoreError> {
             .ok_or_else(|| JoinStoreError::Query("join_receipt.request missing".to_owned()))?,
         principal: text_field(&object, "principal").unwrap_or_default(),
         intent_hash: text_field(&object, "intent_hash").unwrap_or_default(),
+        actor: text_field(&object, "actor").unwrap_or_default(),
         revision: int_field(&object, "revision").unwrap_or(0),
         grants: int_field(&object, "grants").unwrap_or(0) as usize,
         outcome: text_field(&object, "outcome").unwrap_or_default(),

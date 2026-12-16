@@ -21,21 +21,20 @@ use lantern_mcp_core::{
 };
 use lighting_core::{
     PrincipalId, Scope, WRITE_ENVELOPE_VERSION,
-    identity::{Access, AccessPrincipal, PrincipalRole, ScopeGrant},
-    knockknock::{JoinRequest, VerifiedChannel, VerifiedRecipient},
+    identity::{Access, AccessPrincipal, ScopeGrant},
+    knockknock::JoinRequest,
     scope_hash,
 };
 use lighting_service::{
     identity::{AuthFailure, CallerContext, IdentityMode, IdentityService},
-    join_facade::{DecisionAuthority, JoinRefusal},
+    join_facade::{DecisionAuthority, JoinRefusal, approve_machine_join},
 };
 use lighting_store_surreal::{
     SurrealIdentityRepository, SurrealStore,
     hosted_notes::{HostedCorrectionWrite, HostedNoteStore, HostedNoteWrite},
-    knockknock_store::{JoinStoreError, ProvisionPlan, SurrealJoinRepository},
+    knockknock_store::{JoinStoreError, SurrealJoinRepository},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 const MAX_CANDIDATES: usize = 64;
 const MAX_TITLE_CANDIDATES: usize = 16;
@@ -1038,49 +1037,19 @@ impl HostedMcp {
                     .list_requests(limit)
                     .await
                     .map_err(join_store_error)?;
+                let rows = authority
+                    .visible_joins(self.identity.repository(), &rows)
+                    .await
+                    .map_err(join_refusal)?;
                 Ok(json!({
-                    "joins": rows.iter().map(join_summary).collect::<Vec<_>>(),
+                    "joins": rows.iter().copied().map(join_summary).collect::<Vec<_>>(),
                     "count": rows.len(),
                 }))
             }
             StewardTool::OpenJoin => {
                 let requested = parse_steward_grants(object.get("requested_grants"))?;
                 authority.may_decide(&requested).map_err(join_refusal)?;
-                let request_id = required_arg(object, "request_id")?;
-                let label = required_arg(object, "label")?;
-                let issuer = required_arg(object, "issuer")?;
-                let subject = required_arg(object, "subject")?;
-                let binding_ref = required_arg(object, "binding_ref")?;
-                let recipient =
-                    VerifiedRecipient::new(issuer, subject, VerifiedChannel::StewardInvitation)
-                        .map_err(|e| {
-                            CoreError::Invalid(format!("recipient is not verified: {e:?}"))
-                        })?;
-                let join = JoinRequest::open(
-                    request_id,
-                    label,
-                    &recipient,
-                    requested.clone(),
-                    binding_ref,
-                    now_secs,
-                )
-                .map_err(|e| CoreError::Invalid(format!("join refused: {e:?}")))?;
-                let intent = steward_intent_hash(&[
-                    "open",
-                    &join.request_id,
-                    &join.identity_key,
-                    &steward_grants_fp(&requested),
-                    &join.binding_ref,
-                ]);
-                let outcome = self
-                    .joins
-                    .open(&join, &intent)
-                    .await
-                    .map_err(join_store_error)?;
-                Ok(json!({
-                    "outcome": format!("{outcome:?}"),
-                    "join": join_summary(&join),
-                }))
+                Err(join_refusal(JoinRefusal::BindingUnverified))
             }
             StewardTool::DecideJoin => {
                 self.joins
@@ -1100,6 +1069,10 @@ impl HostedMcp {
                     .map_err(join_store_error)?
                     .ok_or(CoreError::NotFound)?
                     .1;
+                authority
+                    .may_access_join(self.identity.repository(), &stored)
+                    .await
+                    .map_err(join_refusal)?;
                 match decision.as_str() {
                     "approve" => {
                         let effective = match object.get("grants") {
@@ -1107,41 +1080,32 @@ impl HostedMcp {
                             None => stored.requested_grants.clone(),
                         };
                         authority.may_decide(&effective).map_err(join_refusal)?;
-                        let digest = required_hex_sha256(object, "binding_digest")?;
-                        let idempotency_key = required_arg(object, "idempotency_key")?;
-                        let derived = steward_intent_hash(&[&stored.identity_key]);
-                        let principal_id = format!("principal:{}", &derived[..32]);
-                        let intent = steward_intent_hash(&[
-                            "approve",
-                            &request_id,
-                            &steward_grants_fp(&effective),
-                            &digest,
-                        ]);
-                        let plan = ProvisionPlan {
-                            request_id: &request_id,
+                        if object.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "request_id"
+                                    | "decision"
+                                    | "expected_revision"
+                                    | "idempotency_key"
+                                    | "grants"
+                            )
+                        }) {
+                            return Err(CoreError::Invalid("unknown approval field".into()));
+                        }
+                        let key = required_arg(object, "idempotency_key")?;
+                        approve_machine_join(
+                            self.identity.repository(),
+                            &self.joins,
+                            &stored,
                             expected_revision,
-                            principal_id: &principal_id,
-                            credential_fingerprint: &digest,
-                            grants: &effective,
-                            actor: &actor,
-                            idempotency_key: &idempotency_key,
-                            intent_hash: &intent,
-                            now_secs,
-                        };
-                        let receipt = self.joins.approve(&plan).await.map_err(join_store_error)?;
-                        Ok(json!({
-                            "outcome": receipt.outcome,
-                            "request_id": receipt.request_id,
-                            "principal": receipt.principal,
-                            "state": receipt.state.as_str(),
-                            "revision": receipt.revision,
-                            "grants": receipt.grants,
-                            "effective_verified": receipt.effective_verified,
-                            "decided_by": actor,
-                        }))
+                            &key,
+                            &actor,
+                            effective,
+                        )
+                        .await
+                        .map_err(join_store_error)
                     }
                     "deny" => {
-                        authority.may_decide(&[]).map_err(join_refusal)?;
                         let reason = required_arg(object, "reason")?;
                         let outcome = self
                             .joins
@@ -1163,19 +1127,10 @@ impl HostedMcp {
                 let target_raw = required_arg(object, "principal_id")?;
                 let target_id = PrincipalId::new(target_raw.clone())
                     .map_err(|_| CoreError::Invalid("principal_id malformed".into()))?;
-                let target = self
-                    .identity
-                    .repository()
-                    .principal(&target_id)
+                let (target, target_grants) = authority
+                    .manage_target(self.identity.repository(), &target_id)
                     .await
-                    .map_err(|_| storage())?
-                    .ok_or(CoreError::NotFound)?;
-                let target_grants = self
-                    .identity
-                    .repository()
-                    .grants_for(&target_id)
-                    .await
-                    .map_err(|_| storage())?;
+                    .map_err(join_refusal)?;
                 let credentials = self
                     .identity
                     .repository()
@@ -1209,18 +1164,10 @@ impl HostedMcp {
                         "steward may not alter own grants".into(),
                     ));
                 }
-                let target = self
-                    .identity
-                    .repository()
-                    .principal(&target_id)
+                authority
+                    .manage_target(self.identity.repository(), &target_id)
                     .await
-                    .map_err(|_| storage())?
-                    .ok_or(CoreError::NotFound)?;
-                if target.role == PrincipalRole::Owner && principal.role != PrincipalRole::Owner {
-                    return Err(CoreError::Forbidden(
-                        "only an owner may alter an owner principal's grants".into(),
-                    ));
-                }
+                    .map_err(join_refusal)?;
                 let scope: Scope = serde_json::from_value(
                     object
                         .get("scope")
@@ -1259,18 +1206,10 @@ impl HostedMcp {
                 let target_id = PrincipalId::new(target_raw.clone())
                     .map_err(|_| CoreError::Invalid("principal_id malformed".into()))?;
                 let token_sha256 = required_hex_sha256(object, "token_sha256")?;
-                let target = self
-                    .identity
-                    .repository()
-                    .principal(&target_id)
+                authority
+                    .manage_target(self.identity.repository(), &target_id)
                     .await
-                    .map_err(|_| storage())?
-                    .ok_or(CoreError::NotFound)?;
-                if target.role == PrincipalRole::Owner && principal.role != PrincipalRole::Owner {
-                    return Err(CoreError::Forbidden(
-                        "only an owner may revoke an owner credential".into(),
-                    ));
-                }
+                    .map_err(join_refusal)?;
                 let cred = self
                     .identity
                     .repository()
@@ -1334,6 +1273,12 @@ fn parse_steward_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, CoreEr
         let obj = item
             .as_object()
             .ok_or_else(|| CoreError::Invalid("each grant must be an object".into()))?;
+        if obj
+            .keys()
+            .any(|key| !matches!(key.as_str(), "scope" | "can_read" | "can_write"))
+        {
+            return Err(CoreError::Invalid("unknown grant field".into()));
+        }
         let scope: Scope = serde_json::from_value(
             obj.get("scope")
                 .cloned()
@@ -1356,24 +1301,6 @@ fn parse_steward_grants(value: Option<&Value>) -> Result<Vec<ScopeGrant>, CoreEr
     Ok(grants)
 }
 
-fn steward_intent_hash(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())
-}
-
-fn steward_grants_fp(grants: &[ScopeGrant]) -> String {
-    let mut parts: Vec<String> = grants
-        .iter()
-        .map(|g| format!("{:?}|{}|{}", g.scope, g.can_read, g.can_write))
-        .collect();
-    parts.sort();
-    steward_intent_hash(&parts.iter().map(String::as_str).collect::<Vec<_>>())
-}
-
 fn join_summary(join: &JoinRequest) -> Value {
     json!({
         "request_id": join.request_id,
@@ -1389,6 +1316,7 @@ fn join_summary(join: &JoinRequest) -> Value {
             "scope": g.scope, "can_read": g.can_read, "can_write": g.can_write,
         })).collect::<Vec<_>>(),
         "binding_ref": join.binding_ref,
+        "machine_proof_expires_at": join.machine_proof_expires_at,
         "revision": join.revision,
         "expires_at": join.expires_at,
         "decided_by": join.decided_by,
@@ -1398,13 +1326,22 @@ fn join_summary(join: &JoinRequest) -> Value {
 }
 
 fn join_refusal(refusal: JoinRefusal) -> CoreError {
-    CoreError::Forbidden(refusal.message())
+    match refusal {
+        JoinRefusal::TargetNotFound => CoreError::NotFound,
+        JoinRefusal::IdentityUnavailable => storage(),
+        _ => CoreError::Forbidden(refusal.message()),
+    }
 }
 
 fn join_store_error(err: JoinStoreError) -> CoreError {
     match err {
         JoinStoreError::Conflict { .. } => CoreError::RevisionConflict,
         JoinStoreError::IdempotencyConflict => CoreError::IdempotencyConflict,
+        JoinStoreError::BindingUnverified => join_refusal(JoinRefusal::BindingUnverified),
+        JoinStoreError::BindingConflict => CoreError::RevisionConflict,
+        JoinStoreError::Domain(
+            lighting_core::knockknock::KnockknockError::OutsideStewardCeiling { .. },
+        ) => CoreError::Forbidden("approval exceeds the attested request".into()),
         JoinStoreError::DuplicateIdentity { .. } | JoinStoreError::Domain(_) => {
             CoreError::Invalid(format!("{err:?}"))
         }
@@ -1426,7 +1363,7 @@ fn steward_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "lantern_steward_open_join",
-            "description": "Steward/Owner only: open a steward-invitation Knockknock join request within the caller's scope ceiling.",
+            "description": "Steward/Owner only: open a Knockknock join. Requires a trusted recipient binding integration.",
             "inputSchema": {
                 "type": "object",
                 "required": ["request_id", "label", "issuer", "subject", "binding_ref", "requested_grants"],
@@ -1443,7 +1380,7 @@ fn steward_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "lantern_steward_decide_join",
-            "description": "Steward/Owner only: atomically approve (binding a SHA-256 binding_digest, never raw bearer) or deny a pending Knockknock join.",
+            "description": "Steward/Owner only: approve or narrow a machine-verified join, or deny a pending join. Approval requires an idempotency key.",
             "inputSchema": {
                 "type": "object",
                 "required": ["request_id", "expected_revision", "decision"],
@@ -1451,7 +1388,6 @@ fn steward_tool_schemas() -> Vec<Value> {
                     "request_id": { "type": "string" },
                     "expected_revision": { "type": "integer" },
                     "decision": { "type": "string", "enum": ["approve", "deny"] },
-                    "binding_digest": { "type": "string" },
                     "idempotency_key": { "type": "string" },
                     "grants": { "type": "array" },
                     "reason": { "type": "string" }

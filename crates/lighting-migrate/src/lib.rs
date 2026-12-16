@@ -23,7 +23,7 @@ pub mod d1_sql;
 
 pub use convert::{
     ConversionOutcome, ConversionReport, Disposition, FamilyReport, NATIVE_SCHEMA_VERSION,
-    convert_d1_export, normalize_timestamp,
+    convert_d1_export, normalize_timestamp, semantic_canonical_hash,
 };
 pub use d1_sql::{D1Export, D1ImportError, D1Row, D1Value, parse_d1_export};
 

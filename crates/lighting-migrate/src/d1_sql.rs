@@ -244,6 +244,72 @@ impl Cursor {
         }
     }
 
+    /// Bounded evaluator for Wrangler's text-literal encoding:
+    /// `replace(<text>, '<needle>', char(<code>))`, optionally nested.
+    ///
+    /// Wrangler emits newlines/CRs inside string literals as the two-character
+    /// sequences `\\n` / `\\r` wrapped in this expression, e.g.
+    /// `replace('a\\nb', '\\n', char(10))`. Evaluating only this one fixed shape
+    /// (text or nested replace, a literal needle, and `char(<scalar>)`) preserves
+    /// CRLF, quotes and Unicode exactly without executing arbitrary dump SQL.
+    /// Any other shape is an ordinary unsupported-literal refusal.
+    fn replace_expression(&mut self, line: usize) -> Result<D1Value, D1ImportError> {
+        self.expect_character('(')?;
+        let D1Value::Text(text) = self.value()? else {
+            return Err(D1ImportError::UnsupportedLiteral {
+                line,
+                literal: "replace over non-text".to_owned(),
+            });
+        };
+        self.expect_character(',')?;
+        self.skip_trivia();
+        if self.peek() != Some('\'') {
+            return Err(D1ImportError::Expected {
+                line: self.line,
+                expected: "replace needle string literal",
+                found: self.peek().map(String::from).unwrap_or_default(),
+            });
+        }
+        let needle = self.string_literal()?;
+        self.expect_character(',')?;
+        let function = self.word().ok_or_else(|| D1ImportError::Expected {
+            line: self.line,
+            expected: "char",
+            found: "end of input".to_owned(),
+        })?;
+        if !function.eq_ignore_ascii_case("char") {
+            return Err(D1ImportError::Expected {
+                line: self.line,
+                expected: "char",
+                found: function,
+            });
+        }
+        self.expect_character('(')?;
+        self.skip_trivia();
+        let mut digits = String::new();
+        while matches!(self.peek(), Some(character) if character.is_ascii_digit()) {
+            digits.push(self.bump().expect("digit just peeked"));
+        }
+        let code: u32 = digits.parse().map_err(|_| D1ImportError::BadNumber {
+            line,
+            literal: digits.clone(),
+        })?;
+        self.expect_character(')')?;
+        self.expect_character(')')?;
+        let Some(replacement) = char::from_u32(code) else {
+            return Err(D1ImportError::UnsupportedLiteral {
+                line,
+                literal: format!("char({code}) is not a Unicode scalar"),
+            });
+        };
+        if needle.is_empty() {
+            return Ok(D1Value::Text(text));
+        }
+        Ok(D1Value::Text(
+            text.replace(&needle, &replacement.to_string()),
+        ))
+    }
+
     fn value(&mut self) -> Result<D1Value, D1ImportError> {
         self.skip_trivia();
         let line = self.line;
@@ -285,6 +351,7 @@ impl Cursor {
                     "NULL" => Ok(D1Value::Null),
                     "TRUE" => Ok(D1Value::Integer(1)),
                     "FALSE" => Ok(D1Value::Integer(0)),
+                    "REPLACE" => self.replace_expression(line),
                     _ => Err(D1ImportError::UnsupportedLiteral {
                         line,
                         literal: word,
@@ -295,10 +362,82 @@ impl Cursor {
     }
 
     /// Consume the rest of a statement we deliberately do not model.
-    fn consume_statement(&mut self) {
+    ///
+    /// For `CREATE TRIGGER` the body is `BEGIN \u{2026}; END;`: an inner `;` must not
+    /// terminate consumption, or the trailing `END;` is misread as a new
+    /// statement. String literals are skipped whole so a `;` or the words
+    /// BEGIN/END inside a literal cannot affect the depth. Termination is the
+    /// `;` at depth zero (for a trigger, the `;` after its closing `END`).
+    fn consume_statement(&mut self, in_trigger_body: bool) {
+        let mut depth: i32 = 0;
+        let mut word = String::new();
+        let mut in_string = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
         while let Some(character) = self.bump() {
-            if character == ';' {
-                return;
+            // Comments are skipped whole: an apostrophe or ';' inside a comment
+            // is prose, not a string opener or a statement terminator (a real
+            // DDL comment once swallowed every following access_* INSERT).
+            if in_line_comment {
+                if character == '\n' {
+                    in_line_comment = false;
+                }
+                continue;
+            }
+            if in_block_comment {
+                if character == '*' && self.peek() == Some('/') {
+                    self.bump();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if !in_string && character == '-' && self.peek() == Some('-') {
+                self.bump();
+                word.clear();
+                in_line_comment = true;
+                continue;
+            }
+            if !in_string && character == '/' && self.peek() == Some('*') {
+                self.bump();
+                word.clear();
+                in_block_comment = true;
+                continue;
+            }
+            if in_string {
+                if character == '\'' {
+                    if self.peek() == Some('\'') {
+                        self.bump();
+                    } else {
+                        in_string = false;
+                    }
+                }
+                continue;
+            }
+            match character {
+                '\'' => {
+                    word.clear();
+                    in_string = true;
+                }
+                c if c.is_ascii_alphabetic() || c == '_' => word.push(c),
+                ';' => {
+                    if in_trigger_body && word.eq_ignore_ascii_case("END") {
+                        depth -= 1;
+                    }
+                    word.clear();
+                    if !in_trigger_body || depth <= 0 {
+                        return;
+                    }
+                }
+                _ => {
+                    if in_trigger_body && !word.is_empty() {
+                        if word.eq_ignore_ascii_case("BEGIN") {
+                            depth += 1;
+                        } else if word.eq_ignore_ascii_case("END") {
+                            depth -= 1;
+                        }
+                    }
+                    word.clear();
+                }
             }
         }
     }
@@ -319,8 +458,16 @@ pub fn parse_d1_export(sql: &str) -> Result<D1Export, D1ImportError> {
             })?;
 
         match keyword.to_ascii_uppercase().as_str() {
-            "PRAGMA" | "CREATE" | "BEGIN" | "COMMIT" | "ALTER" | "INDEX" | "DROP" => {
-                cursor.consume_statement();
+            "PRAGMA" | "BEGIN" | "COMMIT" | "ALTER" | "INDEX" | "DROP" => {
+                cursor.consume_statement(false);
+                export.ignored_statements += 1;
+            }
+            "CREATE" => {
+                let second = cursor.word();
+                let is_trigger = second
+                    .as_deref()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("TRIGGER"));
+                cursor.consume_statement(is_trigger);
                 export.ignored_statements += 1;
             }
             "INSERT" => parse_insert(&mut cursor, &mut export)?,
