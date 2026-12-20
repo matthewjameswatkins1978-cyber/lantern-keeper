@@ -4,6 +4,7 @@
     "module": "ES2022",
     "moduleResolution": "Bundler",
     "strict": true,
+    "allowJs": true,
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["@cloudflare/workers-types"]

@@ -133,6 +133,13 @@ async fn serve(mut req: Request, env: Env) -> Result<Response> {
                 .unwrap_or_default()
                 .to_owned();
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let freeze = env.var("LANTERN_FROZEN").ok().map(|v| v.to_string());
+            if held(freeze.as_deref(), &name) {
+                return json_status(
+                    &rpc_error(&id, -32000, "D1 write hold", "d1_write_hold"),
+                    503,
+                );
+            }
             match call_tool(&env, &principal, &name, &arguments).await {
                 Ok(payload) => json_ok(&rpc_result(&id, tool_result(payload.to_string(), false))),
                 Err(error) => {
@@ -313,6 +320,11 @@ fn authenticate_enrollment(secret: &str, token: &str) -> Result<Principal, CoreE
 // ---------------------------------------------------------------------------
 // Tool dispatch
 // ---------------------------------------------------------------------------
+
+// The candidate defaults to held. Explicit 0 is required to serve writes.
+fn held(flag: Option<&str>, name: &str) -> bool {
+    flag != Some("0") && Tool::from_name(name).is_none_or(Tool::is_write)
+}
 
 async fn call_tool(
     env: &Env,
@@ -1822,6 +1834,23 @@ fn json_error_null(code: i32, message: &str, typed: &str) -> Value {
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
+
+    #[test]
+    fn transition_hold() {
+        for flag in [None, Some("1"), Some("invalid")] {
+            for name in [
+                "lantern_correct",
+                "lantern_remember",
+                "lantern_access_set",
+                "lantern_access_bind_credential",
+                "unknown",
+            ] {
+                assert!(held(flag, name));
+                assert!(!held(Some("0"), name));
+            }
+            assert!(!held(flag, "lantern_search"));
+        }
+    }
 
     #[test]
     fn enrollment_accepts_only_the_configured_read_scope() {

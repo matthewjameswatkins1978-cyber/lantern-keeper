@@ -1,6 +1,8 @@
+import { heldRequest } from "./hold.js";
 import { Container, getContainer } from "@cloudflare/containers";
 
 export interface Env {
+  LANTERN_NATIVE_MODE?: string;
   LANTERN_CONTAINER: DurableObjectNamespace<LanternContainer>;
   WARDEN_PUBLIC_DEMO: string;
   LIGHTING_HOST: string;
@@ -56,6 +58,12 @@ export class LanternContainer extends Container<Env> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // Only a separately approved runtime change can release this hold.
+    if (env.LANTERN_NATIVE_MODE !== "committed") {
+      const read = await heldRequest(request);
+      if (!read) return Response.json({ error: "native_write_hold" }, { status: 503 });
+      request = read;
+    }
     // Route all requests to a single economical primary container instance.
     // Forward Authorization headers and HTTP / /mcp / /health/* paths intact;
     // Lantern Keeper enforces per-principal authentication against Earth.
