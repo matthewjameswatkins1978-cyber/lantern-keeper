@@ -139,6 +139,35 @@ async fn handle(State(state): State<HostedMcp>, headers: HeaderMap, body: Bytes)
                         .and_then(Tool::from_name)
                         .is_some_and(|tool| TOOLS.contains(&tool))
                 });
+                tools.push(json!({
+                    "name":"lantern_scopes",
+                    "description":"Discover your own permitted scopes and read/write access. Copy an exact scope before recall. No project name needed.",
+                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+                    "annotations":{"readOnlyHint":true}
+                }));
+                if let Some(mut resume)=tools.iter().find(|entry| entry["name"]=="lantern_context").cloned(){
+                    resume["name"]=json!("lantern_resume");
+                    resume["description"]=json!("Resume a project using its name or a question. Returns ranked source previews and tentative work-state hints. Check newer evidence before treating work as unresolved. Optional recorded time window [after,before).");
+                    for field in ["recorded_after","recorded_before"] {
+                        resume["inputSchema"]["properties"][field]=json!({"type":"string","description":"Canonical UTC timestamp, e.g. 2026-12-25T00:00:00.000000000Z"});
+                    }
+                    resume["annotations"]=json!({"readOnlyHint":true});
+                    tools.push(resume);
+                }
+                tools.push(json!({
+                  "name":"lantern_checkpoint","description":"Append a checkpoint in one readable, writable scope. Start proposed, then approved, in_progress, completed, cancelled or superseded. Supply the previous source after creation. Completion and supersession require a different evidence source. Use 'none' for empty blockers or next action.",
+                  "inputSchema":{"type":"object","required":["scope","checkpoint"],"additionalProperties":false,"properties":{
+                    "scope":{"type":"object","additionalProperties":{"type":"string"}},
+                    "checkpoint":{"type":"object","additionalProperties":false,"required":["job_id","goal","verified_progress","next_action","blockers","state"],"properties":{
+                      "job_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},
+                      "goal":{"type":"string"},"verified_progress":{"type":"string"},"next_action":{"type":"string"},"blockers":{"type":"string"},
+                      "state":{"type":"string","enum":["proposed","approved","in_progress","completed","cancelled","superseded"]},
+                      "previous_source":{"type":"string"},"evidence_source":{"type":"string"}
+                    }}
+                  }}
+                }));
+                tools.push(json!({"name":"lantern_search_projects","description":"Search readable scopes in pages of four. Results remain grouped by original scope. Use next_offset until null.",
+                "inputSchema":{"type":"object","required":["query"],"additionalProperties":false,"properties":{"query":{"type":"string"},"offset":{"type":"integer","minimum":0}}},"annotations":{"readOnlyHint":true}}));
                 if let Ok(Some(principal)) = state.load_caller_principal(&caller).await
                     && principal.may_administer()
                 {
@@ -149,8 +178,15 @@ async fn handle(State(state): State<HostedMcp>, headers: HeaderMap, body: Bytes)
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
-            if let Some(tool) = Tool::from_name(name).filter(|tool| TOOLS.contains(tool)) {
-                match state.call(&caller, tool, &params["arguments"]).await {
+            let selected = match name {
+                "lantern_search_projects" => Some(Tool::Search),
+                "lantern_checkpoint" => Some(Tool::Remember),
+                "lantern_scopes" => Some(Tool::Status),
+                "lantern_resume" => Some(Tool::Context),
+                _ => Tool::from_name(name).filter(|tool| TOOLS.contains(tool)),
+            };
+            if let Some(tool) = selected {
+                match state.call(&caller, tool, name, &params["arguments"]).await {
                     Ok(payload) => Json(rpc_result(
                         &id,
                         json!({
@@ -322,6 +358,7 @@ impl HostedMcp {
         &self,
         caller: &CallerContext,
         tool: Tool,
+        name: &str,
         args: &Value,
     ) -> Result<Value, CoreError> {
         match tool {
@@ -333,12 +370,27 @@ impl HostedMcp {
                     .grants_for(&principal)
                     .await
                     .map_err(|_| storage())?;
+                let permitted: Vec<_> = grants
+                    .iter()
+                    .filter(|g| g.can_read || g.can_write)
+                    .map(|g| json!({"scope":g.scope,"can_read":g.can_read,"can_write":g.can_write}))
+                    .collect();
+                let identity = json!({"principal":caller.principal,"grants":permitted});
+                if name == "lantern_scopes" {
+                    if !args.is_null() && !args.as_object().is_some_and(|obj| obj.is_empty()) {
+                        return Err(CoreError::Invalid(
+                            "lantern_scopes accepts no arguments".into(),
+                        ));
+                    }
+                    return Ok(identity);
+                }
                 if !grants.iter().any(|grant| grant.can_read) {
                     return Err(CoreError::Forbidden(
                         "credential lacks read permission".into(),
                     ));
                 }
                 Ok(json!({
+                    "identity":identity,
                     "server": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                     "protocol": PROTOCOL_VERSION,
@@ -346,6 +398,47 @@ impl HostedMcp {
                     "writer": "lighting (SurrealDB transaction)",
                     "legacy_native_write_path": false,
                 }))
+            }
+            Tool::Search if name == "lantern_search_projects" => {
+                let principal = caller.principal.parse().map_err(|_| storage())?;
+                let mut grants = self
+                    .identity
+                    .repository()
+                    .grants_for(&principal)
+                    .await
+                    .map_err(|_| storage())?;
+                grants.retain(|g| g.can_read);
+                grants.sort_by_cached_key(|g| scope_hash(&g.scope));
+                grants.dedup_by(|a, b| a.scope == b.scope);
+                let offset = args.get("offset").map_or(Ok(0), |v| {
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| CoreError::Invalid("invalid offset".into()))
+                })?;
+                let mut groups = Vec::new();
+                for grant in grants.iter().skip(offset).take(4) {
+                    let q = parse_search(&json!({"scope":grant.scope,"query":args["query"]}))?;
+                    let hash = self.scope(caller, &q.scope, Access::Read).await?;
+                    let rows = self
+                        .read_primary_recall(&q.scope, &hash, &q.query, None, None)
+                        .await?;
+                    let hits = rank_recall_with_named(
+                        recall_candidates(&rows.beliefs, &rows.notes),
+                        recall_candidates(&[], &rows.named),
+                        rows.matched_by,
+                        &q.query,
+                    );
+                    let results: Vec<_> = hits
+                        .iter()
+                        .take(3)
+                        .map(|hit| recall_item_json(hit, &q.query))
+                        .collect();
+                    groups.push(json!({"scope":q.scope,"results":results,"truncated":hits.len()>3||rows.capped()}));
+                }
+                let next = offset.saturating_add(groups.len());
+                Ok(
+                    json!({"groups":groups,"readable_scopes":grants.len(),"next_offset":(next<grants.len()).then_some(next)}),
+                )
             }
             Tool::Search => {
                 let args = parse_search(args)?;
@@ -389,7 +482,7 @@ impl HostedMcp {
                 let results: Vec<Value> = ranked
                     .into_iter()
                     .take(args.limit)
-                    .map(|scored| recall_item_json(&scored))
+                    .map(|scored| recall_item_json(&scored, &args.query))
                     .collect();
                 Ok(json!({
                     "results": results,
@@ -421,6 +514,41 @@ impl HostedMcp {
                 let rows = self
                     .read_primary_recall(&args.scope, &scope_hash, &args.query, after, before)
                     .await?;
+                if name == "lantern_resume" {
+                    let ranked = rank_recall_with_named(
+                        recall_candidates(&rows.beliefs, &rows.notes),
+                        recall_candidates(&[], &rows.named),
+                        rows.matched_by,
+                        &args.query,
+                    );
+                    let pack = lantern_mcp_core::everyday::resume(
+                        ranked,
+                        &args.query,
+                        args.item_budget,
+                        args.token_budget,
+                    );
+                    let items: Vec<_> = pack
+                        .items
+                        .iter()
+                        .map(|hit| {
+                            let mut item = recall_item_json(hit, &args.query);
+                            let signals=lantern_mcp_core::everyday::signals(&args.query,&hit.candidate.content);
+                            item["selection"]=json!({"adjacent_query_pairs":signals.phrase_pairs,"work_state_cue":signals.state,"calendar_match":signals.calendar,"test_record_demoted":signals.fixture});
+                            item["hints"] = json!(lantern_mcp_core::everyday::hints(
+                                item["payload"].as_str().unwrap_or_default()
+                            ));
+                            item
+                        })
+                        .collect();
+                    return Ok(
+                        json!({"items":items,"count":items.len(),"candidate_count":pack.candidate_count,
+                        "truncated":pack.truncated,"lanes_capped":rows.capped(),"scope_hash":scope_hash,
+                        "estimated_preview_tokens":pack.estimated_tokens,
+ "coverage":{"scope":args.scope,"lanes":rows.lanes(),"recorded_after":args.window.as_ref().and_then(|w|w.after.clone()),"recorded_before":args.window.as_ref().and_then(|w|w.before.clone())},
+ "assessment":assess_resume(&items,rows.capped()||pack.truncated),
+                        "ranking":"lexical, phrase, intent, date, revision. Hints describe excerpts only. Missing completion evidence does not establish open work."}),
+                    );
+                }
                 let mut pack = assemble_context_with_named(
                     recall_candidates(&rows.beliefs, &rows.notes),
                     recall_candidates(&[], &rows.named),
@@ -470,7 +598,11 @@ impl HostedMcp {
                         }
                     }
                 }
-                let items: Vec<Value> = pack.items.iter().map(recall_item_json).collect();
+                let items: Vec<Value> = pack
+                    .items
+                    .iter()
+                    .map(|hit| recall_item_json(hit, &args.query))
+                    .collect();
                 Ok(json!({
                     "items": items,
                     "count": items.len(),
@@ -526,6 +658,36 @@ impl HostedMcp {
                 }))
             }
             Tool::Correct => self.correct(caller, parse_correct(args)?).await,
+            Tool::Remember if name == "lantern_checkpoint" => {
+                let c = lantern_mcp_core::checkpoint::Checkpoint::parse(&args["checkpoint"])?;
+                let key = format!(
+                    "checkpoint:{}:{}",
+                    c.job_id,
+                    c.previous_source.as_deref().unwrap_or("start")
+                );
+                let mut note = parse_remember(
+                    &json!({"scope":args["scope"],"content":"pending","idempotency_key":key}),
+                )?;
+                let hash = self.scope(caller, &note.scope, Access::Read).await?;
+                self.scope(caller, &note.scope, Access::Write).await?;
+                let mut prior = None;
+                for id in [&c.previous_source, &c.evidence_source]
+                    .into_iter()
+                    .flatten()
+                {
+                    let row = self
+                        .notes
+                        .source(id, &hash)
+                        .await
+                        .map_err(|_| storage())?
+                        .ok_or(CoreError::NotFound)?;
+                    if Some(id) == c.previous_source.as_ref() {
+                        prior = Some(row);
+                    }
+                }
+                note.content = c.encode(prior.as_ref().and_then(|r| r["content"].as_str()))?;
+                self.remember(caller, note).await
+            }
             Tool::Remember => self.remember(caller, parse_remember(args)?).await,
             Tool::ListNotes => {
                 let args = parse_list_notes(args)?;
@@ -843,7 +1005,94 @@ fn recall_candidates(belief_rows: &[Value], note_rows: &[Value]) -> Vec<RecallCa
     candidates
 }
 
-fn recall_item_json(scored: &ScoredRecall) -> Value {
+fn recall_item_json(scored: &ScoredRecall, query: &str) -> Value {
+    let mut item = base_recall_item(scored);
+    if item["kind"] == "note"
+        && let Some(c) = lantern_mcp_core::checkpoint::Checkpoint::decode(&scored.candidate.content)
+    {
+        item["checkpoint"] = c.summary();
+    }
+    if item["kind"] == "note" {
+        let limit = item["payload"].as_str().unwrap_or_default().len();
+        let excerpt = lantern_mcp_core::passage::passage(&scored.candidate.content, query, limit);
+        if let (Some(fields), Value::Object(extra)) = (item.as_object_mut(), excerpt) {
+            fields.extend(extra);
+        }
+    }
+    item
+}
+fn assess_resume(items: &[Value], limited: bool) -> Value {
+    let mut missing = Vec::new();
+    let checkpoints: Vec<_> = items
+        .iter()
+        .filter(|i| i["checkpoint"].is_object())
+        .collect();
+    if limited {
+        missing.push("candidates outside retrieval budget");
+    }
+    if checkpoints.is_empty() {
+        missing.push("structured job history");
+    }
+    let heads: Vec<_> = checkpoints
+        .iter()
+        .filter(|i| {
+            !checkpoints.iter().any(|later| {
+                later["checkpoint"]["job_id"] == i["checkpoint"]["job_id"]
+                    && later["checkpoint"]["previous_source"] == i["source_id"]
+            })
+        })
+        .map(|i| &i["source_id"])
+        .collect();
+    if heads.len() > 1 {
+        missing.push("single unambiguous job head");
+    }
+    if checkpoints.iter().any(|i| {
+        i["checkpoint"]["previous_source"].is_string()
+            && !checkpoints
+                .iter()
+                .any(|p| p["source_id"] == i["checkpoint"]["previous_source"])
+    }) {
+        missing.push("earlier checkpoint outside selection");
+    }
+    if checkpoints.iter().any(|i| {
+        i["checkpoint"]["evidence_source"].is_string()
+            && !items
+                .iter()
+                .any(|p| p["source_id"] == i["checkpoint"]["evidence_source"])
+    }) {
+        missing.push("linked evidence outside selection");
+    }
+    let missing_ids: std::collections::BTreeSet<_> = checkpoints
+        .iter()
+        .flat_map(|i| {
+            ["previous_source", "evidence_source"]
+                .into_iter()
+                .filter_map(move |key| i["checkpoint"][key].as_str())
+        })
+        .filter(|id| !items.iter().any(|p| p["source_id"].as_str() == Some(*id)))
+        .collect();
+    let mut by_topic = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(labels) = item["hints"].as_array() {
+            for tag in labels.iter().filter_map(Value::as_str) {
+                by_topic.entry(tag).or_default().push(index);
+            }
+        }
+    }
+    let latest = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item["hints"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| t == "checkpoint"))
+                || item["checkpoint"].is_object()
+        })
+        .max_by_key(|(_, item)| item["current_revision"].as_str())
+        .map(|(n, _)| n);
+    json!({"item_indices_by_topic":by_topic,"latest_checkpoint_index":latest,"missing_source_ids":missing_ids,"status":if missing.is_empty()&&heads.len()==1{"recorded_history_only"}else{"insufficient_evidence"},"missing":missing,"candidate_heads":heads,"automatic_replay":false,"current_state_verified":false})
+}
+fn base_recall_item(scored: &ScoredRecall) -> Value {
     let candidate = &scored.candidate;
     let mut reasons = vec![format!("lexical-match:{}", scored.score)];
     if let Some(matched_by) = scored.named_match {
@@ -945,7 +1194,7 @@ fn storage() -> CoreError {
 fn identity_error(error: AuthFailure) -> CoreError {
     match error {
         AuthFailure::Forbidden => {
-            CoreError::Forbidden("scope or permission not granted to this credential".into())
+            CoreError::Forbidden("scope or permission not granted to this credential; check lantern_scopes or lantern_status.identity.grants".into())
         }
         AuthFailure::InvalidScope => CoreError::Invalid("invalid scope".into()),
         AuthFailure::Unavailable => storage(),

@@ -389,6 +389,8 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
         .collect();
     for expected in [
         "lantern_status",
+        "lantern_scopes",
+        "lantern_resume",
         "lantern_search",
         "lantern_context",
         "lantern_why",
@@ -403,6 +405,49 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
             "tools/list missing {expected}: {tool_names:?}"
         );
     }
+
+    for (name, args) in [
+        ("lantern_scopes", json!({})),
+        ("lantern_status", json!({})),
+        (
+            "lantern_resume",
+            json!({"scope":{"project":"workshop"},"query":"Migrated Heading"}),
+        ),
+        (
+            "lantern_resume",
+            json!({"scope":{"project":"other"},"query":"Migrated Heading"}),
+        ),
+        ("lantern_scopes", json!({"principal":"alice"})),
+    ] {
+        let (_,resp)=mcp_post(&client,hosted_port,Some(BOB_TOKEN),json!({"jsonrpc":"2.0","id":303,"method":"tools/call","params":{"name":name,"arguments":args}})).await?;
+        if args.get("principal").is_some() {
+            assert_eq!(resp["error"]["data"]["typed"], "invalid");
+            continue;
+        }
+        let payload = parse_tool_payload(&resp);
+        if args["scope"]["project"] == "other" {
+            assert_eq!(payload["typed"], "forbidden");
+        } else if name == "lantern_resume" {
+            assert_eq!(payload["items"][0]["source_id"], source_id);
+        } else {
+            let identity = if name == "lantern_status" {
+                &payload["identity"]
+            } else {
+                &payload
+            };
+            assert_eq!(identity["principal"], "bob");
+            assert_eq!(
+                identity["grants"],
+                json!([{"scope":{"project":"workshop"},"can_read":true,"can_write":false}])
+            );
+        }
+    }
+
+    let (_,r)=mcp_post(&client,hosted_port,Some(BOB_TOKEN),json!({"jsonrpc":"2.0","id":504,"method":"tools/call","params":{"name":"lantern_search_projects","arguments":{"query":"Migrated Heading"}}})).await?;
+    let groups = parse_tool_payload(&r);
+    assert_eq!(groups["readable_scopes"], 1);
+    assert_eq!(groups["groups"][0]["scope"]["project"], "workshop");
+    assert_eq!(groups["groups"][0]["results"][0]["source_id"], source_id);
 
     // `bob` (read-only on workshop) can read migrated plain-text note & section.
     let (status, notes_resp) = mcp_post(
@@ -936,6 +981,37 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
     .await?;
     assert_eq!(alice_status, 200);
     assert_eq!(parse_tool_payload(&alice_list)["count"], 2);
+    let mut job = json!({"job_id":"dispatch77","goal":"publish digest","verified_progress":"draft","next_action":"review","blockers":"none","state":"proposed"});
+    let mut previous = Value::Null;
+    for state in ["proposed", "approved", "in_progress", "completed"] {
+        job["state"] = json!(state);
+        job["previous_source"] = previous.clone();
+        if state == "completed" {
+            job["evidence_source"] = json!(live_source_id);
+            job["verified_progress"] = json!("published");
+            job["next_action"] = json!("none");
+        }
+        let mut receipt = Value::Null;
+        for retry in [false, true] {
+            let (_,r)=mcp_post(&client,hosted_port_2,Some(ALICE_TOKEN),json!({"jsonrpc":"2.0","id":504,"method":"tools/call","params":{"name":"lantern_checkpoint","arguments":{"scope":{"project":"workshop"},"checkpoint":job}}})).await?;
+            let body = parse_tool_payload(&r);
+            assert_eq!(body["replayed"], retry, "{body}");
+            if retry {
+                assert_eq!(receipt, body["receipt_id"]);
+            } else {
+                receipt = body["receipt_id"].clone();
+            }
+            previous = body["source_id"].clone();
+        }
+    }
+    let (_,r)=mcp_post(&client,hosted_port_2,Some(ALICE_TOKEN),json!({"jsonrpc":"2.0","id":505,"method":"tools/call","params":{"name":"lantern_resume","arguments":{"scope":{"project":"workshop"},"query":"dispatch77"}}})).await?;
+    let history = parse_tool_payload(&r);
+    assert_eq!(
+        history["assessment"]["candidate_heads"],
+        json!([previous]),
+        "{history}"
+    );
+    assert_eq!(history["assessment"]["automatic_replay"], false);
     server_2.stop();
 
     // 4. Export -> restore -> re-export hash parity (including hosted_note, hosted_remember_replay, hosted_history).
@@ -949,8 +1025,8 @@ async fn migrated_notes_and_authenticated_hosted_mcp_parity()
         .output()?;
     assert!(exp_a_out.status.success());
     let exp_a_json = parse_cli_json(&exp_a_out.stdout)?;
-    assert_eq!(exp_a_json["record_counts"]["hosted_note"], 3);
-    assert_eq!(exp_a_json["record_counts"]["hosted_remember_replay"], 3);
+    assert_eq!(exp_a_json["record_counts"]["hosted_note"], 7);
+    assert_eq!(exp_a_json["record_counts"]["hosted_remember_replay"], 7);
     assert_eq!(exp_a_json["record_counts"]["hosted_source_alias"], 1);
     assert_eq!(exp_a_json["record_counts"]["hosted_history"], 4);
 
@@ -1526,7 +1602,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
     let client = reqwest::Client::new();
     wait_for_health(&client, &mut server, port).await?;
 
-    // 1. Ordinary agent (`alice`) sees ONLY the 9 memory tools and is refused on steward tools.
+    // 1. Ordinary agent (`alice`) sees ONLY the 13 memory tools and is refused on steward tools.
     let (status, alice_list) = mcp_post(
         &client,
         port,
@@ -1541,7 +1617,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(alice_tools.len(), 9, "{alice_tools:?}");
+    assert_eq!(alice_tools.len(), 13, "{alice_tools:?}");
     assert!(
         !alice_tools
             .iter()
@@ -1566,7 +1642,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
         "forbidden"
     );
 
-    // 2. Lucy (`steward`) sees all 15 tools (9 memory + 6 steward).
+    // 2. Lucy (`steward`) sees all 19 tools (13 memory + 6 steward).
     let (status, lucy_list) = mcp_post(
         &client,
         port,
@@ -1581,7 +1657,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(lucy_tools.len(), 15, "{lucy_tools:?}");
+    assert_eq!(lucy_tools.len(), 19, "{lucy_tools:?}");
     for expected in [
         "lantern_steward_list_joins",
         "lantern_steward_open_join",
@@ -1750,7 +1826,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
             .as_array()
             .expect("own tools")
             .len(),
-        9
+        13
     );
 
     let (_, narrowed_write) = mcp_post(
@@ -1821,7 +1897,7 @@ async fn hosted_mcp_steward_tools_enforce_k08_isolation_and_lifecycle()
             .as_array()
             .unwrap()
             .len(),
-        9
+        13
     );
 
     let (_, agent_write) = mcp_post(
