@@ -21,6 +21,10 @@ use sha2::{Digest, Sha256};
 
 use lighting_store_d1::BatchRefusal;
 
+pub mod checkpoint;
+pub mod everyday;
+pub mod passage;
+
 /// Agent pairing provider seam over the credential registry (agent pairing
 /// provider integration; contract frozen with the Secret Hatch owner,
 /// 2026-12-04).
@@ -2214,7 +2218,9 @@ fn pack_ranked(ranked: Vec<ScoredRecall>, item_budget: usize, token_budget: usiz
             truncated = true;
             break;
         }
-        let bytes = if scored.named_match.is_some() {
+        let bytes = if scored.preview_byte_limit.is_some() {
+            scored.preview().text.len()
+        } else if scored.named_match.is_some() {
             // Reserve the item/handle estimate first. With no bytes left,
             // the exact handle is still useful even with an empty preview.
             let Some(preview_tokens) = (token_budget - estimated_tokens).checked_sub(ITEM_OVERHEAD)
